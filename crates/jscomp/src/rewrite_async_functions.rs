@@ -53,6 +53,7 @@ use crate::{
     AbstractCompiler,
     ast_factory::{AstFactory, Type},
     compiler_pass::CompilerPass,
+    focused_traversal::{Focused, FocusedCallback, PathMarks, skip_unique_ids},
     js_error::JSError,
     node_traversal::{Callback, NodeTraversal},
     node_util::NodeUtil,
@@ -66,7 +67,7 @@ use closure_rhino::{
     check_argument, check_state,
     js_string::JsString,
     jscomp_colors::{Color, standard_colors},
-    node::{NodeId, Prop},
+    node::{Ast, NodeId, Prop, TokenSet},
     token::Token,
 };
 
@@ -995,12 +996,45 @@ impl CompilerPass for RewriteAsyncFunctions {
     // port: RewriteAsyncFunctions#process
     fn process(&mut self, compiler: &mut AbstractCompiler, _externs: NodeId, root: NodeId) {
         check_state!(compiler.get_life_cycle_stage().is_normalized());
-        TranspilationPasses::process_transpile(compiler, root, transpiled_features(), &mut [self]);
+        // Rust-only (performance divergence): only the paths to async functions are traversed.
+        TranspilationPasses::process_transpile(
+            compiler,
+            root,
+            transpiled_features(),
+            &mut [&mut Focused::new(self)],
+        );
         TranspilationPasses::maybe_mark_features_as_transpiled_away(
             compiler,
             root,
             transpiled_features(),
         );
+    }
+}
+
+impl FocusedCallback for RewriteAsyncFunctions {
+    /// `visit` acts on async functions and in contexts that point to one: the contexts of the
+    /// function itself, of its parameter list and of the arrow functions in it, all below it.
+    fn mark_script(&mut self, ast: &Ast, script: NodeId, marks: &mut PathMarks) {
+        static FUNCTIONS: TokenSet = TokenSet::of(&[Token::FUNCTION]);
+        script.skim_subtree(ast, &FUNCTIONS, |function, _| {
+            let is_async = function.is_async_function(ast);
+            if is_async {
+                marks.mark_subtree(ast, function);
+            }
+            !is_async
+        });
+    }
+
+    /// `shouldTraverse` takes a unique id for every function and for every parameter list, which
+    /// only the names made for an async function read.
+    fn skipped(&mut self, t: &mut NodeTraversal<'_>, n: NodeId) {
+        static CONTEXT_ROOTS: TokenSet = TokenSet::of(&[Token::FUNCTION, Token::PARAM_LIST]);
+        let mut contexts = 0;
+        n.skim_subtree(t, &CONTEXT_ROOTS, |_, _| {
+            contexts += 1;
+            true
+        });
+        skip_unique_ids(t, contexts);
     }
 }
 

@@ -311,6 +311,10 @@ pub struct TypedScopeArena {
 pub(crate) struct VarWatch {
     epoch: u64,
     watched: Vec<u64>,
+    /// The vars with smaller slots were declared for the bundled externs, and whether one of them
+    /// was replaced in or removed from its scope since (see `extern_inference`).
+    externs: usize,
+    extern_removed: bool,
 }
 
 impl VarWatch {
@@ -341,8 +345,27 @@ impl VarWatch {
         }
     }
 
+    /// Notes that `var` was replaced in or removed from the declarations of its scope.
+    #[inline]
+    pub(crate) fn removed(&mut self, var: TypedVar) {
+        self.extern_removed |= var.index() < self.externs;
+        self.touched(var);
+    }
+
+    /// The first `count` vars are those of the bundled externs.
+    pub(crate) fn set_externs(&mut self, count: usize) {
+        (self.externs, self.extern_removed) = (count, false);
+    }
+
+    /// The number of the vars of the bundled externs, while all of them are declared.
+    pub(crate) fn declared_externs(&self) -> Option<usize> {
+        (!self.extern_removed).then_some(self.externs)
+    }
+
+    /// Notes that the caller changed vars or declarations otherwise.
     pub(crate) fn bump(&mut self) {
         self.epoch += 1;
+        self.extern_removed = true;
     }
 }
 
@@ -1083,7 +1106,7 @@ impl AbstractScope for TypedScope {
             scope.qualified_prop_mask |= qualified_prop_suffix_bit(&name);
         }
         if let Some(replaced) = scope.abstract_scope.vars.insert(name, var) {
-            arena.watch.touched(replaced);
+            arena.watch.removed(replaced);
         } else if was_empty {
             arena.non_empty_parents_valid = false;
         }
@@ -1102,7 +1125,7 @@ impl AbstractScope for TypedScope {
             .vars
             .shift_remove(&name)
         {
-            arena.watch.touched(removed);
+            arena.watch.removed(removed);
         }
     }
 }

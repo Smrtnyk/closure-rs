@@ -17,7 +17,7 @@
 //   src/com/google/javascript/jscomp/CompilerExecutor.java.
 
 use std::{
-    sync::{Arc, Mutex, mpsc},
+    sync::{Arc, Mutex, OnceLock, mpsc},
     thread::{self, ThreadId},
     time::Duration,
 };
@@ -29,6 +29,19 @@ pub struct CompilerExecutor {
     debug_message: Option<String>,
 }
 pub const COMPILER_STACK_SIZE: usize = 1 << 26;
+/// Rust-only (performance divergence): work for the process's first thread, which otherwise only
+/// waits for the compiler thread (`run_on_waiting_thread`).
+type Job = Box<dyn FnOnce() + Send>;
+/// Hands a job to that thread; empty when no thread waits (`run_process_on_compiler_thread` was
+/// not used, as in tests and embedders).
+static WAITING_THREAD: OnceLock<Box<dyn Fn(Job) + Send + Sync>> = OnceLock::new();
+
+/// Rust-only: what the compiler thread tells the thread that waits for it.
+enum Event<T> {
+    Job(Job),
+    Result(thread::Result<T>),
+}
+
 thread_local! {
     /// Rust-only (performance divergence): whether this thread is the one
     /// `run_process_on_compiler_thread` made, on which `run_in_compiler_thread` runs its callable
@@ -77,11 +90,16 @@ impl CompilerExecutor {
     /// for the whole run, the allocator reuses the memory a stage frees in the next stage,
     /// instead of abandoning each thread's heap when it exits and freeing its blocks from
     /// another thread. The thread stays parked after `f` so that its heap is never collected:
-    /// the process ends soon after, and the OS reclaims the memory.
+    /// the process ends soon after, and the OS reclaims the memory. Until `f` returns, the calling
+    /// thread runs what `run_on_waiting_thread` hands it.
     pub fn run_process_on_compiler_thread<T: Send + 'static>(
         f: impl FnOnce() -> T + Send + 'static,
     ) -> T {
         let (sender, receiver) = mpsc::channel();
+        let jobs = sender.clone();
+        let _ = WAITING_THREAD.set(Box::new(move |job| {
+            let _ = jobs.send(Event::Job(job));
+        }));
         Self::get_default_executor_service()
             .spawn(move || {
                 PROCESS_COMPILER_THREAD.with(|flag| flag.set(true));
@@ -90,18 +108,41 @@ impl CompilerExecutor {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     closure_rhino::rhino_string_pool::RhinoStringPool::with_thread_cache(f)
                 }));
-                let _ = sender.send(result);
+                let _ = sender.send(Event::Result(result));
                 loop {
                     thread::park();
                 }
             })
             .expect("Unable to start compiler thread");
-        match receiver
-            .recv()
-            .expect("Compiler thread terminated without a result")
-        {
-            Ok(result) => result,
-            Err(error) => std::panic::resume_unwind(error),
+        loop {
+            match receiver
+                .recv()
+                .expect("Compiler thread terminated without a result")
+            {
+                // What a job prepares the compiler makes itself after a panic there.
+                Event::Job(job) => {
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+                }
+                Event::Result(Ok(result)) => return result,
+                Event::Result(Err(error)) => std::panic::resume_unwind(error),
+            }
+        }
+    }
+    /// Rust-only, not in Java (performance divergence): runs `job` on the thread that waits in
+    /// `run_process_on_compiler_thread`, after the jobs it already has. Without such a thread the
+    /// job is dropped: a job may only prepare what the compiler would otherwise make itself. The
+    /// process ends no sooner than the job does, so jobs are for the start of a run.
+    pub(crate) fn run_on_waiting_thread(job: impl FnOnce() + Send + 'static) {
+        if let Some(run) = WAITING_THREAD.get() {
+            run(Box::new(job));
+        }
+    }
+    /// Rust-only, not in Java (performance divergence): drops a large structure on the thread that
+    /// waits in `run_process_on_compiler_thread`, if it has a CPU of its own. For values whose drop
+    /// has no effect but to free their memory.
+    pub(crate) fn drop_on_waiting_thread(value: impl Send + 'static) {
+        if crate::parallel_parse::has_cpu_for_waiting_thread() {
+            Self::run_on_waiting_thread(move || drop(value));
         }
     }
     /// The body of a compiler-thread call: `CompilerExecutor.<anonymous>#call` with the

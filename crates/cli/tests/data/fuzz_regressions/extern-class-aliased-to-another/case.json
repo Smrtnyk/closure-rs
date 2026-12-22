@@ -1,0 +1,16 @@
+{
+ "argv": [
+  "--js",
+  "a.js",
+  "-O",
+  "ADVANCED",
+  "--jscomp_warning=*",
+  "--js_output_file",
+  "out/out.js"
+ ],
+ "origin": "review of the performance work of 20261216.1.0, wrong in earlier releases too: the program redeclares a bundled class as an alias of another one",
+ "exit_code": 0,
+ "outputs": [
+  "out/out.js"
+ ]
+}

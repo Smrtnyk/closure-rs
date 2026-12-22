@@ -31,10 +31,11 @@ use super::types_proto::{
 use crate::invalidating_types::InvalidatingTypes;
 use closure_jstype::js_type_class::JSTypeClass;
 use closure_jstype::prelude::*;
+use closure_jstype::property_map::OwnPropertyNames;
 use closure_rhino::closure_primitive::ClosurePrimitive;
 use closure_rhino::fast_hash::{IndexMap, IndexSet, LookupMap, LookupSet};
 use closure_rhino::js_string::JsString;
-use closure_rhino::jscomp_colors::color::Color;
+use closure_rhino::jscomp_colors::color::{Color, SingleColorFlags};
 use closure_rhino::jscomp_colors::color_id::ColorId;
 use closure_rhino::jscomp_colors::standard_colors;
 use closure_rhino::node::{Ast, NodeId};
@@ -46,7 +47,7 @@ use std::sync::Arc;
 /// Rust-only (performance divergence): stack-inlined insertion-ordered set of `i32` type pointers
 /// (up to 8 inline, spilling to `IndexSet<i32>` for larger unions) so `record_union_type` avoids
 /// a heap allocation for common 2–4 element unions.
-enum SmallPointerSet {
+pub(super) enum SmallPointerSet {
     Inline { buf: [i32; 8], len: u8 },
     Heap(IndexSet<i32>),
 }
@@ -102,7 +103,7 @@ impl SmallPointerSet {
         }
     }
 
-    fn iter(&self) -> SmallPointerSetIter<'_> {
+    pub(super) fn iter(&self) -> SmallPointerSetIter<'_> {
         match self {
             Self::Inline { buf, len } => SmallPointerSetIter::Inline(buf[..*len as usize].iter()),
             Self::Heap(set) => SmallPointerSetIter::Heap(set.iter()),
@@ -121,7 +122,7 @@ impl SmallPointerSet {
     }
 }
 
-enum SmallPointerSetIter<'a> {
+pub(super) enum SmallPointerSetIter<'a> {
     Inline(std::slice::Iter<'a, i32>),
     Heap(indexmap::set::Iter<'a, i32>),
 }
@@ -141,13 +142,74 @@ impl Iterator for SmallPointerSetIter<'_> {
 /// Rust-only (performance divergence): direct object type definition bypassing `ObjectTypeProto`
 /// and `StringPoolBuilder` for in-memory `ConvertTypesToColors`.
 pub(super) struct DirectObjectSpec {
-    pub(super) instance_pointers: Vec<i32>,
-    pub(super) prototype_pointers: Vec<i32>,
-    pub(super) own_properties: IndexSet<JsString>,
-    pub(super) is_closure_assert: bool,
-    pub(super) is_constructor: bool,
-    pub(super) is_invalidating: bool,
-    pub(super) properties_keep_original_name: bool,
+    pub(super) instance_pointers: SmallPointerSet,
+    pub(super) prototype_pointers: SmallPointerSet,
+    pub(super) flags: SingleColorFlags,
+}
+
+/// Rust-only (performance divergence): the own property names of the types of one color, one
+/// `OwnPropertyNames` per type that has any, in order (see `PoolOwnProperties`).
+pub(super) enum DirectOwnProperties {
+    None,
+    One(OwnPropertyNames),
+    Several(Vec<OwnPropertyNames>),
+}
+
+impl DirectOwnProperties {
+    fn push(&mut self, names: OwnPropertyNames) {
+        if names.is_empty() {
+            return;
+        }
+        *self = match std::mem::replace(self, Self::None) {
+            Self::None => Self::One(names),
+            Self::One(first) => Self::Several(vec![first, names]),
+            Self::Several(mut several) => {
+                several.push(names);
+                Self::Several(several)
+            }
+        };
+    }
+    pub(super) fn as_slice(&self) -> &[OwnPropertyNames] {
+        match self {
+            Self::None => &[],
+            Self::One(names) => std::slice::from_ref(names),
+            Self::Several(names) => names,
+        }
+    }
+}
+
+/// Rust-only (performance divergence): Java's `disambiguateEdges` (a `LinkedHashMultimap`) with
+/// the supertypes of each subtype in a table indexed by the subtype's pointer.
+#[derive(Default)]
+pub(super) struct SupertypeEdges {
+    /// The subtypes, in insertion order.
+    subtypes: Vec<i32>,
+    supertypes: Vec<SmallPointerSet>,
+}
+
+impl SupertypeEdges {
+    pub(super) fn insert(&mut self, subtype: i32, supertype: i32) {
+        let index = subtype as usize;
+        if index >= self.supertypes.len() {
+            self.supertypes.resize_with(index + 1, SmallPointerSet::new);
+        }
+        let of_subtype = &mut self.supertypes[index];
+        if of_subtype.len() == 0 {
+            self.subtypes.push(subtype);
+        }
+        of_subtype.insert(supertype);
+    }
+    pub(super) fn subtypes(&self) -> &[i32] {
+        &self.subtypes
+    }
+    pub(super) fn supertypes(&self, subtype: i32) -> impl Iterator<Item = i32> + '_ {
+        let of_subtype = self.supertypes.get(subtype as usize);
+        of_subtype.into_iter().flat_map(SmallPointerSet::iter)
+    }
+    fn iter(&self) -> impl Iterator<Item = (i32, i32)> + '_ {
+        let of_subtype = |&subtype: &i32| self.supertypes(subtype).map(move |s| (subtype, s));
+        self.subtypes.iter().flat_map(of_subtype)
+    }
 }
 
 /// Rust-only (performance divergence): direct type entry bypassing `TypeProto` for in-memory
@@ -166,7 +228,9 @@ pub(super) type ReferenceShardData = (TypePool, Vec<ColorId>, Vec<JsString>);
 pub(super) struct DirectTypePool {
     pub(super) color_ids: Vec<ColorId>,
     pub(super) specs: Vec<DirectTypeSpec>,
-    pub(super) disambiguate_edges: IndexMap<i32, IndexSet<i32>>,
+    pub(super) own_properties: Vec<DirectOwnProperties>,
+    pub(super) ast_properties: LookupSet<JsString>,
+    pub(super) disambiguate_edges: SupertypeEdges,
     pub(super) mismatch_locations: Vec<(ColorId, String)>,
 }
 
@@ -191,7 +255,11 @@ struct SeenTypeRecord {
     /// 2021-05-25: It's faster to build a list and reconcile duplicates than to deduplicate using a
     /// set. The likely cause is that the caches head of these lists have low hit-rates for unions,
     /// and that union reconciliation doesn't actually look at most entries in this list.
-    jstypes: Vec<TypeId>,
+    ///
+    /// Rust-only (performance divergence): the first one, which most records have only, is kept
+    /// apart so that it needs no allocation.
+    first_jstype: Option<TypeId>,
+    other_jstypes: Vec<TypeId>,
 
     union_members: Option<Box<[i32]>>,
 }
@@ -202,9 +270,30 @@ impl SeenTypeRecord {
         Self {
             color_id,
             pointer,
-            jstypes: Vec::new(),
+            first_jstype: None,
+            other_jstypes: Vec::new(),
             union_members: None,
         }
+    }
+
+    fn add_jstype(&mut self, r#type: TypeId) {
+        if self.first_jstype.is_none() {
+            self.first_jstype = Some(r#type);
+        } else {
+            self.other_jstypes.push(r#type);
+        }
+    }
+
+    /// The `index`th type that was added.
+    fn jstype(&self, index: usize) -> Option<TypeId> {
+        match index {
+            0 => self.first_jstype,
+            _ => self.other_jstypes.get(index - 1).copied(),
+        }
+    }
+
+    fn jstype_count(&self) -> usize {
+        usize::from(self.first_jstype.is_some()) + self.other_jstypes.len()
     }
 }
 
@@ -230,7 +319,7 @@ pub struct JSTypeReconserializer {
     // avoiding hash lookups on every serialized type.
     type_to_record_cache: Vec<i32>,
     seen_type_records: IndexMap<ColorId, SeenTypeRecord>,
-    disambiguate_edges: IndexMap<i32, IndexSet<i32>>,
+    disambiguate_edges: SupertypeEdges,
 
     state: State,
 }
@@ -387,7 +476,7 @@ impl JSTypeReconserializer {
             top_function_record: -1,
             type_to_record_cache: Vec::new(),
             seen_type_records: IndexMap::with_capacity_and_hasher(2048, Default::default()),
-            disambiguate_edges: IndexMap::with_capacity_and_hasher(2048, Default::default()),
+            disambiguate_edges: SupertypeEdges::default(),
             state: State::COLLECTING_TYPES,
         };
 
@@ -679,9 +768,7 @@ impl JSTypeReconserializer {
         if let Some(implicit_prototype) = subtype.get_implicit_prototype(reg, ast) {
             let supertype = self.serialize_type(reg, ast, implicit_prototype);
             self.disambiguate_edges
-                .entry(serialized_subtype)
-                .or_default()
-                .insert(supertype);
+                .insert(serialized_subtype, supertype);
         }
     }
 
@@ -694,7 +781,7 @@ impl JSTypeReconserializer {
             .seen_type_records
             .entry(id)
             .or_insert_with(|| SeenTypeRecord::new(id, pointer));
-        record.jstypes.push(jstype);
+        record.add_jstype(jstype);
         let record = record.pointer;
         let idx = jstype.0 as usize;
         if idx >= self.type_to_record_cache.len() {
@@ -736,8 +823,8 @@ impl JSTypeReconserializer {
         let mut properties_keep_original_name = false;
 
         // Resolving a prototype can append records. Process the original prefix in order.
-        for i in 0..self.record(seen).jstypes.len() {
-            let r#type = self.record(seen).jstypes[i];
+        for i in 0..self.record(seen).jstype_count() {
+            let r#type = self.record(seen).jstype(i).unwrap();
             let obj_type = r#type.to_maybe_object_type(reg);
             if obj_type.is_none() {
                 let message = r#type.to_string(reg, ast);
@@ -826,32 +913,26 @@ impl JSTypeReconserializer {
         }
         // Rust-only (performance divergence): stack-inline up to 8 ancestor interfaces before
         // spilling to a heap `Vec`.
-        if total <= 8 {
-            let mut inline = [TypeId(0); 8];
-            let mut count = 0usize;
-            for &iface in ext.iter().chain(imp.iter()) {
-                inline[count] = iface;
-                count += 1;
+        let mut inline = [TypeId(0); 8];
+        let spilled: Vec<TypeId>;
+        let interfaces = if total <= inline.len() {
+            for (to, &interface) in inline.iter_mut().zip(ext.iter().chain(imp)) {
+                *to = interface;
             }
-            let mut serialized = [0i32; 8];
-            for (dst, &iface) in serialized[..count].iter_mut().zip(&inline[..count]) {
-                *dst = self.serialize_type(reg, ast, iface);
-            }
-            // SetMultimap#putAll with no values adds no key; `total > 0` guarantees >= 1 edge.
-            self.disambiguate_edges
-                .entry(serialized_subtype)
-                .or_default()
-                .extend(serialized[..count].iter().copied());
+            &inline[..total]
         } else {
-            let interfaces: Vec<TypeId> = ext.iter().chain(imp.iter()).copied().collect();
-            let mut serialized = Vec::with_capacity(interfaces.len());
-            for ancestor in interfaces {
-                serialized.push(self.serialize_type(reg, ast, ancestor));
-            }
+            spilled = ext.iter().chain(imp).copied().collect();
+            &spilled[..]
+        };
+        // Java serializes all of them before it adds the first edge, which decides the order of
+        // the subtypes.
+        let mut serialized = SmallPointerSet::new();
+        for &interface in interfaces.iter() {
+            serialized.insert(self.serialize_type(reg, ast, interface));
+        }
+        for supertype in serialized.iter() {
             self.disambiguate_edges
-                .entry(serialized_subtype)
-                .or_default()
-                .extend(serialized);
+                .insert(serialized_subtype, supertype);
         }
     }
 
@@ -1021,15 +1102,13 @@ impl JSTypeReconserializer {
         }
         self.property_pointer = property_source;
 
-        for (&subtype, supertypes) in &self.disambiguate_edges {
-            for &supertype in supertypes {
-                builder = builder.add_disambiguation_edges(
-                    SubtypingEdge::new_builder()
-                        .set_subtype(subtype)
-                        .set_supertype(supertype)
-                        .build(),
-                );
-            }
+        for (subtype, supertype) in self.disambiguate_edges.iter() {
+            builder = builder.add_disambiguation_edges(
+                SubtypingEdge::new_builder()
+                    .set_subtype(subtype)
+                    .set_supertype(supertype)
+                    .build(),
+            );
         }
 
         self.state = State::FINISHED;
@@ -1039,26 +1118,21 @@ impl JSTypeReconserializer {
 
     /// Rust-only (performance divergence): reconcile one object `SeenTypeRecord` directly into a
     /// `DirectObjectSpec` without building an `ObjectTypeProto` or interning strings in a
-    /// `StringPoolBuilder`.
+    /// `StringPoolBuilder`. The property names are not collected, only where they are.
     fn reconcile_object_types_direct(
         &mut self,
         reg: &mut JSTypeRegistry,
         ast: &Ast,
         seen: i32,
-        ast_properties: &LookupSet<JsString>,
-        scratch: &mut ReconcileScratch,
-    ) -> DirectObjectSpec {
-        scratch.instance_pointers.clear();
-        scratch.prototype_pointers.clear();
-        let mut own_properties: IndexSet<JsString> = IndexSet::default();
-        let mut is_closure_assert = false;
-        let mut is_constructor = false;
-        let mut is_invalidating = false;
-        let mut properties_keep_original_name = false;
+    ) -> (DirectObjectSpec, DirectOwnProperties) {
+        let mut instance_pointers = SmallPointerSet::new();
+        let mut prototype_pointers = SmallPointerSet::new();
+        let mut own_properties = DirectOwnProperties::None;
+        let mut flags = SingleColorFlags::default();
 
-        let jstypes_len = self.record(seen).jstypes.len();
+        let jstypes_len = self.record(seen).jstype_count();
         for i in 0..jstypes_len {
-            let r#type = self.record(seen).jstypes[i];
+            let r#type = self.record(seen).jstype(i).unwrap();
             let obj_type = r#type.to_maybe_object_type(reg);
             if obj_type.is_none() {
                 let message = r#type.to_string(reg, ast);
@@ -1071,63 +1145,26 @@ impl JSTypeReconserializer {
                 if fn_type.has_instance_type(reg)
                     && let Some(instance_type) = fn_type.get_instance_type(reg)
                 {
-                    scratch
-                        .instance_pointers
-                        .insert(self.serialize_type(reg, ast, instance_type));
+                    instance_pointers.insert(self.serialize_type(reg, ast, instance_type));
                     let prototype = FunctionType::get_prototype(fn_type, reg, ast);
-                    scratch
-                        .prototype_pointers
-                        .insert(self.serialize_type(reg, ast, prototype));
-                    is_constructor |= fn_type.is_constructor(reg);
+                    prototype_pointers.insert(self.serialize_type(reg, ast, prototype));
+                    flags.constructor |= fn_type.is_constructor(reg);
                 }
-                is_closure_assert |= Self::is_closure_assert(fn_type.get_closure_primitive(reg));
+                flags.closure_assert |= Self::is_closure_assert(fn_type.get_closure_primitive(reg));
             }
-
-            if jstypes_len == 1 {
-                closure_jstype::object_type::for_each_own_property_name_filtered(
-                    obj_type,
-                    reg,
-                    |own_property| ast_properties.contains(own_property),
-                    |own_property| {
-                        own_properties.insert(own_property.clone());
-                    },
-                );
-            } else {
-                closure_jstype::object_type::for_each_own_property_name_filtered(
-                    obj_type,
-                    reg,
-                    |own_property| ast_properties.contains(own_property),
-                    |own_property| {
-                        if !own_properties.contains(own_property) {
-                            own_properties.insert(own_property.clone());
-                        }
-                    },
-                );
-            }
-
-            is_invalidating |= self
+            own_properties.push(OwnPropertyNames::of(obj_type, reg));
+            flags.invalidating |= self
                 .invalidating_types
                 .is_invalidating(reg, ast, Some(obj_type));
-            properties_keep_original_name |= obj_type.is_enum_type(reg);
+            flags.properties_keep_original_name |= obj_type.is_enum_type(reg);
         }
 
-        DirectObjectSpec {
-            instance_pointers: if scratch.instance_pointers.is_empty() {
-                Vec::new()
-            } else {
-                scratch.instance_pointers.iter().copied().collect()
-            },
-            prototype_pointers: if scratch.prototype_pointers.is_empty() {
-                Vec::new()
-            } else {
-                scratch.prototype_pointers.iter().copied().collect()
-            },
-            own_properties,
-            is_closure_assert,
-            is_constructor,
-            is_invalidating,
-            properties_keep_original_name,
-        }
+        let spec = DirectObjectSpec {
+            instance_pointers,
+            prototype_pointers,
+            flags,
+        };
+        (spec, own_properties)
     }
 
     /// Rust-only (performance divergence): lower all collected `JSType`s straight into a
@@ -1137,7 +1174,7 @@ impl JSTypeReconserializer {
         self,
         reg: &mut JSTypeRegistry,
         ast: &Ast,
-        ast_properties: &LookupSet<JsString>,
+        ast_properties: LookupSet<JsString>,
         color_pool_builder: &mut super::color_pool::Builder,
     ) -> (Arc<super::color_pool::ColorPool>, Vec<Option<Color>>) {
         let (pool, colors, _) =
@@ -1154,7 +1191,7 @@ impl JSTypeReconserializer {
         self,
         reg: &mut JSTypeRegistry,
         ast: &Ast,
-        ast_properties: &LookupSet<JsString>,
+        ast_properties: LookupSet<JsString>,
         color_pool_builder: &mut super::color_pool::Builder,
     ) -> (
         Arc<super::color_pool::ColorPool>,
@@ -1170,7 +1207,7 @@ impl JSTypeReconserializer {
         mut self,
         reg: &mut JSTypeRegistry,
         ast: &Ast,
-        ast_properties: &LookupSet<JsString>,
+        ast_properties: LookupSet<JsString>,
         color_pool_builder: &mut super::color_pool::Builder,
         build_reference: bool,
     ) -> (
@@ -1232,7 +1269,7 @@ impl JSTypeReconserializer {
         let axiomatic_len = OFFSET_TO_AXIOMATIC_COLOR.len();
         let mut specs: Vec<DirectTypeSpec> =
             Vec::with_capacity(self.seen_type_records.len().saturating_sub(axiomatic_len));
-        let mut scratch = ReconcileScratch::default();
+        let mut own_properties: Vec<DirectOwnProperties> = Vec::with_capacity(specs.capacity());
         let mut ref_scratch = ReconcileScratch::default();
         let mut i = 0;
         while i < self.seen_type_records.len() {
@@ -1257,15 +1294,12 @@ impl JSTypeReconserializer {
                     .unwrap()
                     .to_vec();
                 members.sort();
+                own_properties.push(DirectOwnProperties::None);
                 DirectTypeSpec::Union(members.into_boxed_slice())
             } else {
-                DirectTypeSpec::Object(self.reconcile_object_types_direct(
-                    reg,
-                    ast,
-                    pointer,
-                    ast_properties,
-                    &mut scratch,
-                ))
+                let (spec, names) = self.reconcile_object_types_direct(reg, ast, pointer);
+                own_properties.push(names);
+                DirectTypeSpec::Object(spec)
             };
             specs.push(spec);
 
@@ -1276,7 +1310,7 @@ impl JSTypeReconserializer {
                     self.reconcile_union_types(self.record(pointer))
                 } else {
                     let mut lookup = PropertyLookup::AstProperties {
-                        properties: ast_properties,
+                        properties: &ast_properties,
                         prop_ids: std::mem::take(&mut ref_prop_ids),
                         strings: string_pool,
                     };
@@ -1299,15 +1333,13 @@ impl JSTypeReconserializer {
         let reference = if let (Some(mut builder), Some(string_pool)) =
             (ref_type_pool_builder, ref_string_pool)
         {
-            for (&subtype, supertypes) in &self.disambiguate_edges {
-                for &supertype in supertypes {
-                    builder = builder.add_disambiguation_edges(
-                        SubtypingEdge::new_builder()
-                            .set_subtype(subtype)
-                            .set_supertype(supertype)
-                            .build(),
-                    );
-                }
+            for (subtype, supertype) in self.disambiguate_edges.iter() {
+                builder = builder.add_disambiguation_edges(
+                    SubtypingEdge::new_builder()
+                        .set_subtype(subtype)
+                        .set_supertype(supertype)
+                        .build(),
+                );
             }
             Some((builder.build(), string_pool.into_interned_strings()))
         } else {
@@ -1327,6 +1359,8 @@ impl JSTypeReconserializer {
         let direct = DirectTypePool {
             color_ids,
             specs,
+            own_properties,
+            ast_properties,
             disambiguate_edges: self.disambiguate_edges,
             mismatch_locations,
         };

@@ -68,27 +68,19 @@ impl ModuleNames {
     fn push_js_identifier(path: &str, out: &mut String) {
         let stripped = Self::strip_js_extension_ref(path);
         let s = stripped.strip_prefix("./").unwrap_or(stripped);
-        let bytes = s.as_bytes();
-        let mut i = 0;
-        while i < bytes.len() {
-            let b = bytes[i];
-            if b < 0x80 {
-                match b {
-                    b'/' | b'\\' | b'@' | b'+' | b'!' => out.push('$'),
-                    b'-' | b':' | b'.' => out.push('_'),
-                    b'%' if i + 2 < bytes.len() && bytes[i + 1] == b'2' && bytes[i + 2] == b'0' => {
-                        out.push('_');
-                        i += 3;
-                        continue;
-                    }
-                    _ => out.push(b as char),
-                }
-                i += 1;
-            } else {
-                let ch = s[i..].chars().next().unwrap();
-                out.push(ch);
-                i += ch.len_utf8();
-            }
+        // One ASCII character for another leaves UTF-8 valid; the loop does many at a time.
+        let start = out.len();
+        let mut bytes = std::mem::take(out).into_bytes();
+        bytes.extend(s.bytes().map(|b| match b {
+            b'/' | b'\\' | b'@' | b'+' | b'!' => b'$',
+            b'-' | b':' | b'.' => b'_',
+            _ => b,
+        }));
+        *out = String::from_utf8(bytes).expect("only ASCII characters were replaced");
+        // The one replacement of more than one character, whose own the others leave alone.
+        if s.contains('%') {
+            let escaped = out.split_off(start);
+            out.push_str(&escaped.replace("%20", "_"));
         }
     }
     // port: ModuleNames#toModuleName
@@ -145,5 +137,52 @@ impl ModuleNames {
             out.push('/');
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ModuleNames;
+
+    /// Java's `toJSIdentifier`, one replacement after the other.
+    fn chained(path: &str) -> String {
+        let mut name = ModuleNames::strip_js_extension_ref(path).to_owned();
+        if let Some(rest) = name.strip_prefix("./") {
+            name = rest.to_owned();
+        }
+        for (from, to) in [
+            ("/", "$"),
+            ("\\", "$"),
+            ("@", "$"),
+            ("-", "_"),
+            (":", "_"),
+            (".", "_"),
+            ("%20", "_"),
+            ("+", "$"),
+            ("!", "$"),
+        ] {
+            name = name.replace(from, to);
+        }
+        name
+    }
+
+    #[test]
+    fn js_identifiers_are_those_of_the_chained_replacements() {
+        for path in [
+            "",
+            "a",
+            "./a/b-c.d.js",
+            "/a:b\\c@d+e!f.js.i.js",
+            "a%20b%%200%2%20",
+            "%20",
+            "\u{e9}/\u{4e2d}-\u{1f600}%20.js",
+            "a/long/path/with/many/parts/and-some-dashes/to.fill/a.block/of/units.mjs",
+        ] {
+            assert_eq!(ModuleNames::to_js_identifier(path), chained(path), "{path}");
+            assert_eq!(
+                ModuleNames::to_module_name(path),
+                format!("module${}", chained(path.strip_prefix('/').unwrap_or(path)))
+            );
+        }
     }
 }

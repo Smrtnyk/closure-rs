@@ -1,0 +1,11 @@
+{
+ "argv": [
+  "--js",
+  "a.js",
+  "--js_output_file",
+  "out/out.js"
+ ],
+ "origin": "review of the performance work of 20261216.1.0: a reference to a let or const in the head of its own for-of, for-in or for-await is an error, also in a function analyzed by itself",
+ "exit_code": 6,
+ "outputs": []
+}

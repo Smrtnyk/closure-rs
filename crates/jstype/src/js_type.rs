@@ -385,7 +385,18 @@ pub(crate) fn object_data_mut(
     t: TypeId,
     reg: &mut JSTypeRegistry,
 ) -> &mut crate::object_type::ObjectTypeData {
-    match &mut reg.data_mut(t).kind {
+    object_data_of_mut(&mut reg.data_mut(t).kind)
+}
+/// Rust-only (performance divergence): `object_data_mut` to change a memo (see
+/// `JSTypeRegistry::data_mut_memo`).
+pub(crate) fn object_data_mut_memo(
+    t: TypeId,
+    reg: &mut JSTypeRegistry,
+) -> &mut crate::object_type::ObjectTypeData {
+    object_data_of_mut(&mut reg.data_mut_memo(t).kind)
+}
+pub(crate) fn object_data_of_mut(kind: &mut JSTypeKind) -> &mut crate::object_type::ObjectTypeData {
+    match kind {
         JSTypeKind::Enum(d) => &mut d.prototype.object,
         JSTypeKind::EnumElement(d) => &mut d.object,
         JSTypeKind::Function(d) => &mut d.prototype.object,
@@ -422,16 +433,7 @@ pub(crate) fn prototype_data_mut(
     t: TypeId,
     reg: &mut JSTypeRegistry,
 ) -> &mut crate::prototype_object_type::PrototypeObjectTypeData {
-    match &mut reg.data_mut(t).kind {
-        JSTypeKind::Enum(d) => &mut d.prototype,
-        JSTypeKind::Function(d) => &mut d.prototype,
-        JSTypeKind::InstanceObject(d) => &mut d.prototype,
-        JSTypeKind::No(d) => &mut d.no_object.function.prototype,
-        JSTypeKind::NoObject(d) => &mut d.function.prototype,
-        JSTypeKind::PrototypeObject(d) => d,
-        JSTypeKind::Record(d) => &mut d.prototype,
-        _ => panic!("ClassCastException"),
-    }
+    prototype_data_of_mut(&mut reg.data_mut(t).kind).expect("ClassCastException")
 }
 pub(crate) fn function_data(
     t: TypeId,
@@ -474,7 +476,12 @@ pub(crate) fn prototype_data_opt_mut(
     t: TypeId,
     reg: &mut JSTypeRegistry,
 ) -> Option<&mut crate::prototype_object_type::PrototypeObjectTypeData> {
-    match &mut reg.data_mut(t).kind {
+    prototype_data_of_mut(&mut reg.data_mut(t).kind)
+}
+pub(crate) fn prototype_data_of_mut(
+    kind: &mut JSTypeKind,
+) -> Option<&mut crate::prototype_object_type::PrototypeObjectTypeData> {
+    match kind {
         JSTypeKind::Enum(d) => Some(&mut d.prototype),
         JSTypeKind::Function(d) => Some(&mut d.prototype),
         JSTypeKind::InstanceObject(d) => Some(&mut d.prototype),

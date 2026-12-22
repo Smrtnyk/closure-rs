@@ -743,19 +743,16 @@ impl PeepholeRemoveDeadCode {
             && compiler.get_change_tracker().get_change_stamp()
                 == compiler.statement_side_effects.clean_change_stamp
         {
-            let (_, cur_flag_round, cur_resets) = SyntacticScopeCache::change_clock(compiler);
-            if cur_resets == entry.clock_resets {
-                let unchanged = if entry.clock_flag_round == cur_flag_round {
-                    compiler.syntactic_scope_cache.recorded_subtree_stamp(comma)
-                        <= entry.clock_round
-                } else {
-                    let (r, fr) =
-                        SyntacticScopeCache::cached_subtree_stamp_with_flags(compiler, comma);
-                    r <= entry.clock_round && fr <= entry.clock_flag_round
-                };
-                if unchanged {
-                    return Some(entry.has_side_effects);
-                }
+            let clock = (
+                entry.clock_round,
+                entry.clock_flag_round,
+                entry.clock_resets,
+            );
+            if compiler
+                .syntactic_scope_cache
+                .recorded_unchanged_since(comma, clock)
+            {
+                return Some(entry.has_side_effects);
             }
         }
         None
@@ -2056,18 +2053,9 @@ impl PeepholeRemoveDeadCode {
         // drains that cost ~50x more than computing `may_have_side_effects` directly on the few
         // non-trivial statements that reach here.
         if entry != 0 && compiler.get_change_tracker().get_change_stamp() == clean_change_stamp {
-            let (_, cur_flag_round, cur_resets) = SyntacticScopeCache::change_clock(compiler);
-            let unchanged = cur_resets == resets
-                && if kept.1 == cur_flag_round {
-                    compiler
-                        .syntactic_scope_cache
-                        .recorded_subtree_stamp(statement)
-                        <= kept.0
-                } else {
-                    let (r, fr) =
-                        SyntacticScopeCache::cached_subtree_stamp_with_flags(compiler, statement);
-                    r <= kept.0 && fr <= kept.1
-                };
+            let unchanged = compiler
+                .syntactic_scope_cache
+                .recorded_unchanged_since(statement, (kept.0, kept.1, resets));
             if unchanged {
                 let answer = entry & 1 != 0;
                 if compiler.statement_side_effects.verify {

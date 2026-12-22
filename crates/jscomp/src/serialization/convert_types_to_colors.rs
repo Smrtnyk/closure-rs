@@ -20,16 +20,21 @@
 use super::color_pool::{ColorPool, ShardView};
 use super::jsdoc_serializer::JSDocSerializer;
 use super::serialization_options::SerializationOptions;
-use super::serialize_types_to_pointers::SerializeTypesToPointers;
+use super::serialize_types_to_pointers::{
+    PROPERTY_TOKENS, SHADOW_PROP_MASK, SerializeTypesToPointers, collect_property,
+    gathered_for_verification,
+};
 use super::string_pool::StringPool;
 use crate::abstract_compiler::AbstractCompiler;
 use crate::compiler_pass::CompilerPass;
+use crate::node_util::NodeUtil;
+use crate::source_file::bundled_script::BundledScript;
 use closure_rhino::check_state;
-use closure_rhino::fast_hash::{IndexMap, LookupMap};
+use closure_rhino::fast_hash::{IndexMap, LookupMap, LookupSet};
 use closure_rhino::jscomp_colors::color::Color;
 use closure_rhino::jsdoc_info::{JSDocInfo, OptimizationTagsKey};
 use closure_rhino::jstype::TypeId;
-use closure_rhino::node::{Ast, NodeId, Prop};
+use closure_rhino::node::{Ast, DocConversion, NodeId, Prop, SnapshotUse};
 use std::cell::RefCell;
 use std::ops::Range;
 use std::rc::Rc;
@@ -149,10 +154,14 @@ struct UntypedScanPlan {
     /// Container nodes `(after_unit, node)` whose own `UNTYPED_RELEVANT_MASK` check runs in
     /// post-order immediately after `unit_ranges[..after_unit]`.
     post_nodes: Vec<(usize, NodeId)>,
+    /// The nodes that are in no unit because they are converted by position
+    /// (`loaded_script_nodes`).
+    loaded_nodes: Vec<(u32, u32)>,
 }
 
 impl UntypedScanPlan {
-    fn build(ast: &Ast, externs_and_js_root: NodeId, js_root: NodeId) -> Self {
+    /// `by_position`: whether to leave the nodes of loaded scripts out.
+    fn build(ast: &Ast, externs_and_js_root: NodeId, js_root: NodeId, by_position: bool) -> Self {
         let mut js_script_count = 0usize;
         let mut s = js_root.get_first_child(ast);
         while let Some(c) = s {
@@ -164,6 +173,7 @@ impl UntypedScanPlan {
         let mut flat_roots = Vec::new();
         let mut unit_ranges = Vec::new();
         let mut post_nodes = Vec::new();
+        let mut loaded_nodes = Vec::new();
 
         let push_chunked_children =
             |container: NodeId,
@@ -196,6 +206,21 @@ impl UntypedScanPlan {
             if root_child.is_root(ast) || root_child == js_root {
                 let mut sc = root_child.get_first_child(ast);
                 while let Some(script) = sc {
+                    if by_position
+                        && let Some((nodes, mut added)) = loaded_script_nodes(ast, script)
+                    {
+                        loaded_nodes.push(nodes);
+                        let start = flat_roots.len();
+                        while let Some(statement) = added {
+                            flat_roots.push(statement);
+                            added = statement.get_next(ast);
+                        }
+                        if flat_roots.len() > start {
+                            unit_ranges.push((start..flat_roots.len(), flat_roots.len() - start));
+                        }
+                        sc = script.get_next(ast);
+                        continue;
+                    }
                     let script_len = script.get_length(ast).max(0) as usize;
                     let should_split = root_child == js_root
                         && script.is_script(ast)
@@ -234,6 +259,7 @@ impl UntypedScanPlan {
             flat_roots,
             unit_ranges,
             post_nodes,
+            loaded_nodes,
         }
     }
 
@@ -465,7 +491,7 @@ impl RemoveTypes {
             FastTypesToColorsMode::On => {
                 let user_chars = crate::parallel_parse::root_source_chars(ast, js_root);
                 if user_chars >= PARALLEL_REMOVE_TYPES_MIN_USER_CHARS {
-                    let plan = UntypedScanPlan::build(ast, externs_and_js_root, js_root);
+                    let plan = UntypedScanPlan::build(ast, externs_and_js_root, js_root, true);
                     let threads = crate::parallel_parse::parallel_thread_count_for_chars(
                         plan.unit_ranges.len(),
                         2,
@@ -479,6 +505,9 @@ impl RemoveTypes {
                         } else {
                             plan.collect_parallel::<false>(ast, threads)
                         };
+                        for nodes in plan.loaded_nodes {
+                            Self::convert_loaded_nodes(ast, nodes, &mut jsdoc_cache);
+                        }
                         for hit in hits {
                             Self::apply_untyped_hit(ast, hit, &mut jsdoc_cache);
                         }
@@ -486,17 +515,9 @@ impl RemoveTypes {
                     }
                 }
                 if has_types {
-                    Self::traverse_untyped_with_cache::<true>(
-                        ast,
-                        externs_and_js_root,
-                        &mut jsdoc_cache,
-                    );
+                    Self::traverse_untyped::<true>(ast, externs_and_js_root, &mut jsdoc_cache);
                 } else {
-                    Self::traverse_untyped_with_cache::<false>(
-                        ast,
-                        externs_and_js_root,
-                        &mut jsdoc_cache,
-                    );
+                    Self::traverse_untyped::<false>(ast, externs_and_js_root, &mut jsdoc_cache);
                 }
             }
         }
@@ -508,7 +529,31 @@ impl RemoveTypes {
         js_root: NodeId,
         jsdoc_cache: &mut LookupMap<u32, Arc<JSDocInfo>>,
     ) {
-        let plan = UntypedScanPlan::build(ast, externs_and_js_root, js_root);
+        // The conversion by position, against the conversion of each node.
+        for root in externs_and_js_root.children(ast).collect::<Vec<_>>() {
+            for script in root.children(ast).collect::<Vec<_>>() {
+                let Some((nodes, added)) = loaded_script_nodes(ast, script) else {
+                    continue;
+                };
+                let mut before = vec![(script, script.get_jsdoc_info(ast))];
+                for statement in script.children(ast).take_while(|&n| Some(n) != added) {
+                    collect_docs(ast, statement, &mut before);
+                }
+                Self::convert_loaded_nodes(ast, nodes, jsdoc_cache);
+                for (n, doc) in before {
+                    let expected =
+                        JSDocSerializer::convert_jsdoc_info_for_optimizations(ast, doc.as_deref());
+                    assert_opt_jsdoc_eq(
+                        n.get_jsdoc_info_ref(ast).map(Arc::as_ref),
+                        expected.as_deref(),
+                        "untyped JSDoc of a loaded script",
+                        n,
+                    );
+                }
+            }
+        }
+
+        let plan = UntypedScanPlan::build(ast, externs_and_js_root, js_root, false);
         let user_chars = crate::parallel_parse::root_source_chars(ast, js_root);
         let threads = crate::parallel_parse::parallel_thread_count_for_chars(
             plan.unit_ranges.len(),
@@ -570,13 +615,57 @@ impl RemoveTypes {
             n.set_jstype(ast, None);
         }
         if ast.node_has_any_prop(n, UNTYPED_RELEVANT_MASK) {
-            if ast.node_has_any_prop(n, TYPE_DECL_MASK) {
-                n.clear_type_declaration_props(ast);
-            }
-            if ast.node_has_any_prop(n, 1 << Prop::JSDOC_INFO as u8) {
-                Self::convert_jsdoc(ast, n, jsdoc_cache);
-            }
+            Self::convert_props(ast, n, jsdoc_cache);
         }
+    }
+
+    fn convert_props(ast: &mut Ast, n: NodeId, jsdoc_cache: &mut LookupMap<u32, Arc<JSDocInfo>>) {
+        if ast.node_has_any_prop(n, TYPE_DECL_MASK) {
+            n.clear_type_declaration_props(ast);
+        }
+        if ast.node_has_any_prop(n, 1 << Prop::JSDOC_INFO as u8) {
+            Self::convert_jsdoc(ast, n, jsdoc_cache);
+        }
+    }
+
+    /// `traverse_untyped_with_cache` with the nodes of loaded scripts converted by position.
+    fn traverse_untyped<const HAS_TYPES: bool>(
+        ast: &mut Ast,
+        externs_and_js_root: NodeId,
+        jsdoc_cache: &mut LookupMap<u32, Arc<JSDocInfo>>,
+    ) {
+        for root in externs_and_js_root.children(ast).collect::<Vec<_>>() {
+            for script in root.children(ast).collect::<Vec<_>>() {
+                let Some((nodes, mut added)) = loaded_script_nodes(ast, script) else {
+                    Self::traverse_untyped_with_cache::<HAS_TYPES>(ast, script, jsdoc_cache);
+                    continue;
+                };
+                Self::convert_loaded_nodes(ast, nodes, jsdoc_cache);
+                while let Some(statement) = added {
+                    added = statement.get_next(ast);
+                    Self::traverse_untyped_with_cache::<HAS_TYPES>(ast, statement, jsdoc_cache);
+                }
+            }
+            Self::visit_node(ast, root, jsdoc_cache);
+        }
+        Self::visit_node(ast, externs_and_js_root, jsdoc_cache);
+    }
+
+    /// Rust-only (performance divergence): Java visits every node. This goes through the nodes in
+    /// these slots (`loaded_script_nodes`) by position and gives those with the same tags one
+    /// property list.
+    fn convert_loaded_nodes(
+        ast: &mut Ast,
+        (start, end): (u32, u32),
+        jsdoc_cache: &mut LookupMap<u32, Arc<JSDocInfo>>,
+    ) {
+        ast.replace_jstypes_in_range(start, end, |_, _| None);
+        ast.convert_props_in_range(
+            (start, end),
+            UNTYPED_RELEVANT_MASK,
+            doc_conversion,
+            |ast, n| Self::convert_props(ast, n, jsdoc_cache),
+        );
     }
 
     fn traverse_with_cache(
@@ -622,8 +711,79 @@ static DIRECT_COLOR_POOL: std::sync::LazyLock<MemoMode> =
         },
     );
 
+/// Rust-only (performance divergence): `CLOSURE_RS_ONE_COLOR_WALK=off|verify` controls
+/// `ConvertTypesToColors::gather_and_convert`.
+static ONE_COLOR_WALK: std::sync::LazyLock<MemoMode> =
+    std::sync::LazyLock::new(
+        || match std::env::var("CLOSURE_RS_ONE_COLOR_WALK").as_deref() {
+            Ok("off") => MemoMode::Off,
+            Ok("verify") => MemoMode::Verify,
+            _ => MemoMode::On,
+        },
+    );
+
 const SLOT_UNCACHED: u32 = u32::MAX;
 const SLOT_NONE: u32 = u32::MAX - 1;
+
+/// Rust-only (performance divergence): the slots of the nodes of a bundled script whose tree is the
+/// one that was loaded, and its first statement added since. Besides the nodes of the tree, only
+/// those of its JSDoc type expressions are in these slots: they have neither types nor properties
+/// that a reader of the converted tree could reach, so all can be converted alike.
+fn loaded_script_nodes(ast: &Ast, script: NodeId) -> Option<((u32, u32), Option<NodeId>)> {
+    if !script.is_script(ast) {
+        return None;
+    }
+    let (_, added) = ast.parsed_script_record::<BundledScript>(script, SnapshotUse::Syntax)?;
+    Some((ast.parsed_script_range(script)?, added))
+}
+
+/// What `RemoveTypes::convert_jsdoc` makes of a JSDoc.
+fn doc_conversion(doc: &JSDocInfo) -> DocConversion {
+    match doc.optimization_tags_key() {
+        OptimizationTagsKey::Empty => DocConversion::Drop,
+        OptimizationTagsKey::TagsOnly(mask) => DocConversion::ByKey(mask),
+        OptimizationTagsKey::HasPayload => DocConversion::Other,
+    }
+}
+
+/// Rust-only (verification): the nodes of the subtree `n` with their JSDoc.
+fn collect_docs(ast: &Ast, n: NodeId, into: &mut Vec<(NodeId, Option<Arc<JSDocInfo>>)>) {
+    for child in n.children(ast) {
+        collect_docs(ast, child, into);
+    }
+    into.push((n, n.get_jsdoc_info(ast)));
+}
+
+/// Rust-only (verification): what `RemoveTypesAndApplyColors` reads of a node.
+struct NodeBeforeConversion {
+    node: NodeId,
+    jstype: Option<TypeId>,
+    color: Option<Color>,
+    jsdoc: Option<Arc<JSDocInfo>>,
+    has_type_before_cast: bool,
+    is_color_from_type_cast: bool,
+    other_props: u64,
+}
+
+impl NodeBeforeConversion {
+    fn of(ast: &Ast, n: NodeId) -> Self {
+        Self {
+            node: n,
+            jstype: n.has_jstype(ast).then(|| n.get_jstype_required(ast)),
+            color: n.has_color(ast).then(|| n.get_color(ast).unwrap()),
+            jsdoc: n.get_jsdoc_info(ast),
+            has_type_before_cast: n.get_jstype_before_cast(ast).is_some(),
+            is_color_from_type_cast: n.is_color_from_type_cast(ast),
+            other_props: ast.prop_state(n).0 & !UNTYPED_RELEVANT_MASK,
+        }
+    }
+    fn collect(ast: &Ast, n: NodeId, into: &mut Vec<Self>) {
+        for child in n.children(ast) {
+            Self::collect(ast, child, into);
+        }
+        into.push(Self::of(ast, n));
+    }
+}
 
 /// port: ConvertTypesToColors.RemoveTypesAndApplyColors
 struct RemoveTypesAndApplyColors {
@@ -719,6 +879,11 @@ impl RemoveTypesAndApplyColors {
             n.set_jstype(ast, None);
             self.apply_color(ast, n, old_type);
         }
+        self.convert_props(ast, n);
+    }
+
+    #[inline]
+    fn convert_props(&mut self, ast: &mut Ast, n: NodeId) {
         if ast.node_has_any_prop(n, UNTYPED_RELEVANT_MASK) {
             let old_type_before_cast = ast.node_has_any_prop(n, 1 << Prop::TYPE_BEFORE_CAST as u8);
             if ast.node_has_any_prop(n, TYPE_DECL_MASK) {
@@ -747,13 +912,51 @@ impl RemoveTypesAndApplyColors {
     }
 
     fn traverse_fast(&mut self, ast: &mut Ast, n: NodeId) {
-        let mut child = n.get_first_child(ast);
+        let loaded = n
+            .is_script(ast)
+            .then(|| loaded_script_nodes(ast, n))
+            .flatten();
+        let mut child = match loaded {
+            Some((nodes, added)) => {
+                self.convert_loaded_nodes(ast, nodes);
+                added
+            }
+            None => n.get_first_child(ast),
+        };
         while let Some(c) = child {
             let next = c.get_next(ast);
             self.traverse_fast(ast, c);
             child = next;
         }
-        self.visit_fast(ast, n);
+        if loaded.is_none() {
+            self.visit_fast(ast, n);
+        }
+    }
+
+    /// Rust-only (performance divergence): `visit_fast` for the nodes in these slots
+    /// (`loaded_script_nodes`), by position.
+    fn convert_loaded_nodes(&mut self, ast: &mut Ast, (start, end): (u32, u32)) {
+        ast.replace_jstypes_in_range(start, end, |ast, old_type| {
+            let id = old_type.0 as usize;
+            let slot = self.slots.get_mut(id)?;
+            if *slot == SLOT_NONE {
+                return None;
+            }
+            if *slot == SLOT_UNCACHED || self.slot_memo_mode != MemoMode::On {
+                let found = ast.color_slot_of(self.colors[id].as_ref().unwrap());
+                assert!(*slot == SLOT_UNCACHED || *slot == found);
+                *slot = found;
+            }
+            Some(*slot)
+        });
+        self.convert_loaded_props(ast, (start, end));
+    }
+
+    /// `convert_props` for the nodes in these slots (`loaded_script_nodes`).
+    fn convert_loaded_props(&mut self, ast: &mut Ast, nodes: (u32, u32)) {
+        ast.convert_props_in_range(nodes, UNTYPED_RELEVANT_MASK, doc_conversion, |ast, n| {
+            self.convert_props(ast, n)
+        });
     }
 
     fn traverse_verified(
@@ -762,28 +965,45 @@ impl RemoveTypesAndApplyColors {
         n: NodeId,
         ref_lookup: Option<(&ShardView, &[i32])>,
     ) {
+        if n.is_script(ast)
+            && let Some((nodes, added)) = loaded_script_nodes(ast, n)
+        {
+            let mut before = Vec::new();
+            let mut child = n.get_first_child(ast);
+            while child != added {
+                let c = child.unwrap();
+                NodeBeforeConversion::collect(ast, c, &mut before);
+                child = c.get_next(ast);
+            }
+            before.push(NodeBeforeConversion::of(ast, n));
+            self.convert_loaded_nodes(ast, nodes);
+            while let Some(c) = child {
+                child = c.get_next(ast);
+                self.traverse_verified(ast, c, ref_lookup);
+            }
+            for node in before {
+                self.check_converted(ast, &node, ref_lookup);
+            }
+            return;
+        }
         let mut child = n.get_first_child(ast);
         while let Some(c) = child {
             let next = c.get_next(ast);
             self.traverse_verified(ast, c, ref_lookup);
             child = next;
         }
-        let orig_type = if n.has_jstype(ast) {
-            n.get_jstype(ast)
-        } else {
-            None
-        };
-        let orig_type_before_cast = n.get_jstype_before_cast(ast);
-        let orig_jsdoc = n.get_jsdoc_info(ast);
-        let orig_color = if n.has_color(ast) {
-            n.get_color(ast)
-        } else {
-            None
-        };
-        let was_cast = n.is_color_from_type_cast(ast);
-
+        let before = NodeBeforeConversion::of(ast, n);
         self.visit_fast(ast, n);
+        self.check_converted(ast, &before, ref_lookup);
+    }
 
+    fn check_converted(
+        &self,
+        ast: &mut Ast,
+        before: &NodeBeforeConversion,
+        ref_lookup: Option<(&ShardView, &[i32])>,
+    ) {
+        let n = before.node;
         assert!(
             !n.has_jstype(ast),
             "CLOSURE_RS_FAST_TYPES_TO_COLORS=verify: jstype not cleared on {n:?}"
@@ -793,14 +1013,15 @@ impl RemoveTypesAndApplyColors {
             "CLOSURE_RS_FAST_TYPES_TO_COLORS=verify: type decl props not cleared on {n:?}"
         );
         let ref_jsdoc =
-            JSDocSerializer::convert_jsdoc_info_for_optimizations(ast, orig_jsdoc.as_deref());
+            JSDocSerializer::convert_jsdoc_info_for_optimizations(ast, before.jsdoc.as_deref());
         assert_opt_jsdoc_eq(
             n.get_jsdoc_info_ref(ast).map(Arc::as_ref),
             ref_jsdoc.as_deref(),
             "typed JSDoc",
             n,
         );
-        let expected_color = orig_type
+        let expected_color = before
+            .jstype
             .and_then(|id| {
                 let idx = id.0 as usize;
                 if let Some((ref_shard, seen_pointers)) = ref_lookup {
@@ -813,7 +1034,7 @@ impl RemoveTypesAndApplyColors {
                     self.colors.get(idx).and_then(Clone::clone)
                 }
             })
-            .or(orig_color);
+            .or_else(|| before.color.clone());
         assert_eq!(
             n.get_color(ast),
             expected_color,
@@ -821,8 +1042,17 @@ impl RemoveTypesAndApplyColors {
         );
         assert_eq!(
             n.is_color_from_type_cast(ast),
-            was_cast || orig_type_before_cast.is_some(),
+            before.is_color_from_type_cast || before.has_type_before_cast,
             "CLOSURE_RS_FAST_TYPES_TO_COLORS=verify: color_from_type_cast mismatch on {n:?}"
+        );
+        let mut unrelated = before.other_props;
+        if before.has_type_before_cast {
+            unrelated |= 1 << Prop::COLOR_FROM_CAST as u8;
+        }
+        assert_eq!(
+            ast.prop_state(n).0 & !UNTYPED_RELEVANT_MASK,
+            unrelated,
+            "CLOSURE_RS_FAST_TYPES_TO_COLORS=verify: other properties changed on {n:?}"
         );
     }
 
@@ -847,6 +1077,118 @@ impl RemoveTypesAndApplyColors {
             // a more specific color
             n.set_color_from_type_cast(ast);
         }
+    }
+}
+
+impl ConvertTypesToColors {
+    /// Rust-only (performance divergence): Java walks the tree to gather its types and properties
+    /// and again to give the nodes the colors of their types. A node's color is an index into a
+    /// table here, so the first walk can already store the indices; the colors are put into the
+    /// table when the types are known. Nothing reads the types of nodes in between. The properties
+    /// of the nodes are converted after that, as in Java. Returns false, with nothing done, for a
+    /// tree with parts that only one of the two walks visits.
+    fn gather_and_convert(
+        &self,
+        compiler: &mut AbstractCompiler,
+        externs_and_js_root: NodeId,
+        color_pool_builder: &mut super::color_pool::Builder,
+    ) -> bool {
+        let mode = *ONE_COLOR_WALK;
+        if mode == MemoMode::Off
+            || fast_types_to_colors_mode() != FastTypesToColorsMode::On
+            || *DIRECT_COLOR_POOL != MemoMode::On
+            || compiler.any_node_has_prop(SHADOW_PROP_MASK)
+        {
+            return false;
+        }
+        let roots: Vec<NodeId> = externs_and_js_root.children(compiler).collect();
+        let mut scripts = Vec::new();
+        for &root in &roots {
+            for script in root.children(compiler) {
+                if !root.is_root(compiler)
+                    || !script.is_script(compiler)
+                    || NodeUtil::is_from_type_summary(compiler, script)
+                {
+                    return false;
+                }
+                scripts.push((script, loaded_script_nodes(compiler, script)));
+            }
+        }
+
+        let expected = (mode == MemoMode::Verify).then(|| {
+            let mut before = Vec::new();
+            NodeBeforeConversion::collect(compiler, externs_and_js_root, &mut before);
+            (
+                before,
+                gathered_for_verification(compiler, externs_and_js_root),
+            )
+        });
+
+        let type_count = compiler.get_type_registry().type_count();
+        let ast = &mut compiler.ast;
+        let mut pending = ast.pending_colors(type_count);
+        for &(script, loaded) in &scripts {
+            let nodes = loaded.map_or(0..0, |((start, end), _)| start..end);
+            ast.replace_jstypes_in_postorder(
+                script,
+                &PROPERTY_TOKENS,
+                UNTYPED_RELEVANT_MASK,
+                nodes,
+                &mut pending,
+            );
+        }
+        let mut properties =
+            LookupSet::with_capacity((ast.node_count() as usize / 16).clamp(256, 8192));
+        for &n in &pending.found {
+            collect_property(&mut properties, ast, n);
+        }
+        if let Some((_, (types, names))) = &expected {
+            assert_eq!(&pending.types, types, "CLOSURE_RS_ONE_COLOR_WALK=verify");
+            // Each of the properties is the name of one of these nodes.
+            let is_same = names.len() == properties.len()
+                && pending.found.iter().all(|n| {
+                    let name = n.get_string_ref(ast);
+                    names.contains(name) == properties.contains(name)
+                });
+            assert!(is_same, "CLOSURE_RS_ONE_COLOR_WALK=verify: properties");
+        }
+
+        let (color_pool, colors) = SerializeTypesToPointers::lower_gathered(
+            compiler,
+            &pending.types,
+            properties,
+            self.serialization_options.clone(),
+            color_pool_builder,
+        );
+        let ast = &mut compiler.ast;
+        ast.set_pending_colors(&pending, colors.iter());
+        let len = pending.types.iter().map(|t| t.0 as usize + 1).max();
+        let mut colors_by_type_id = vec![None; len.unwrap_or(0)];
+        for (t, color) in pending.types.iter().zip(colors) {
+            colors_by_type_id[t.0 as usize] = Some(color);
+        }
+        let mut callback = RemoveTypesAndApplyColors::from_colors(colors_by_type_id);
+        for (_, loaded) in scripts {
+            if let Some((nodes, _)) = loaded {
+                callback.convert_loaded_props(ast, nodes);
+            }
+        }
+        for &n in &pending.with_props {
+            callback.convert_props(ast, n);
+        }
+        for root in roots {
+            callback.visit_fast(ast, root);
+        }
+        callback.visit_fast(ast, externs_and_js_root);
+        if let Some((before, _)) = expected {
+            for node in before {
+                callback.check_converted(ast, &node, None);
+            }
+        }
+
+        compiler.clear_js_type_registry();
+        compiler.set_color_registry(Arc::clone(color_pool.get_registry()));
+        true
     }
 }
 
@@ -882,6 +1224,10 @@ impl CompilerPass for ConvertTypesToColors {
         if direct_mode != MemoMode::Off && !compiler.is_debug_logging_enabled() {
             let mut color_pool_builder = ColorPool::builder();
             compiler.init_runtime_library_typed_asts(Some(&mut color_pool_builder));
+
+            if self.gather_and_convert(compiler, externs_and_js_root, &mut color_pool_builder) {
+                return;
+            }
 
             if direct_mode == MemoMode::Verify || fast_mode == FastTypesToColorsMode::Verify {
                 let mut ref_builder = color_pool_builder.clone_registered_shards_for_verify();
@@ -1044,8 +1390,7 @@ fn verify_direct_matches_reference(
     for ((dk, dv), (rk, rv)) in d_graph.iter().zip(r_graph.iter()) {
         assert_color_exact(dk, rk, "disambiguation_graph key");
         assert_eq!(
-            dv.iter().collect::<Vec<_>>(),
-            rv.iter().collect::<Vec<_>>(),
+            dv, rv,
             "CLOSURE_RS_DIRECT_COLOR_POOL=verify: disambiguation_graph value order mismatch"
         );
     }

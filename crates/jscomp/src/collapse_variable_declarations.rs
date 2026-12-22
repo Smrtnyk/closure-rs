@@ -64,7 +64,7 @@ use crate::{
 use closure_rhino::fast_hash::IndexSet;
 use closure_rhino::{
     check_state,
-    node::{Ast, NodeId},
+    node::{Ast, NodeId, TokenSet},
     token::Token,
 };
 
@@ -122,42 +122,12 @@ impl CollapseVariableDeclarations {
     }
 
     fn walk_subtree(ast: &Ast, n: NodeId, out: &mut Vec<Collapse>) {
-        if n.is_class_members(ast) {
-            let mut child = n.get_first_child(ast);
-            while let Some(c) = child {
-                let next = c.get_next(ast);
-                if c.is_computed_prop(ast) || c.is_computed_field_def(ast) {
-                    Self::walk_subtree(ast, c.get_first_child(ast).unwrap(), out);
-                }
-                child = next;
+        static DECLARATIONS: TokenSet = TokenSet::of(&[Token::VAR, Token::LET, Token::CONST]);
+        n.skim_visits(ast, &DECLARATIONS, &mut |n, _| {
+            if Self::is_collapse_start(ast, n) {
+                out.push(Collapse::new(n));
             }
-            let mut child = n.get_first_child(ast);
-            while let Some(c) = child {
-                let next = c.get_next(ast);
-                match c.get_token(ast) {
-                    Token::COMPUTED_PROP => {
-                        Self::walk_subtree(ast, c.get_last_child(ast).unwrap(), out);
-                    }
-                    Token::COMPUTED_FIELD_DEF => {
-                        if c.has_two_children(ast) {
-                            Self::walk_subtree(ast, c.get_last_child(ast).unwrap(), out);
-                        }
-                    }
-                    _ => Self::walk_subtree(ast, c, out),
-                }
-                child = next;
-            }
-            return;
-        }
-        let mut child = n.get_first_child(ast);
-        while let Some(c) = child {
-            let next = c.get_next(ast);
-            Self::walk_subtree(ast, c, out);
-            child = next;
-        }
-        if Self::is_collapse_start(ast, n) {
-            out.push(Collapse::new(n));
-        }
+        });
     }
 
     fn gather_fast(ast: &Ast, root: NodeId) -> Vec<Collapse> {

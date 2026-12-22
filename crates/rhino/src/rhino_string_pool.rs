@@ -82,32 +82,21 @@ fn pool_hash_from_key(key: u32) -> u64 {
 fn entry_pool_hash(entry: &JsString) -> u64 {
     pool_hash_from_key(entry.hash_bits_u32())
 }
-#[inline]
-fn units_eq_narrow(units: &[u16], narrow: &[u8]) -> bool {
-    units.len() == narrow.len()
-        && units
-            .iter()
-            .zip(narrow.iter())
-            .all(|(&u, &b)| u == u16::from(b))
-}
-#[inline]
-fn units_eq_wide_le(units: &[u16], wide_le: &[u8]) -> bool {
-    units.len() * 2 == wide_le.len()
-        && units
-            .iter()
-            .zip(wide_le.as_chunks::<2>().0.iter())
-            .all(|(&u, &pair)| u == u16::from_le_bytes(pair))
-}
-
-fn shard(hash: u64) -> &'static Mutex<Interner> {
-    let shards = INTERNER.get_or_init(|| {
+fn shards() -> &'static [Mutex<Interner>] {
+    INTERNER.get_or_init(|| {
         (0..1 << SHARD_BITS)
             .map(|_| Mutex::new(Interner::with_capacity(SHARD_INITIAL_CAP)))
             .collect()
-    });
+    })
+}
+#[inline]
+fn shard_index(hash: u64) -> usize {
     // The table uses low bits for the bucket and high bits for the control tag. Keep
     // both available within each shard.
-    &shards[(hash >> 32) as usize & ((1 << SHARD_BITS) - 1)]
+    (hash >> 32) as usize & ((1 << SHARD_BITS) - 1)
+}
+fn shard(hash: u64) -> &'static Mutex<Interner> {
+    &shards()[shard_index(hash)]
 }
 impl RhinoStringPool {
     /// Rust-only (performance divergence): O(1) table for 1-character ASCII strings (heavily
@@ -223,6 +212,19 @@ impl RhinoStringPool {
             }
         })
     }
+    /// Rust-only (performance divergence): `addOrGet` of a string of the binary with its
+    /// precomputed `JsString::hash_bits_u32`: its code units are not copied. The string is
+    /// expected to be new, so the thread's cache is left out.
+    pub fn add_or_get_static(key: u32, units: &'static [u16]) -> JsString {
+        debug_assert_eq!(key, JsString::key_of_units(units));
+        Self::intern_shared(units, key, pool_hash_from_key(key), || {
+            if refcounted_names() {
+                JsString::from_slice_with_key(key, units)
+            } else {
+                JsString::interned_static_with_key(key, units)
+            }
+        })
+    }
     /// `addOrGet` of the string of `units` (the same entry `add_or_get(JsString::from_slice(units))`
     /// returns) without a temporary string on a hit.
     #[inline]
@@ -235,92 +237,109 @@ impl RhinoStringPool {
         Self::add_or_get_units_cached(units)
     }
 
-    /// Rust-only (performance divergence): batch-interns a deduplicated table of packed interned
-    /// strings (`header: u32 = (len << 1) | narrow`, followed by `len` narrow bytes or `len * 2`
-    /// little-endian UTF-16 bytes) using at most one mutex lock per pool shard (64 locks total).
-    pub(crate) fn intern_unique_from_packed(
-        mut bytes: &[u8],
-        count: usize,
-    ) -> (Vec<JsString>, Vec<Option<&'static JsString>>) {
-        let num_shards = 1usize << SHARD_BITS;
-        let shard_mask = num_shards - 1;
-        type PackedStringEntry<'a> = (usize, u32, u64, bool, &'a [u8]);
-        let mut buckets: Vec<Vec<PackedStringEntry<'_>>> = (0..num_shards)
-            .map(|_| Vec::with_capacity(count / num_shards + 8))
+    /// Rust-only (performance divergence): the table `intern_unique_packed` reads for the distinct
+    /// strings `strings`, written when the bundled externs are built: the strings ordered by pool
+    /// shard (then by index), as columns of `u32`s (the number of strings in each shard, the
+    /// indices, the keys and the lengths) and the code units.
+    pub(crate) fn pack_unique<'a>(strings: impl Iterator<Item = &'a Vec<u16>>) -> Vec<u8> {
+        let mut entries: Vec<(usize, u32, u32, &[u16])> = strings
+            .enumerate()
+            .map(|(i, units)| {
+                let key = JsString::key_of_units(units);
+                let shard = shard_index(pool_hash_from_key(key));
+                (
+                    shard,
+                    u32::try_from(i).expect("string count"),
+                    key,
+                    &**units,
+                )
+            })
             .collect();
-        for idx in 0..count {
-            let (header_bytes, rest) = bytes
-                .split_first_chunk::<4>()
-                .expect("packed string header");
-            let header = u32::from_le_bytes(*header_bytes);
-            let narrow = header & 1 != 0;
-            let len = (header >> 1) as usize;
-            let byte_len = if narrow { len } else { len * 2 };
-            let (data, rest) = rest.split_at(byte_len);
-            bytes = rest;
-            let key = if narrow {
-                JsString::key_of_narrow_bytes(data)
-            } else {
-                JsString::key_of_wide_le_bytes(data)
-            };
-            let hash = pool_hash_from_key(key);
-            let shard_idx = ((hash >> 32) as usize) & shard_mask;
-            buckets[shard_idx].push((idx, key, hash, narrow, data));
+        entries.sort_unstable_by_key(|&(shard, i, ..)| (shard, i));
+        let mut counts = [0u32; 1 << SHARD_BITS];
+        for (shard, ..) in &entries {
+            counts[*shard] += 1;
         }
-        assert!(bytes.is_empty(), "trailing bytes in packed string table");
-        let shards = INTERNER.get_or_init(|| {
-            (0..num_shards)
-                .map(|_| Mutex::new(Interner::with_capacity(SHARD_INITIAL_CAP)))
-                .collect()
-        });
+        let numbers = counts
+            .into_iter()
+            .chain(entries.iter().map(|e| e.1))
+            .chain(entries.iter().map(|e| e.2))
+            .chain(entries.iter().map(|e| e.3.len() as u32));
+        numbers
+            .flat_map(u32::to_le_bytes)
+            .chain(
+                entries
+                    .iter()
+                    .flat_map(|e| e.3)
+                    .copied()
+                    .flat_map(u16::to_le_bytes),
+            )
+            .collect()
+    }
+
+    /// Rust-only (performance divergence): interns the strings of a `pack_unique` table with one
+    /// lock per pool shard and one block for all their code units. Returns the pool's entry of
+    /// each string, 1-based (the first is `None`), and, when the pool keeps reference-counted
+    /// strings, whose entries have no permanent address, the entries themselves (0-based).
+    pub(crate) fn intern_unique_packed(
+        bytes: &[u8],
+    ) -> (Vec<Option<&'static JsString>>, Vec<JsString>) {
+        let number = |b: &[u8; 4]| u32::from_le_bytes(*b);
+        let (counts, rest) = bytes.split_at(4 << SHARD_BITS);
+        let counts = counts.as_chunks::<4>().0;
+        let count = counts.iter().map(|b| number(b) as usize).sum::<usize>();
+        let (indices, rest) = rest.split_at(4 * count);
+        let (keys, rest) = rest.split_at(4 * count);
+        let (lengths, units) = rest.split_at(4 * count);
+        let units: Vec<u16> = units
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&b| u16::from_le_bytes(b))
+            .collect();
+        // The entries stay in the pool, which never frees a string, for the rest of the process.
+        let mut units: &'static [u16] = units.leak();
         let refcounted = refcounted_names();
-        let mut out: Vec<JsString> = vec![JsString::default(); count];
-        let mut out_static: Vec<Option<&'static JsString>> = vec![None; count];
-        let mut scratch: Vec<u16> = Vec::new();
-        for (shard_idx, entries) in buckets.into_iter().enumerate() {
-            if entries.is_empty() {
-                continue;
-            }
-            let mut pool = shards[shard_idx].lock().unwrap();
-            pool.reserve(entries.len(), entry_pool_hash);
-            for (out_idx, key, hash, narrow, data) in entries {
-                let found = if narrow {
-                    pool.find(hash, |entry| {
-                        entry.hash_bits_u32() == key && units_eq_narrow(entry.as_units(), data)
-                    })
-                } else {
-                    pool.find(hash, |entry| {
-                        entry.hash_bits_u32() == key && units_eq_wide_le(entry.as_units(), data)
-                    })
-                };
-                let s = if let Some(existing) = found {
-                    existing.clone()
-                } else {
-                    scratch.clear();
-                    if narrow {
-                        scratch.extend(data.iter().copied().map(u16::from));
-                    } else {
-                        scratch.extend(
-                            data.as_chunks::<2>()
-                                .0
-                                .iter()
-                                .copied()
-                                .map(u16::from_le_bytes),
-                        );
+        let mut permanent = vec![None; count + 1];
+        let mut entries = vec![JsString::default(); if refcounted { count } else { 0 }];
+        let mut strings = indices
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(keys.as_chunks::<4>().0)
+            .zip(lengths.as_chunks::<4>().0);
+        for (shard, in_shard) in shards().iter().zip(counts) {
+            let in_shard = number(in_shard) as usize;
+            let mut pool = shard.lock().unwrap();
+            pool.reserve(in_shard, entry_pool_hash);
+            for ((index, key), length) in strings.by_ref().take(in_shard) {
+                let (index, key) = (number(index) as usize, number(key));
+                let (string, rest) = units.split_at(number(length) as usize);
+                units = rest;
+                let hash = pool_hash_from_key(key);
+                let found = pool.find(hash, |entry| {
+                    entry.hash_bits_u32() == key && entry.as_units() == string
+                });
+                let entry = match found {
+                    Some(entry) => entry.clone(),
+                    None => {
+                        let entry = if refcounted {
+                            JsString::from_slice_with_key(key, string)
+                        } else {
+                            JsString::interned_static_with_key(key, string)
+                        };
+                        pool.insert_unique(hash, entry.clone(), entry_pool_hash);
+                        entry
                     }
-                    let interned = if refcounted {
-                        JsString::from_slice_with_key(key, &scratch)
-                    } else {
-                        JsString::interned_copy_with_key(key, &scratch)
-                    };
-                    pool.insert_unique(hash, interned.clone(), entry_pool_hash);
-                    interned
                 };
-                out_static[out_idx] = s.as_static_ref();
-                out[out_idx] = s;
+                permanent[index + 1] = entry.as_static_ref();
+                if refcounted {
+                    entries[index] = entry;
+                }
             }
         }
-        (out, out_static)
+        assert!(units.is_empty(), "trailing units in packed string table");
+        (permanent, entries)
     }
 
     fn intern_shared(
@@ -414,7 +433,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn narrow_and_wide_keys_match_key_of_units() {
+    fn narrow_keys_match_key_of_units() {
         for len in (0..=17usize).chain([511, 512, 513, 600]) {
             let narrow: Vec<u8> = (0..len)
                 .map(|i| (i as u8).wrapping_mul(37).wrapping_add(11))
@@ -425,58 +444,38 @@ mod tests {
                 JsString::key_of_units(&narrow_u16),
                 "narrow len={len}"
             );
-
-            let wide_u16: Vec<u16> = (0..len)
-                .map(|i| 0x0100u16.wrapping_add((i as u16).wrapping_mul(257)))
-                .collect();
-            let mut wide_le = Vec::with_capacity(len * 2);
-            for &u in &wide_u16 {
-                wide_le.extend_from_slice(&u.to_le_bytes());
-            }
-            assert_eq!(
-                JsString::key_of_wide_le_bytes(&wide_le),
-                JsString::key_of_units(&wide_u16),
-                "wide len={len}"
-            );
         }
     }
 
     #[test]
-    fn intern_unique_from_packed_matches_add_or_get() {
-        let mut bytes = Vec::new();
-        let samples: [&[u16]; 4] = [
-            &[],
-            &[
-                b'w' as u16,
-                b'i' as u16,
-                b'n' as u16,
-                b'd' as u16,
-                b'o' as u16,
-                b'w' as u16,
-            ],
-            &[0x00ff, 0x00e9, 0x0061],
-            &[0x0061, 0xd83d, 0xde42, 0x03b1],
+    fn intern_unique_packed_matches_add_or_get() {
+        let mut samples: Vec<Vec<u16>> = vec![
+            vec![],
+            "window".encode_utf16().collect(),
+            vec![0x00ff, 0x00e9, 0x0061],
+            vec![0x0061, 0xd83d, 0xde42, 0x03b1],
+            vec![0xdc00],
+            vec![b'x' as u16; 600],
         ];
-        for units in samples {
-            let narrow = units.iter().all(|&u| u <= 255);
-            let header = ((units.len() as u32) << 1) | u32::from(narrow);
-            bytes.extend_from_slice(&header.to_le_bytes());
-            if narrow {
-                bytes.extend(units.iter().map(|&u| u as u8));
-            } else {
-                for &u in units {
-                    bytes.extend_from_slice(&u.to_le_bytes());
-                }
-            }
-        }
-        let (interned, statics) = RhinoStringPool::intern_unique_from_packed(&bytes, samples.len());
-        assert_eq!(interned.len(), samples.len());
+        samples.extend((0..500).map(|i| format!("packed{i}").encode_utf16().collect()));
+        // Some of the strings are in the pool already, some are not.
+        let before: Vec<JsString> = samples
+            .iter()
+            .step_by(3)
+            .map(|units| RhinoStringPool::add_or_get_slice(units))
+            .collect();
+        let bytes = RhinoStringPool::pack_unique(samples.iter());
+        let (permanent, refcounted) = RhinoStringPool::intern_unique_packed(&bytes);
+        assert_eq!(permanent.len(), samples.len() + 1);
+        assert!(permanent[0].is_none());
         for (i, units) in samples.iter().enumerate() {
-            let expected = RhinoStringPool::add_or_get_slice(units);
-            assert!(interned[i].ptr_eq(&expected));
-            if let Some(st) = statics[i] {
-                assert!(st.ptr_eq(&expected));
-            }
+            let entry = permanent[i + 1].unwrap_or_else(|| &refcounted[i]);
+            assert_eq!(entry.as_units(), units);
+            assert_eq!(entry.hash_bits_u32(), JsString::key_of_units(units));
+            assert!(entry.ptr_eq(&RhinoStringPool::add_or_get_slice(units)));
+        }
+        for (entry, expected) in permanent[1..].iter().step_by(3).zip(&before) {
+            assert!(entry.is_none_or(|entry| entry.ptr_eq(expected)));
         }
     }
 }

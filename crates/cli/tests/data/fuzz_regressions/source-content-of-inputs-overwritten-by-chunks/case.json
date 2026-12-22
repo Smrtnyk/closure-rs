@@ -1,0 +1,25 @@
+{
+ "argv": [
+  "--js",
+  "a.js",
+  "--js",
+  "b.js",
+  "-O",
+  "SIMPLE",
+  "--chunk",
+  "a:1",
+  "--chunk",
+  "b:1:a",
+  "--chunk_output_path_prefix",
+  "./",
+  "--create_source_map",
+  "%outname%.map",
+  "--source_map_include_content"
+ ],
+ "origin": "The files of the chunks are the inputs; Java reads the inputs when it has opened the files of the first chunk, so that the text of its input is gone and the text of the next one is not (review of the performance work of 20261216.1.0, wrong in earlier releases)",
+ "exit_code": 0,
+ "outputs": [
+  "a.js.map",
+  "b.js.map"
+ ]
+}

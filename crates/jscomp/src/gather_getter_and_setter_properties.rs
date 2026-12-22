@@ -40,7 +40,7 @@ use closure_rhino::fast_hash::{IndexMap, LookupMap};
 use closure_rhino::{
     check_state,
     js_string::JsString,
-    node::{Ast, NodeId, SnapshotUse},
+    node::{Ast, NodeId, SnapshotUse, TokenSet},
     token::Token,
 };
 use std::sync::{Arc, LazyLock};
@@ -279,20 +279,14 @@ impl GatherGetterAndSetterProperties {
         getprop: NodeId,
         emit: &mut impl FnMut(JsString, PropertyAccessKind),
     ) {
-        if getprop.is_get_prop(ast) {
-            let units = getprop.get_string_ref(ast).as_units();
-            // Reject non-matching property names in O(1) before checking `Object.*` helpers
-            // (`"create"` = 6, `"defineProperty"` = 14, `"defineProperties"` = 16).
-            if matches!(units.len(), 6 | 14 | 16)
-                && matches!(units[0], 0x64 /* d */ | 0x63 /* c */)
+        // Reject non-matching property names in O(1) before checking `Object.*` helpers.
+        if Self::may_be_descriptor_helper(ast, getprop) {
+            if NodeUtil::is_object_define_property_definition(ast, n) {
+                Self::emit_define_property(ast, n, emit);
+            } else if NodeUtil::is_object_define_properties_definition(ast, n)
+                || NodeUtil::is_object_create_with_properties_definition(ast, n)
             {
-                if NodeUtil::is_object_define_property_definition(ast, n) {
-                    Self::emit_define_property(ast, n, emit);
-                } else if NodeUtil::is_object_define_properties_definition(ast, n)
-                    || NodeUtil::is_object_create_with_properties_definition(ast, n)
-                {
-                    Self::emit_define_properties(ast, n, emit);
-                }
+                Self::emit_define_properties(ast, n, emit);
             }
         }
     }
@@ -369,6 +363,35 @@ impl GatherGetterAndSetterProperties {
                 Self::emit_descriptor(ast, &property_name, descriptor, emit);
             }
             prop = p.get_next(ast);
+        }
+    }
+
+    /// `walk_subtree` for a whole statement or script. Before the optimization loops no subtree
+    /// token groups say what a subtree has, so a skim looks for the nodes that can give an entry
+    /// first; most statements have none, and the walk in traversal order is not needed.
+    fn walk_item(ast: &Ast, n: NodeId, out: &mut Vec<(JsString, PropertyAccessKind)>) {
+        static SOURCES: TokenSet =
+            TokenSet::of(&[Token::GETTER_DEF, Token::SETTER_DEF, Token::CALL]);
+        if !n.subtree_tokens(ast).is_known()
+            && !n.subtree_has(ast, &SOURCES, |c, token| {
+                token != Token::CALL
+                    || c.get_first_child(ast)
+                        .is_some_and(|callee| Self::may_be_descriptor_helper(ast, callee))
+            })
+        {
+            return;
+        }
+        Self::walk_subtree(ast, n, out);
+    }
+
+    /// Whether `callee` has the name of an `Object.*` function that takes descriptors.
+    #[inline]
+    fn may_be_descriptor_helper(ast: &Ast, callee: NodeId) -> bool {
+        callee.is_get_prop(ast) && {
+            let units = callee.get_string_ref(ast).as_units();
+            // `"create"` = 6, `"defineProperty"` = 14, `"defineProperties"` = 16.
+            matches!(units.len(), 6 | 14 | 16)
+                && matches!(units[0], 0x64 /* d */ | 0x63 /* c */)
         }
     }
 
@@ -529,9 +552,11 @@ impl GatherGetterAndSetterProperties {
             }
             // Rust-only (performance divergence): renaming a plain parameter cannot
             // introduce an accessor or change the callee of an Object.* call.
-            if let Some((_facts, suffix)) =
-                ast.parsed_script_record::<BundledScript>(node, SnapshotUse::SyntaxAndNonParamNames)
-            {
+            if let Some(record) = ast.parsed_script_record_with_generated::<BundledScript>(
+                node,
+                SnapshotUse::SyntaxAndNonParamNames,
+            ) {
+                let suffix = record.rest;
                 if suffix.is_some() {
                     let mut c = suffix;
                     let mut ch = 0usize;
@@ -636,7 +661,7 @@ impl GatherGetterAndSetterProperties {
             &walk_items,
             |item, out| {
                 if item.descend {
-                    Self::walk_subtree(ast, item.node, out);
+                    Self::walk_item(ast, item.node, out);
                 } else {
                     Self::collect_accessors_from_node(ast, item.node, &mut |k, v| out.push((k, v)));
                 }
@@ -846,7 +871,7 @@ impl GatherGetterAndSetterProperties {
                         let item = &walk_items[orig_idx];
                         let mut out = Vec::new();
                         if item.descend {
-                            Self::walk_subtree(ast, item.node, &mut out);
+                            Self::walk_item(ast, item.node, &mut out);
                         } else {
                             Self::collect_accessors_from_node(ast, item.node, &mut |k, v| {
                                 out.push((k, v));

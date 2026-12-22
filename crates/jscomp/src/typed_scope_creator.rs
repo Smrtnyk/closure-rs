@@ -44,7 +44,9 @@ use crate::modules::export::Export;
 use crate::modules::module::Module;
 use crate::modules::module_map::ModuleMap;
 use crate::modules::module_metadata_map::{ModuleMetadataMap, ModuleType};
-use crate::node_traversal::{Callback, NodeTraversal, ScopedCallback, WalkBranch};
+use crate::node_traversal::{
+    Callback, EXPRESSION_TOKENS, NodeTraversal, ScopedCallback, WalkBranch, is_plain_token,
+};
 use crate::node_util::NodeUtil;
 use crate::process_closure_provides_and_requires::{
     ProcessClosureProvidesAndRequires, ProvidedName,
@@ -75,15 +77,16 @@ use closure_rhino::{
     input_id::InputId,
     js_string::JsString,
     jsdoc_info::JSDocInfo,
-    node::{NodeId, Prop, SnapshotUse},
+    node::{NodeId, Prop, SnapshotUse, TokenSet},
     qualified_name::QualifiedName,
     token::Token,
 };
 use std::rc::Rc;
 use std::sync::Arc;
 
+pub(crate) mod extern_inference;
 mod typed_externs;
-pub(crate) use typed_externs::Control as TypedExternsControl;
+pub(crate) use typed_externs::{Control as TypedExternsControl, close_type_resolver};
 
 // port: TypedScopeCreator#MALFORMED_TYPEDEF
 pub static MALFORMED_TYPEDEF: DiagnosticType = DiagnosticType::warning(
@@ -3193,6 +3196,15 @@ impl Callback for AbstractScopeBuilder<'_> {
         false
     }
 
+    /// Expressions other than literals, calls, assignments, functions and classes have no type or
+    /// declaration here; a property that is a statement of its own may be a declaration. No
+    /// deferred action is for them: those are for statements.
+    #[inline(always)]
+    fn passes_over(&self, token: Token, parent: Token) -> bool {
+        EXPRESSION_TOKENS.contains(token)
+            && (parent != Token::EXPR_RESULT || !matches!(token, Token::GETPROP | Token::GETELEM))
+    }
+
     // port: TypedScopeCreator.AbstractScopeBuilder#visit
     fn visit(&mut self, t: &mut NodeTraversal<'_>, n: NodeId, parent: Option<NodeId>) {
         let is_scope_root = parent.is_none();
@@ -3213,9 +3225,11 @@ impl Callback for AbstractScopeBuilder<'_> {
                 .iter()
                 .map(|(_, action)| action.clone())
                 .collect();
-            for action in actions {
+            for (i, action) in actions.into_iter().enumerate() {
+                self.typed_externs.before_deferred(t.get_compiler(), i);
                 self.run_deferred_action(t.get_compiler(), action);
             }
+            self.typed_externs.after_deferred(t.get_compiler());
         }
         typed_externs::after_visit(self, t, n);
     }
@@ -6214,6 +6228,22 @@ impl Callback for FirstOrderFunctionAnalyzer<'_> {
         !(parent == Some(self.externs) && t.in_global_scope() && self.visit_bundled_script(t, n))
     }
 
+    /// `visit` looks at statements, returns, the bodies of arrow functions (which the handler of
+    /// functions traverses) and assigned names; `shouldTraverse` at the root of the sources.
+    #[inline(always)]
+    fn passes_over(&self, token: Token, parent: Token) -> bool {
+        match token {
+            Token::NAME | Token::GETPROP => NEVER_ASSIGNS_CHILD.contains(parent),
+            Token::ROOT
+            | Token::RETURN
+            | Token::VAR
+            | Token::LET
+            | Token::CONST
+            | Token::EXPR_RESULT => false,
+            _ => is_plain_token(token),
+        }
+    }
+
     // port: TypedScopeCreator.FirstOrderFunctionAnalyzer#visit
     fn visit(&mut self, t: &mut NodeTraversal<'_>, n: NodeId, parent: Option<NodeId>) {
         let token = n.get_token(t);
@@ -6325,6 +6355,64 @@ impl Callback for FirstOrderFunctionAnalyzer<'_> {
         Some(self)
     }
 }
+
+/// Tokens whose child is never an lvalue (`NodeUtil.isLValue`).
+static NEVER_ASSIGNS_CHILD: TokenSet = TokenSet::of(&[
+    Token::NAME,
+    Token::GETPROP,
+    Token::GETELEM,
+    Token::CALL,
+    Token::NEW,
+    Token::ARRAYLIT,
+    Token::EXPR_RESULT,
+    Token::RETURN,
+    Token::THROW,
+    Token::IF,
+    Token::CASE,
+    Token::SWITCH,
+    Token::WHILE,
+    Token::HOOK,
+    Token::COMMA,
+    Token::TYPEOF,
+    Token::VOID,
+    Token::DELPROP,
+    Token::IN,
+    Token::INSTANCEOF,
+    Token::AND,
+    Token::OR,
+    Token::COALESCE,
+    Token::NOT,
+    Token::BITNOT,
+    Token::NEG,
+    Token::POS,
+    Token::ADD,
+    Token::SUB,
+    Token::MUL,
+    Token::DIV,
+    Token::MOD,
+    Token::EXPONENT,
+    Token::BITAND,
+    Token::BITOR,
+    Token::BITXOR,
+    Token::LSH,
+    Token::RSH,
+    Token::URSH,
+    Token::EQ,
+    Token::NE,
+    Token::SHEQ,
+    Token::SHNE,
+    Token::LT,
+    Token::LE,
+    Token::GT,
+    Token::GE,
+    Token::OPTCHAIN_GETPROP,
+    Token::OPTCHAIN_GETELEM,
+    Token::OPTCHAIN_CALL,
+    Token::ITER_SPREAD,
+    Token::OBJECT_SPREAD,
+    Token::TEMPLATELIT_SUB,
+    Token::CAST,
+]);
 
 /// Symbols that are defined in the language spec.
 ///

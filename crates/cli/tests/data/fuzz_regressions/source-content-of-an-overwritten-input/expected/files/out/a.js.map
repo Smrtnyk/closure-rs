@@ -1,0 +1,9 @@
+{
+"version":3,
+"file":"./a.js",
+"lineCount":1,
+"mappings":"AAAA,IAAIA,EAAI;",
+"sources":["a.js"],
+"sourcesContent":["var a = 1;\n"],
+"names":["a"]
+}

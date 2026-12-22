@@ -77,8 +77,17 @@ impl Util {
     /// Rust-only (performance divergence): escape UTF-16 code units straight to the destination.
     /// The result is ASCII. Bounded writes avoid building a second copy of embedded source files.
     pub(crate) fn write_escaped_string(out: &mut dyn Write, s: &JsString) -> fmt::Result {
+        // Nearly all strings are names, for which clearing the large buffer is most of the work.
+        if s.length() < 64 {
+            Self::write_escaped_units::<512>(out, s)
+        } else {
+            Self::write_escaped_units::<16384>(out, s)
+        }
+    }
+
+    fn write_escaped_units<const BUFFER: usize>(out: &mut dyn Write, s: &JsString) -> fmt::Result {
         let units = s.as_units();
-        let mut buf = [0u8; 16384];
+        let mut buf = [0u8; BUFFER];
         buf[0] = b'"';
         let mut len = 1;
         let mut i = 0;

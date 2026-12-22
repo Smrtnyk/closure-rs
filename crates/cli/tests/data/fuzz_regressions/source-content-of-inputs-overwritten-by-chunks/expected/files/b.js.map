@@ -1,0 +1,9 @@
+{
+"version":3,
+"file":"./b.js",
+"lineCount":1,
+"mappings":"AAAA,IAAIA,EAAI,CAAJA,CAAMC,CAAA,EAAKC,QAAQC,IAAR,CAAYH,CAAZ;",
+"sources":["b.js"],
+"sourcesContent":["var b = 2+f(); console.log(b)\n"],
+"names":["b","f","console","log"]
+}

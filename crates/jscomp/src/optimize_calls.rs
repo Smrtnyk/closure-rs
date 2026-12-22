@@ -40,6 +40,9 @@ use std::any::Any;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
+mod bundled_references;
+use bundled_references::BundledReferences;
+
 /// Rust-only (performance divergence): `CLOSURE_RS_OPTCALLS_PARALLEL_SCREEN=off|verify`
 /// (default `on`) controls parallel candidate screening in `OptimizeParameters` and
 /// `OptimizeReturns`.
@@ -95,6 +98,7 @@ where
 pub struct OptimizeCalls {
     passes: Vec<Box<dyn CallGraphCompilerPass>>,
     consider_externs: bool,
+    leave_out_unused_externs: bool,
 }
 
 pub struct Builder {
@@ -104,6 +108,7 @@ pub struct Builder {
     compiler: bool,
     passes: Vec<Box<dyn CallGraphCompilerPass>>,
     consider_externs: Option<bool>, // Nullable to force users to specify a value.
+    leave_out_unused_externs: bool,
 }
 
 impl Builder {
@@ -121,6 +126,14 @@ impl Builder {
         self
     }
 
+    /// Rust-only (performance divergence): lets the [`ReferenceMap`] lack references in the
+    /// bundled externs that make no difference to PureFunctionIdentifier, the only pass this is
+    /// for (`optimize_calls/bundled_references.rs`). See [`ReferenceMap::lacks_unused_externs`].
+    pub fn leave_out_unused_externs(mut self, b: bool) -> Self {
+        self.leave_out_unused_externs = b;
+        self
+    }
+
     // port: OptimizeCalls.Builder#addPass
     pub fn add_pass(mut self, pass: Box<dyn CallGraphCompilerPass>) -> Self {
         self.passes.push(pass);
@@ -132,7 +145,9 @@ impl Builder {
         check_not_null!(self.compiler.then_some(()));
         let consider_externs = check_not_null!(self.consider_externs);
 
-        OptimizeCalls::new(self.passes, consider_externs)
+        let mut result = OptimizeCalls::new(self.passes, consider_externs);
+        result.leave_out_unused_externs = self.leave_out_unused_externs;
+        result
     }
 
     // port: OptimizeCalls.Builder#Builder
@@ -141,6 +156,7 @@ impl Builder {
             compiler: false,
             passes: Vec::new(),
             consider_externs: None,
+            leave_out_unused_externs: false,
         }
     }
 }
@@ -151,6 +167,7 @@ impl OptimizeCalls {
         Self {
             passes,
             consider_externs,
+            leave_out_unused_externs: false,
         }
     }
 
@@ -288,6 +305,7 @@ impl CompilerPass for OptimizeCalls {
         check_not_null!(compiler.get_extern_property_set_js());
 
         let mut references = ReferenceMap::new();
+        references.lacks_unused_externs = self.leave_out_unused_externs && self.consider_externs;
         let collected_meta = ReferenceMapBuilder::collect(
             compiler,
             externs,
@@ -335,11 +353,38 @@ pub struct ReferenceMap {
     /// Rust-only (performance divergence): set when a `CallGraphCompilerPass` obtains mutable
     /// access to `names`/`props` or inserts references directly, preventing incremental reuse.
     mutated_by_pass: bool,
+    lacks_unused_externs: bool,
 }
 
 impl ReferenceMap {
     fn new() -> Self {
         Self::default()
+    }
+
+    /// Rust-only: whether references in the externs may be missing that make no difference to
+    /// PureFunctionIdentifier (`Builder::leave_out_unused_externs`).
+    pub(crate) fn lacks_unused_externs(&self) -> bool {
+        self.lacks_unused_externs
+    }
+
+    /// Rust-only: the map with all references in the externs.
+    pub(crate) fn with_all_externs(
+        compiler: &mut AbstractCompiler,
+        externs: NodeId,
+        root: NodeId,
+    ) -> Self {
+        let accessor_summary = check_not_null!(compiler.get_accessor_summary()).clone();
+        let mut references = Self::new();
+        ReferenceMapBuilder::collect(
+            compiler,
+            externs,
+            root,
+            true,
+            &accessor_summary,
+            &mut references,
+        );
+        OptimizeCalls::eliminate_accessors_from(compiler, &mut references);
+        references
     }
 
     // port: OptimizeCalls.ReferenceMap#addReference
@@ -2118,6 +2163,7 @@ impl<'a> ReferenceMapBuilder<'a, '_, '_> {
         // non-module script) so multi-script, chunked and single-bundle compilations scan units in
         // parallel while keeping edits localized across runs and merging in exact AST order.
         let mut units: Vec<OptCallUnit> = Vec::new();
+        let mut bundled = references.lacks_unused_externs.then(BundledReferences::new);
         {
             let ast: &Ast = &compiler.ast;
             let coding_convention = compiler.get_coding_convention();
@@ -2193,6 +2239,22 @@ impl<'a> ReferenceMapBuilder<'a, '_, '_> {
                                     st = s.get_next(ast);
                                 }
                                 flush_chunk(&mut units, &mut chunk, &mut chunk_chars);
+                            } else if is_externs
+                                && c.is_script(ast)
+                                && let Some(rest) =
+                                    bundled.as_mut().and_then(|b| b.add_script(ast, c))
+                            {
+                                let nodes: Vec<NodeId> =
+                                    std::iter::successors(rest, |n| n.get_next(ast)).collect();
+                                if !nodes.is_empty() {
+                                    units.push(OptCallUnit {
+                                        script: Some(c),
+                                        parent: Some(c),
+                                        nodes,
+                                        chars: 0,
+                                        visit_only: false,
+                                    });
+                                }
                             } else {
                                 units.push(OptCallUnit {
                                     script: None,
@@ -2325,6 +2387,11 @@ impl<'a> ReferenceMapBuilder<'a, '_, '_> {
                     fail.payload,
                 );
             }
+            if let Some(bundled) = bundled {
+                bundled.add_definitions(&compiler.ast, references, |name| {
+                    global_names.contains(name)
+                });
+            }
             return None;
         }
 
@@ -2448,14 +2515,18 @@ impl<'a> ReferenceMapBuilder<'a, '_, '_> {
         }
 
         let accessors = accessor_summary.get_accessors();
-        let (merged_names, merged_props) = std::thread::scope(|scope| {
-            let names_handle = scope.spawn(move || merge_uncached_buckets(name_buckets, None));
-            let props = merge_uncached_buckets(prop_buckets, Some(accessors));
-            let names = names_handle.join().expect("optcalls name merge panicked");
-            (names, props)
-        });
+        let (merged_names, merged_props) = closure_rhino::helper_threads::run_beside(
+            std::thread::Builder::new(),
+            move || merge_uncached_buckets(name_buckets, None),
+            || merge_uncached_buckets(prop_buckets, Some(accessors)),
+        );
         references.names = merged_names;
         references.props = merged_props;
+        if let Some(bundled) = bundled {
+            bundled.add_definitions(&compiler.ast, references, |name| {
+                global_names.contains(name)
+            });
+        }
         None
     }
 
@@ -2933,21 +3004,11 @@ impl<'a> ReferenceMapBuilder<'a, '_, '_> {
                         local_props: rec_props.local_strings,
                     }
                 };
-                std::thread::scope(|scope| {
-                    let mut handles = Vec::with_capacity(worker_count - 1);
-                    for _ in 1..worker_count {
-                        let h = std::thread::Builder::new()
-                            .name("closure-optcalls".into())
-                            .stack_size(crate::compiler_executor::COMPILER_STACK_SIZE)
-                            .spawn_scoped(scope, run_worker)
-                            .expect("spawn optcalls worker");
-                        handles.push(h);
-                    }
-                    worker_results.push(run_worker());
-                    for h in handles {
-                        worker_results.push(h.join().expect("optcalls worker panicked"));
-                    }
-                });
+                worker_results.extend(closure_rhino::helper_threads::run_on_threads(
+                    worker_count,
+                    || crate::parallel_parse::worker_thread("closure-optcalls"),
+                    run_worker,
+                ));
             }
         }
 
@@ -3253,12 +3314,11 @@ impl<'a> ReferenceMapBuilder<'a, '_, '_> {
             };
 
             if merge_threads >= 2 {
-                let ((n, nm), (p, pm)) = std::thread::scope(|scope| {
-                    let nh = scope.spawn(move || run_names(1));
-                    let p = run_props(merge_threads);
-                    let n = nh.join().expect("optcalls name merge panicked");
-                    (n, p)
-                });
+                let ((n, nm), (p, pm)) = closure_rhino::helper_threads::run_beside(
+                    std::thread::Builder::new(),
+                    move || run_names(1),
+                    || run_props(merge_threads),
+                );
                 (n, nm, p, pm)
             } else {
                 let (n, nm) = run_names(1);
@@ -3272,20 +3332,19 @@ impl<'a> ReferenceMapBuilder<'a, '_, '_> {
             let is_global_ref = &is_global_name;
             let is_not_acc_ref = &is_not_accessor_prop;
             if merge_threads >= 2 {
-                let ((n, nm), (p, pm)) = std::thread::scope(|scope| {
-                    let nh = scope.spawn(move || {
-                        full_merge_symbols(entries_ref, name_uni_ref, is_global_ref, false, 1)
-                    });
-                    let p = full_merge_symbols(
-                        entries_ref,
-                        prop_uni_ref,
-                        is_not_acc_ref,
-                        true,
-                        merge_threads,
-                    );
-                    let n = nh.join().expect("optcalls full name merge panicked");
-                    (n, p)
-                });
+                let ((n, nm), (p, pm)) = closure_rhino::helper_threads::run_beside(
+                    std::thread::Builder::new(),
+                    || full_merge_symbols(entries_ref, name_uni_ref, is_global_ref, false, 1),
+                    || {
+                        full_merge_symbols(
+                            entries_ref,
+                            prop_uni_ref,
+                            is_not_acc_ref,
+                            true,
+                            merge_threads,
+                        )
+                    },
+                );
                 (n, nm, p, pm)
             } else {
                 let (n, nm) =

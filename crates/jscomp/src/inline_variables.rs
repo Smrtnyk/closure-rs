@@ -38,6 +38,7 @@
 use crate::abstract_compiler::AbstractCompiler;
 use crate::abstract_var::AbstractVar;
 use crate::accessor_summary::AccessorSummary;
+use crate::ast_analyzer::{AstAnalyzer, AstAnalyzerContext, TypedAstAnalyzerContext};
 use crate::basic_block::BasicBlock;
 use crate::compiler_pass::CompilerPass;
 use crate::node_iterators::LocalVarMotion;
@@ -61,6 +62,18 @@ use closure_rhino::{check_argument, check_not_null, check_state};
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::{Arc, LazyLock};
+
+/// `CLOSURE_RS_HOISTED_HITS`: `off` looks for the names of hoisted functions in an unchanged clean
+/// function on every run (`HoistedHits`); `verify` looks again on every use of a kept answer and
+/// compares.
+static HOISTED_HITS_MODE: LazyLock<Option<bool>> =
+    LazyLock::new(
+        || match std::env::var("CLOSURE_RS_HOISTED_HITS").as_deref() {
+            Ok("off") => None,
+            Ok("verify") => Some(true),
+            _ => Some(false),
+        },
+    );
 
 static INLINE_VARS_CACHE_ENABLED: LazyLock<bool> =
     LazyLock::new(|| std::env::var("CLOSURE_RS_INLINE_VARS_CACHE").as_deref() != Ok("off"));
@@ -309,6 +322,18 @@ pub(crate) struct CleanLeafInlineEntry {
     pub(crate) free: Option<Arc<CleanLeafFreeSites>>,
 }
 
+/// Rust-only (performance divergence): an unchanged top-level function known to perform no
+/// inlining in `Mode::LOCALS_ONLY`.
+pub(crate) struct CleanGlobalFn {
+    stamp: DeepFunctionStamp,
+    /// The first NAME of each spelling in its parameters and body that is one of
+    /// `InlineVarsCleanCache::hoisted_names`, once a run has looked for them: the names whose
+    /// hoisted functions the traversal of the function would jump to if they are pending
+    /// (`ReferenceCollector`). They are the same while the function is unchanged.
+    /// With the `InlineVarsCleanCache::hoisted_names_round` they were looked for in.
+    hoisted_hits: Option<(u32, Box<[NodeId]>)>,
+}
+
 /// Rust-only (performance divergence): cross-round cache of clean leaf functions for
 /// `InlineVariables`, stored on `AbstractCompiler` and cleared on AST arena reset.
 #[derive(Default)]
@@ -318,7 +343,12 @@ pub(crate) struct InlineVarsCleanCache {
     /// Rust-only (performance divergence): unchanged top-level functions (leaf or non-leaf,
     /// including `let`/`const` blocks and `try`/`catch`) known to perform no inlining in
     /// `Mode::LOCALS_ONLY`.
-    pub(crate) clean_locals_only_global_fns: LookupMap<NodeId, DeepFunctionStamp>,
+    pub(crate) clean_locals_only_global_fns: LookupMap<NodeId, CleanGlobalFn>,
+    /// Rust-only (performance divergence): the names of hoisted global functions that
+    /// `CleanGlobalFn::hoisted_hits` were looked for with.
+    hoisted_names: IndexSet<JsString>,
+    /// Rust-only (performance divergence): how often `hoisted_names` was replaced.
+    hoisted_names_round: u32,
     /// Rust-only (performance divergence): failed `canMoveModerately` walks by initialization
     /// and reference NAME nodes (`MotionMemo`).
     pub(crate) motion_memos: LookupMap<(NodeId, NodeId), MotionMemo>,
@@ -351,6 +381,20 @@ impl InlineVarsCleanCache {
             _ => self.clear(),
         }
         self.env = Some(key);
+    }
+
+    fn keep_clean_global_fn(compiler: &mut AbstractCompiler, fn_node: NodeId) {
+        let stamp = SyntacticScopeCache::deep_function_stamp(compiler, fn_node);
+        compiler
+            .inline_vars_clean_cache
+            .clean_locals_only_global_fns
+            .insert(
+                fn_node,
+                CleanGlobalFn {
+                    stamp,
+                    hoisted_hits: None,
+                },
+            );
     }
 
     fn clear(&mut self) {
@@ -589,7 +633,7 @@ struct PendingLeafRecord {
 
 /// Builds up information about nodes in each scope. When exiting the scope, inspects all
 /// variables in that scope, and inlines any that we can.
-struct InliningBehavior {
+pub(crate) struct InliningBehavior {
     mode: Mode,
     use_cache: bool,
     export_tests_are_pure: bool,
@@ -740,10 +784,11 @@ impl Behavior for InliningBehavior {
         if !self.use_cache || self.mode != Mode::LOCALS_ONLY {
             return false;
         }
-        let Some(&stamp) = compiler
+        let Some(stamp) = compiler
             .inline_vars_clean_cache
             .clean_locals_only_global_fns
             .get(&fn_node)
+            .map(|kept| kept.stamp)
         else {
             return false;
         };
@@ -755,6 +800,76 @@ impl Behavior for InliningBehavior {
                 .remove(&fn_node);
         }
         current
+    }
+
+    fn hoisted_names_collected(&self, compiler: &mut AbstractCompiler, names: &IndexSet<JsString>) {
+        if !self.use_cache || self.mode != Mode::LOCALS_ONLY || HOISTED_HITS_MODE.is_none() {
+            return;
+        }
+        // The kept answers hold for fewer names too: a kept NAME that names no hoisted function
+        // any more resolves to none.
+        let cache = &mut compiler.inline_vars_clean_cache;
+        if !names.iter().all(|name| cache.hoisted_names.contains(name)) {
+            cache.hoisted_names = names.clone();
+            cache.hoisted_names_round += 1;
+        }
+    }
+
+    fn kept_hoisted_hits(
+        &self,
+        compiler: &AbstractCompiler,
+        fn_node: NodeId,
+    ) -> Option<Box<[NodeId]>> {
+        if self.mode != Mode::LOCALS_ONLY {
+            return None;
+        }
+        let cache = &compiler.inline_vars_clean_cache;
+        let kept = cache.clean_locals_only_global_fns.get(&fn_node)?;
+        let (round, hits) = kept.hoisted_hits.as_ref()?;
+        (*round == cache.hoisted_names_round).then(|| hits.clone())
+    }
+
+    fn keep_hoisted_hits(&self, compiler: &mut AbstractCompiler, fn_node: NodeId, hits: &[NodeId]) {
+        let Some(verify) = *HOISTED_HITS_MODE else {
+            return;
+        };
+        if self.mode != Mode::LOCALS_ONLY {
+            return;
+        }
+        let AbstractCompiler {
+            ast,
+            inline_vars_clean_cache: cache,
+            ..
+        } = compiler;
+        let mut seen: IndexSet<&JsString> = IndexSet::default();
+        let first_names: Box<[NodeId]> = hits
+            .iter()
+            .copied()
+            .filter(|name| seen.insert(name.get_string_ref(ast)))
+            .collect();
+        let round = cache.hoisted_names_round;
+        let Some(kept) = cache.clean_locals_only_global_fns.get_mut(&fn_node) else {
+            return;
+        };
+        if verify
+            && let Some((old_round, old)) = &kept.hoisted_hits
+            && *old_round == round
+        {
+            let old_names: IndexSet<&JsString> =
+                old.iter().map(|name| name.get_string_ref(ast)).collect();
+            assert!(
+                seen.iter().all(|name| old_names.contains(*name))
+                    && old.iter().all(|name| is_in_function(ast, *name, fn_node)),
+                "CLOSURE_RS_HOISTED_HITS=verify: a name of a hoisted function in {} is not kept",
+                fn_node.get_location(ast)
+            );
+            return;
+        }
+        kept.hoisted_hits = Some((round, first_names));
+    }
+
+    fn verify_hoisted_hits(&self) -> bool {
+        *HOISTED_HITS_MODE == Some(true)
     }
 
     fn before_traverse_node(
@@ -784,12 +899,7 @@ impl Behavior for InliningBehavior {
         if self.global_fn_stack.last().is_some_and(|&(f, _)| f == n) {
             let (fn_node, dirty) = self.global_fn_stack.pop().unwrap();
             if self.use_cache && self.mode == Mode::LOCALS_ONLY && !dirty {
-                let compiler = t.get_compiler();
-                let fn_stamp = SyntacticScopeCache::deep_function_stamp(compiler, fn_node);
-                compiler
-                    .inline_vars_clean_cache
-                    .clean_locals_only_global_fns
-                    .insert(fn_node, fn_stamp);
+                InlineVarsCleanCache::keep_clean_global_fn(t.get_compiler(), fn_node);
             }
         }
     }
@@ -1230,11 +1340,7 @@ impl InliningBehavior {
         {
             let (fn_node, dirty) = self.global_fn_stack.pop().unwrap();
             if self.use_cache && self.mode == Mode::LOCALS_ONLY && !dirty {
-                let fn_stamp = SyntacticScopeCache::deep_function_stamp(compiler, fn_node);
-                compiler
-                    .inline_vars_clean_cache
-                    .clean_locals_only_global_fns
-                    .insert(fn_node, fn_stamp);
+                InlineVarsCleanCache::keep_clean_global_fn(compiler, fn_node);
             }
         }
     }
@@ -1790,34 +1896,44 @@ impl InliningBehavior {
         initialization: &Reference,
         reference: &Reference,
     ) -> (bool, NodeId, MotionStop) {
-        let mut it =
-            if NodeUtil::is_name_declaration(compiler, Some(initialization.get_parent(compiler))) {
-                let name = initialization.get_node(); // NAME
-                let var = initialization.get_parent(compiler); // VAR/LET/CONST
-                let block = initialization.get_grandparent(compiler).unwrap(); // VAR/LET/CONST container
-                LocalVarMotion::for_var(compiler, name, var, block)
-            } else if initialization.get_parent(compiler).is_assign(compiler) {
-                check_state!(
-                    initialization
-                        .get_grandparent(compiler)
-                        .unwrap()
-                        .is_expr_result(compiler)
-                );
-                let name = initialization.get_node(); // NAME
-                let assign = initialization.get_parent(compiler); // ASSIGN
-                let expr = initialization.get_grandparent(compiler).unwrap(); // EXPR_RESULT
-                let block = expr.get_parent(compiler).unwrap(); // EXPR container
-                LocalVarMotion::for_assign(compiler, name, assign, expr, block)
-            } else {
-                panic!(
-                    "Unexpected initialization parent\n{}",
-                    initialization.get_parent(compiler).to_string_tree(compiler)
-                );
-            };
-        let target_name = reference.get_node();
+        let ast_analyzer = compiler.get_ast_analyzer();
+        Self::walk_moderately_in(
+            compiler,
+            ast_analyzer,
+            initialization.get_node(),
+            reference.get_node(),
+        )
+    }
+
+    /// `walk_moderately` for the NAMEs of the two references, with the compiler's `AstAnalyzer`,
+    /// on whatever holds the AST.
+    fn walk_moderately_in<C: AstAnalyzerContext + ?Sized>(
+        cx: &mut C,
+        ast_analyzer: AstAnalyzer,
+        name: NodeId,
+        target_name: NodeId,
+    ) -> (bool, NodeId, MotionStop) {
+        let ast = cx.get_ast();
+        let parent = name.get_parent(ast).unwrap();
+        let mut it = if NodeUtil::is_name_declaration(ast, Some(parent)) {
+            let var = parent; // VAR/LET/CONST
+            let block = var.get_parent(ast).unwrap(); // VAR/LET/CONST container
+            LocalVarMotion::for_var_in(cx, ast_analyzer, name, var, block)
+        } else if parent.is_assign(ast) {
+            let assign = parent; // ASSIGN
+            let expr = assign.get_parent(ast).unwrap(); // EXPR_RESULT
+            check_state!(expr.is_expr_result(ast));
+            let block = expr.get_parent(ast).unwrap(); // EXPR container
+            LocalVarMotion::for_assign_in(cx, ast_analyzer, name, assign, expr, block)
+        } else {
+            panic!(
+                "Unexpected initialization parent\n{}",
+                parent.to_string_tree(ast)
+            );
+        };
         let mut steps = 0;
         while it.has_next() {
-            let cur_node = it.next(compiler);
+            let cur_node = it.next(cx);
             if cur_node == Some(target_name) {
                 return (true, target_name, MotionStop::Blocked);
             }
@@ -1826,12 +1942,47 @@ impl InliningBehavior {
                 return (false, it.furthest_node(), MotionStop::StepLimit);
             }
         }
-        let stop = if it.traversal_exhausted(compiler) {
+        let stop = if it.traversal_exhausted(cx.get_ast()) {
             MotionStop::Exhausted
         } else {
             MotionStop::Blocked
         };
         (false, it.furthest_node(), stop)
+    }
+
+    /// Rust-only (performance divergence): what `can_inline` answers after its cheap refusals, for
+    /// a screen that has the `Ast` alone (`reference_collector::leaf_screen`): whether `value`,
+    /// which the declaration or assignment of `name` gives a variable, may move to its single read
+    /// `read`. The scopes `can_inline` compares can only refuse more. `ast_analyzer` is one that
+    /// asks for no `JSType` (`ast_analyzer_without_types`).
+    pub(crate) fn may_move_to_read(
+        ast: &Ast,
+        ast_analyzer: &AstAnalyzer,
+        value: NodeId,
+        name: NodeId,
+        read: NodeId,
+    ) -> bool {
+        Self::can_move_aggressively(ast, value)
+            || Self::walk_moderately_in(
+                &mut TypedAstAnalyzerContext {
+                    ast,
+                    type_registry: None,
+                },
+                ast_analyzer.clone(),
+                name,
+                read,
+            )
+            .0
+    }
+
+    /// The compiler's `AstAnalyzer` when it asks for no `JSType`: when it does not use types, or
+    /// the tree has none (they are colors after the checks, or were never made).
+    pub(crate) fn ast_analyzer_without_types(compiler: &AbstractCompiler) -> Option<AstAnalyzer> {
+        let ast_analyzer = compiler.get_ast_analyzer();
+        (!ast_analyzer.uses_types_for_local_optimization()
+            || compiler.has_optimization_colors()
+            || !compiler.has_type_checking_run())
+        .then_some(ast_analyzer)
     }
 
     /// Returns true if the reference is a normal VAR or FUNCTION declaration.
@@ -1926,6 +2077,17 @@ impl VarKey {
     fn of(compiler: &AbstractCompiler, var: VarId) -> Self {
         VarKey(var.get_name(compiler), var.get_scope_root(compiler))
     }
+}
+
+/// Whether `n` is in the function `fn_node` (`CLOSURE_RS_HOISTED_HITS=verify`).
+fn is_in_function(ast: &Ast, mut n: NodeId, fn_node: NodeId) -> bool {
+    while n != fn_node {
+        let Some(parent) = n.get_parent(ast) else {
+            return false;
+        };
+        n = parent;
+    }
+    true
 }
 
 /// Java's `BasicBlock` identity comparison (`declaration.getBasicBlock() !=

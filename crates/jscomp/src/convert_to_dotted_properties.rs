@@ -41,7 +41,7 @@ use closure_rhino::check_state;
 use closure_rhino::{
     ir::IR,
     js_string::JsString,
-    node::{Ast, NodeId},
+    node::{Ast, NodeId, TokenSet},
     token::Token,
 };
 
@@ -491,96 +491,32 @@ impl ConvertToDottedProperties {
         collect_accessors: bool,
         out: &mut Vec<ScanEvent>,
     ) {
-        let tok = n.get_token(ast);
-        let cur_script = if tok == Token::SCRIPT {
-            Some(n)
-        } else {
-            script
-        };
-        if tok == Token::CLASS_MEMBERS {
-            // Exact `NodeTraversal::handle_class_members` order: computed keys first, then each
-            // member's value and the member itself.
-            let mut child = n.get_first_child(ast);
-            while let Some(c) = child {
-                let next = c.get_next(ast);
-                if c.is_computed_prop(ast) || c.is_computed_field_def(ast) {
-                    Self::walk_scan_subtree(
-                        ast,
-                        c.get_first_child(ast).unwrap(),
-                        Some(c),
-                        cur_script,
-                        collect_accessors,
-                        out,
-                    );
-                }
-                child = next;
-            }
-            let mut child = n.get_first_child(ast);
-            while let Some(c) = child {
-                let next = c.get_next(ast);
-                match c.get_token(ast) {
-                    Token::COMPUTED_PROP => {
-                        Self::walk_scan_subtree(
-                            ast,
-                            c.get_last_child(ast).unwrap(),
-                            Some(c),
-                            cur_script,
-                            collect_accessors,
-                            out,
-                        );
-                        Self::visit_scan_node(
-                            ast,
-                            c,
-                            Token::COMPUTED_PROP,
-                            Some(n),
-                            cur_script,
-                            collect_accessors,
-                            out,
-                        );
-                    }
-                    Token::COMPUTED_FIELD_DEF => {
-                        if c.has_two_children(ast) {
-                            Self::walk_scan_subtree(
-                                ast,
-                                c.get_last_child(ast).unwrap(),
-                                Some(c),
-                                cur_script,
-                                collect_accessors,
-                                out,
-                            );
-                        }
-                        Self::visit_scan_node(
-                            ast,
-                            c,
-                            Token::COMPUTED_FIELD_DEF,
-                            Some(n),
-                            cur_script,
-                            collect_accessors,
-                            out,
-                        );
-                    }
-                    _ => {
-                        Self::walk_scan_subtree(
-                            ast,
-                            c,
-                            Some(n),
-                            cur_script,
-                            collect_accessors,
-                            out,
-                        );
-                    }
-                }
-                child = next;
+        /// What `visit_scan_node` looks at.
+        static SCANNED: TokenSet = TokenSet::of(&[
+            Token::COMPUTED_PROP,
+            Token::COMPUTED_FIELD_DEF,
+            Token::GETTER_DEF,
+            Token::SETTER_DEF,
+            Token::STRING_KEY,
+            Token::OPTCHAIN_GETELEM,
+            Token::GETELEM,
+            Token::CALL,
+        ]);
+        if n.is_root(ast) {
+            for child in n.children(ast) {
+                Self::walk_scan_subtree(ast, child, Some(n), script, collect_accessors, out);
             }
             return;
         }
-        let mut child = n.get_first_child(ast);
-        while let Some(c) = child {
-            let next = c.get_next(ast);
-            Self::walk_scan_subtree(ast, c, Some(n), cur_script, collect_accessors, out);
-            child = next;
-        }
-        Self::visit_scan_node(ast, n, tok, parent, cur_script, collect_accessors, out);
+        let script = if n.is_script(ast) { Some(n) } else { script };
+        n.skim_visits(ast, &SCANNED, &mut |found, token| {
+            let parent = if found == n {
+                parent
+            } else {
+                found.get_parent(ast)
+            };
+            Self::visit_scan_node(ast, found, token, parent, script, collect_accessors, out);
+        });
     }
 
     #[inline]

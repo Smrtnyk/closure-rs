@@ -67,6 +67,13 @@ impl UniqueIdSupplier {
         format!("{file_hash_string}${id}")
     }
 
+    /// Rust-only (performance divergence): what `count` calls of `getUniqueId` for `input` do to
+    /// the supplier, for ids that nothing would read.
+    pub(crate) fn skip_unique_ids(&mut self, input: &CompilerInput, count: i32) {
+        let file_path = JsString::from(input.get_source_file().get_name());
+        self.counter_add(file_path.hash_code(), count);
+    }
+
     // port: UniqueIdSupplier#toProto
     pub fn to_proto(&self) -> Vec<UniqueIdProto> {
         let mut result = Vec::new();

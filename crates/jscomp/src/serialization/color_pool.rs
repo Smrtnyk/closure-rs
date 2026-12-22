@@ -17,17 +17,20 @@
 //   src/com/google/javascript/jscomp/serialization/ColorPool.java.
 
 //! Port of serialization/ColorPool.java.
-use super::js_type_reconserializer::{DirectObjectSpec, DirectTypePool, DirectTypeSpec};
+use super::js_type_reconserializer::{
+    DirectOwnProperties, DirectTypePool, DirectTypeSpec, SmallPointerSet, SupertypeEdges,
+};
 use super::malformed_typed_ast_exception::{DebugParam, MalformedTypedAstException};
 use super::string_pool::StringPool;
 use super::type_pointers::{OFFSET_TO_AXIOMATIC_COLOR, TypePointers};
 use super::types_proto::{TypePool, TypeProto, TypeProtoKindCase};
+use closure_jstype::property_map::OwnPropertyNames;
 use closure_rhino::fast_hash::{IndexMap, IndexSet, LookupMap, LookupSet};
 use closure_rhino::js_string::JsString;
 use closure_rhino::jscomp_base::tri::Tri;
-use closure_rhino::jscomp_colors::color::Color;
+use closure_rhino::jscomp_colors::color::{Color, OwnPropertySource, SingleColorFlags};
 use closure_rhino::jscomp_colors::color_id::ColorId;
-use closure_rhino::jscomp_colors::color_registry::{self, ColorRegistry};
+use closure_rhino::jscomp_colors::color_registry::{self, ColorRegistry, SupertypeGraph};
 use closure_rhino::jscomp_colors::standard_colors;
 use closure_rhino::{check_not_null, check_state};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
@@ -49,7 +52,7 @@ struct LazyRuntimeShard {
     types: Arc<TypePool>,
     strings: ShardStrings,
     rt_ids: Arc<[ColorId]>,
-    rt_id_to_idx: LookupMap<ColorId, u32>,
+    rt_index: ColorIdIndex,
     rt_colors: Vec<Option<Color>>,
     rt_state: Vec<u8>,
 }
@@ -191,7 +194,7 @@ impl ColorPool {
         }
         if let Some(lazy) = &self.lazy_runtime {
             let mut guard = lazy.lock().unwrap();
-            if let Some(&rt_idx) = guard.rt_id_to_idx.get(&id) {
+            if let Some(rt_idx) = guard.rt_index.get(id) {
                 return Some(guard.resolve_runtime_idx(rt_idx as usize));
             }
         }
@@ -248,7 +251,9 @@ pub fn default_type_pool() -> Arc<TypePool> {
 /// A view of the pool based on one of the input shards.
 pub struct ShardView {
     trimmed_offset_to_id: Arc<[ColorId]>,
-    prevalidated: bool,
+    /// Rust-only (performance divergence): the positions of the (distinct) ids, when they were
+    /// prepared at build time (`add_prepared_shard`).
+    prepared_index: Option<PreparedColorIds>,
 
     // Fields only present before/while the ColorPool is being built. Null afterwards.
     pools: Mutex<Option<(Arc<TypePool>, ShardStrings)>>,
@@ -263,11 +268,11 @@ impl ShardView {
         type_pool: Arc<TypePool>,
         string_pool: ShardStrings,
         trimmed_offset_to_id: Arc<[ColorId]>,
-        prevalidated: bool,
+        prepared_index: Option<PreparedColorIds>,
     ) -> Self {
         Self {
             trimmed_offset_to_id,
-            prevalidated,
+            prepared_index,
             pools: Mutex::new(Some((type_pool, string_pool))),
             color_pool: OnceLock::new(),
         }
@@ -297,6 +302,33 @@ impl ShardView {
 
     fn pools(&self) -> (Arc<TypePool>, ShardStrings) {
         self.pools.lock().unwrap().as_ref().unwrap().clone()
+    }
+}
+
+/// Rust-only: ids (`ColorId::right_aligned`) in ascending order, with their positions in the shard.
+type PreparedColorIds = &'static [(i64, u32)];
+
+/// Rust-only (performance divergence): finds the definition of a color in a shard.
+enum ColorIdIndex {
+    Prepared(PreparedColorIds),
+    Computed(LookupMap<ColorId, u32>),
+}
+
+impl ColorIdIndex {
+    fn of(shard: &ShardView) -> Self {
+        let ids = shard.trimmed_offset_to_id.iter().copied();
+        shard
+            .prepared_index
+            .map_or_else(|| Self::Computed(ids.zip(0..).collect()), Self::Prepared)
+    }
+    fn get(&self, id: ColorId) -> Option<u32> {
+        match self {
+            Self::Prepared(sorted) => {
+                let found = sorted.binary_search_by_key(&id.right_aligned(), |&(id, _)| id);
+                found.ok().map(|i| sorted[i].1)
+            }
+            Self::Computed(map) => map.get(&id).copied(),
+        }
     }
 }
 
@@ -370,6 +402,148 @@ pub struct Builder {
     reconcilation_debug_stack: Vec<ColorId>,
 }
 
+/// Rust-only: in the index of a color among `PoolOwnProperties`, no definition of that kind.
+const NO_DEFINITION: u32 = u32::MAX;
+
+/// Rust-only (performance divergence): tells the own properties of the colors of a compilation's
+/// pool, which Java collects while it builds the pool. `index` is the color's definition among the
+/// types of the compilation and that among the runtime library's (or `NO_DEFINITION`). Both keep
+/// the order of Java's reconciliation: the runtime library's names come first.
+struct PoolOwnProperties {
+    /// Only properties whose name is in the AST count.
+    ast_properties: LookupSet<JsString>,
+    direct: Vec<DirectOwnProperties>,
+    runtime: Option<(Arc<TypePool>, ShardStrings)>,
+}
+
+impl PoolOwnProperties {
+    fn runtime_names(&self, index: u32) -> impl Iterator<Item = JsString> {
+        let definition = (index != NO_DEFINITION).then(|| {
+            let (types, strings) = self.runtime.as_ref().unwrap();
+            (types.get_type_list()[index as usize].get_object(), strings)
+        });
+        definition.into_iter().flat_map(|(object, strings)| {
+            (0..object.get_own_property_count())
+                .map(move |i| strings.get(object.get_own_property(i)))
+        })
+    }
+    fn direct_names(&self, index: u32) -> &[OwnPropertyNames] {
+        if index == NO_DEFINITION {
+            &[]
+        } else {
+            self.direct[index as usize].as_slice()
+        }
+    }
+}
+
+impl OwnPropertySource for PoolOwnProperties {
+    fn own_properties(&self, (direct, runtime): (u32, u32)) -> IndexSet<JsString> {
+        let mut names: IndexSet<JsString> = self.runtime_names(runtime).collect();
+        for of_type in self.direct_names(direct) {
+            of_type.for_each_filtered(
+                |name| self.ast_properties.contains(name),
+                |name| {
+                    if !names.contains(name) {
+                        names.insert(name.clone());
+                    }
+                },
+            );
+        }
+        names
+    }
+    fn has_own_property(&self, (direct, runtime): (u32, u32), name: &JsString) -> bool {
+        (self
+            .direct_names(direct)
+            .iter()
+            .any(|names| names.contains(name))
+            && self.ast_properties.contains(name))
+            || self.runtime_names(runtime).any(|other| other == *name)
+    }
+    fn visit_own_properties(
+        &self,
+        (direct, runtime): (u32, u32),
+        wanted: &dyn Fn(&JsString) -> bool,
+        visit: &mut dyn FnMut(&JsString),
+    ) {
+        for name in self.runtime_names(runtime) {
+            if wanted(&name) {
+                visit(&name);
+            }
+        }
+        for of_type in self.direct_names(direct) {
+            of_type.for_each_unordered(|name| {
+                if wanted(name) && self.ast_properties.contains(name) {
+                    visit(name);
+                }
+            });
+        }
+    }
+}
+
+/// Rust-only (performance divergence): the supertype edges of a pool made of at most one
+/// registered shard and the types of the compilation, in Java's order (`build`): those of the
+/// shard, then the others.
+fn single_shard_supertypes(
+    shard: Option<&ShardInputs>,
+    rt_colors: &[Option<Color>],
+    rt_direct_ptr: &[u32],
+    direct_edges: &SupertypeEdges,
+    direct_colors: &[Option<Color>],
+) -> SupertypeGraph {
+    let rt_color = |pointer: i32| {
+        if TypePointers::is_axiomatic(pointer) {
+            OFFSET_TO_AXIOMATIC_COLOR[pointer as usize].clone()
+        } else {
+            rt_colors[TypePointers::trim_offset(pointer) as usize]
+                .clone()
+                .unwrap()
+        }
+    };
+    let direct_color = |pointer: i32| direct_colors[pointer as usize].clone().unwrap();
+    let mut rt_edges = SupertypeEdges::default();
+    if let Some(inputs) = shard {
+        for edge in inputs.types.get_disambiguation_edges_list() {
+            let subtype = validate_pointer(edge.get_subtype(), &inputs.view);
+            let supertype = validate_pointer(edge.get_supertype(), &inputs.view);
+            rt_edges.insert(subtype, supertype);
+        }
+    }
+    let mut graph = SupertypeGraph::with_capacity(
+        rt_edges.subtypes().len() + direct_edges.subtypes().len(),
+        rt_edges.subtypes().len() + 2 * direct_edges.subtypes().len(),
+    );
+    let mut added = vec![false; direct_colors.len()];
+    for &subtype in rt_edges.subtypes() {
+        let direct_pointer = if TypePointers::is_axiomatic(subtype) {
+            // The axiomatic colors have the same pointers in every shard.
+            subtype
+        } else {
+            rt_direct_ptr[TypePointers::trim_offset(subtype) as usize] as i32
+        };
+        // `u32::MAX`, for a type that the compilation does not have, is negative.
+        let of_direct = (direct_pointer >= 0).then(|| {
+            added[direct_pointer as usize] = true;
+            direct_edges.supertypes(direct_pointer).map(direct_color)
+        });
+        graph.add(
+            rt_color(subtype),
+            rt_edges
+                .supertypes(subtype)
+                .map(rt_color)
+                .chain(of_direct.into_iter().flatten()),
+        );
+    }
+    for &subtype in direct_edges.subtypes() {
+        if !added[subtype as usize] {
+            graph.add(
+                direct_color(subtype),
+                direct_edges.supertypes(subtype).map(direct_color),
+            );
+        }
+    }
+    graph
+}
+
 static PENDING_COLOR: LazyLock<Color> = LazyLock::new(|| {
     Color::single_builder()
         .set_id(ColorId::from_unsigned(0xDEADBEEF))
@@ -418,7 +592,7 @@ impl Builder {
         self.register_shard(
             type_pool,
             ShardStrings::Serialized(string_pool),
-            false,
+            None,
             create_trimmed_offset_to_id,
         )
     }
@@ -438,29 +612,30 @@ impl Builder {
         self.register_shard(
             Arc::new(type_pool),
             ShardStrings::Interned(strings.into()),
-            false,
+            None,
             |_| Arc::from(ids),
         )
     }
 
     /// Rust-only (performance divergence): register an immutable shard whose `trimmed_offset_to_id`
-    /// table has already been computed and validated once (e.g. cached `runtime_libs.typedast`),
-    /// avoiding repeated per-compile validation and ID hashing.
-    pub(super) fn add_prevalidated_shard(
+    /// table was computed and validated at build time (`runtime_libs.typedast`), with its index
+    /// (see `ColorIdIndex::Prepared`).
+    pub(super) fn add_prepared_shard(
         &mut self,
         type_pool: Arc<TypePool>,
         string_pool: Arc<StringPool>,
-        trimmed_offset_to_id: Arc<[ColorId]>,
+        trimmed_offset_to_id: &[ColorId],
+        index: PreparedColorIds,
     ) -> Arc<ShardView> {
         debug_assert_eq!(
-            trimmed_offset_to_id.as_ref(),
+            trimmed_offset_to_id,
             create_trimmed_offset_to_id(&type_pool).as_ref()
         );
         self.register_shard(
             type_pool,
             ShardStrings::Serialized(string_pool),
-            true,
-            |_| trimmed_offset_to_id,
+            Some(index),
+            |_| trimmed_offset_to_id.into(),
         )
     }
 
@@ -468,7 +643,7 @@ impl Builder {
         &mut self,
         type_pool: Arc<TypePool>,
         string_pool: ShardStrings,
-        prevalidated: bool,
+        prepared_index: Option<PreparedColorIds>,
         color_ids: impl FnOnce(&TypePool) -> Arc<[ColorId]>,
     ) -> Arc<ShardView> {
         check_state!(!self.has_proto_rows, "build has already been called");
@@ -488,7 +663,7 @@ impl Builder {
             type_pool.clone(),
             string_pool,
             trimmed_offset_to_id,
-            prevalidated,
+            prepared_index,
         ));
         self.proto_to_shard
             .insert(key, (type_pool.clone(), shard.clone()));
@@ -516,7 +691,7 @@ impl Builder {
         for (type_pool, view) in self.proto_to_shard.values() {
             let (_, strings) = view.pools();
             let ids = Arc::clone(&view.trimmed_offset_to_id);
-            copy.register_shard(type_pool.clone(), strings, view.prevalidated, |_| ids);
+            copy.register_shard(type_pool.clone(), strings, view.prepared_index, |_| ids);
         }
         copy
     }
@@ -553,529 +728,20 @@ impl Builder {
         let direct_count = direct.color_ids.len();
         let total_direct_len = axiomatic_len + direct_count;
 
-        // Rust-only (performance divergence): fast dense-indexed reconciliation when there is at
-        // most one pre-registered shard (the common `runtime_libs` case) with unique ColorIds.
-        // Avoids building `Definitions` (`IndexMap<ColorId, DefinitionRow>`), recursive
-        // `id_to_color` / `runtime_rows` / `runtime_to_direct` hash probes, and `id_to_color`
-        // lookups on every runtime disambiguation edge.
-        if shards.len() <= 1 {
-            let mut unique_runtime = true;
-            let rt_len = shards.first().map_or(0, |s| s.types.get_type_list().len());
-            let mut rt_id_to_idx: LookupMap<ColorId, u32> = LookupMap::with_capacity(rt_len);
-            if let Some(shard) = shards.first() {
-                for (i, &id) in shard.view.trimmed_offset_to_id.iter().enumerate() {
-                    if rt_id_to_idx.insert(id, i as u32).is_some() {
-                        unique_runtime = false;
-                        break;
-                    }
-                }
-            }
-            if unique_runtime {
-                if rt_len > 0 || !direct.color_ids.is_empty() {
-                    self.has_proto_rows = true;
-                }
-                for id in standard_colors::AXIOMATIC_COLORS.keys() {
-                    MalformedTypedAstException::check_well_formed_with_param(
-                        !rt_id_to_idx.contains_key(id),
-                        "Found serialized definiton for axiomatic color",
-                        id,
-                    );
-                }
-
-                let mut direct_colors: Vec<Option<Color>> = vec![None; total_direct_len];
-                // State: 0 = unvisited direct-only, 1 = visiting direct-only, 2 = resolved,
-                //        3 = overlaps runtime shard (resolved via `resolve_runtime_idx`).
-                let mut direct_state: Vec<u8> = vec![0; total_direct_len];
-                for (i, color) in OFFSET_TO_AXIOMATIC_COLOR.iter().enumerate() {
-                    direct_colors[i] = Some(color.clone());
-                    direct_state[i] = 2;
-                }
-
-                let mut direct_to_rt: Vec<u32> = vec![u32::MAX; direct_count];
-                let mut rt_direct_ptr: Vec<u32> = vec![u32::MAX; rt_len];
-                let mut required_to_direct: LookupMap<ColorId, usize> = LookupMap::default();
-                let has_runtime = rt_len > 0;
-                for (trimmed, &id) in direct.color_ids.iter().enumerate() {
-                    let ptr = axiomatic_len + trimmed;
-                    if has_runtime && let Some(&rt_idx) = rt_id_to_idx.get(&id) {
-                        direct_to_rt[trimmed] = rt_idx;
-                        rt_direct_ptr[rt_idx as usize] = ptr as u32;
-                        direct_state[ptr] = 3;
-                    }
-                    if color_registry::REQUIRED_IDS.contains(&id) {
-                        required_to_direct.insert(id, ptr);
-                    }
-                }
-                let mut direct_specs: Vec<Option<DirectTypeSpec>> =
-                    direct.specs.into_iter().map(Some).collect();
-                let mut rt_colors: Vec<Option<Color>> = vec![None; rt_len];
-                let mut rt_state: Vec<u8> = vec![0; rt_len];
-
-                struct SingleShardDirectReconciler<'a> {
-                    rt_protos: &'a [TypeProto],
-                    rt_ids: &'a [ColorId],
-                    rt_strings: Option<&'a ShardStrings>,
-                    rt_direct_ptr: &'a [u32],
-                    rt_colors: &'a mut [Option<Color>],
-                    rt_state: &'a mut [u8],
-                    direct_to_rt: &'a [u32],
-                    direct_color_ids: &'a [ColorId],
-                    direct_specs: &'a mut [Option<DirectTypeSpec>],
-                    direct_colors: &'a mut [Option<Color>],
-                    direct_state: &'a mut [u8],
-                    axiomatic_len: usize,
-                }
-
-                impl SingleShardDirectReconciler<'_> {
-                    #[inline]
-                    fn resolve_runtime_ptr(&mut self, ptr: i32) -> Color {
-                        if TypePointers::is_axiomatic(ptr) {
-                            OFFSET_TO_AXIOMATIC_COLOR[ptr as usize].clone()
-                        } else {
-                            self.resolve_runtime_idx(TypePointers::trim_offset(ptr) as usize)
-                        }
-                    }
-
-                    fn resolve_direct(&mut self, ptr: usize) -> Color {
-                        if let Some(existing) = &self.direct_colors[ptr] {
-                            return existing.clone();
-                        }
-                        let trimmed = ptr - self.axiomatic_len;
-                        let id = self.direct_color_ids[trimmed];
-                        match self.direct_state[ptr] {
-                            3 => {
-                                let rt_idx = self.direct_to_rt[trimmed] as usize;
-                                return self.resolve_runtime_idx(rt_idx);
-                            }
-                            1 => {
-                                MalformedTypedAstException::new(format!(
-                                    "Cyclic Color structure detected: [{{{id}}}]"
-                                ))
-                                .throw();
-                            }
-                            _ => {}
-                        }
-                        self.direct_state[ptr] = 1;
-                        let spec = self.direct_specs[trimmed].take().expect("spec taken once");
-                        let result = match spec {
-                            DirectTypeSpec::Object(obj) => self.build_direct_object(id, obj),
-                            DirectTypeSpec::Union(members) => self.build_direct_union(id, &members),
-                        };
-                        self.direct_colors[ptr] = Some(result.clone());
-                        self.direct_state[ptr] = 2;
-                        result
-                    }
-
-                    fn build_direct_object(&mut self, id: ColorId, obj: DirectObjectSpec) -> Color {
-                        let instance_colors = if obj.instance_pointers.is_empty() {
-                            IndexSet::default()
-                        } else {
-                            let mut set = IndexSet::with_capacity_and_hasher(
-                                obj.instance_pointers.len(),
-                                Default::default(),
-                            );
-                            for ptr in obj.instance_pointers {
-                                set.insert(self.resolve_direct(ptr as usize));
-                            }
-                            set
-                        };
-                        let prototypes = if obj.prototype_pointers.is_empty() {
-                            IndexSet::default()
-                        } else {
-                            let mut set = IndexSet::with_capacity_and_hasher(
-                                obj.prototype_pointers.len(),
-                                Default::default(),
-                            );
-                            for ptr in obj.prototype_pointers {
-                                set.insert(self.resolve_direct(ptr as usize));
-                            }
-                            set
-                        };
-                        Color::single_builder()
-                            .set_id(id)
-                            .set_instance_colors(instance_colors)
-                            .set_prototypes(prototypes)
-                            .set_own_properties(obj.own_properties)
-                            .set_closure_assert(obj.is_closure_assert)
-                            .set_constructor(obj.is_constructor)
-                            .set_invalidating(obj.is_invalidating)
-                            .set_properties_keep_original_name(obj.properties_keep_original_name)
-                            .build()
-                    }
-
-                    fn build_direct_union(&mut self, id: ColorId, members: &[i32]) -> Color {
-                        let mut union =
-                            IndexSet::with_capacity_and_hasher(members.len(), Default::default());
-                        for &member_ptr in members {
-                            let member = self.resolve_direct(member_ptr as usize);
-                            check_state!(!member.is_union(), "Reconciling union with non-union");
-                            union.insert(member);
-                        }
-                        let result = Color::create_union_owned_flat(union);
-                        check_state!(id == result.get_id(), "%s == %s", id, result);
-                        result
-                    }
-
-                    fn resolve_runtime_idx(&mut self, rt_idx: usize) -> Color {
-                        if let Some(existing) = &self.rt_colors[rt_idx] {
-                            return existing.clone();
-                        }
-                        let id = self.rt_ids[rt_idx];
-                        if self.rt_state[rt_idx] == 1 {
-                            MalformedTypedAstException::new(format!(
-                                "Cyclic Color structure detected: [{{{id}}}]"
-                            ))
-                            .throw();
-                        }
-                        self.rt_state[rt_idx] = 1;
-                        let proto = &self.rt_protos[rt_idx];
-                        let direct_ptr = self.rt_direct_ptr[rt_idx];
-                        let direct_spec = (direct_ptr != u32::MAX).then(|| {
-                            self.direct_specs[direct_ptr as usize - self.axiomatic_len]
-                                .take()
-                                .unwrap()
-                        });
-                        let strings = self.rt_strings.unwrap();
-                        let result = match proto.get_kind_case() {
-                            TypeProtoKindCase::OBJECT => {
-                                let obj_proto = proto.get_object();
-                                let mut direct_obj = direct_spec.map(|spec| match spec {
-                                    DirectTypeSpec::Object(obj) => obj,
-                                    _ => panic!("DirectTypeSpec kind mismatch for {id}"),
-                                });
-                                let inst_cap = obj_proto.get_instance_type_list().len()
-                                    + direct_obj.as_ref().map_or(0, |o| o.instance_pointers.len());
-                                let proto_cap = obj_proto.get_prototype_list().len()
-                                    + direct_obj
-                                        .as_ref()
-                                        .map_or(0, |o| o.prototype_pointers.len());
-                                let rt_own_count = obj_proto.get_own_property_count() as usize;
-                                let mut instance_colors = if inst_cap == 0 {
-                                    IndexSet::default()
-                                } else {
-                                    IndexSet::with_capacity_and_hasher(inst_cap, Default::default())
-                                };
-                                let mut prototypes = if proto_cap == 0 {
-                                    IndexSet::default()
-                                } else {
-                                    IndexSet::with_capacity_and_hasher(
-                                        proto_cap,
-                                        Default::default(),
-                                    )
-                                };
-                                // Rust-only (performance divergence): when the runtime shard adds
-                                // no own properties, reuse `direct_obj.own_properties` directly
-                                // without re-hashing while preserving exact runtime-before-direct
-                                // property order.
-                                let mut own_properties = if rt_own_count == 0 {
-                                    if let Some(obj) = direct_obj.as_mut()
-                                        && !obj.own_properties.is_empty()
-                                    {
-                                        std::mem::take(&mut obj.own_properties)
-                                    } else {
-                                        IndexSet::default()
-                                    }
-                                } else {
-                                    let own_cap = rt_own_count
-                                        + direct_obj.as_ref().map_or(0, |o| o.own_properties.len());
-                                    IndexSet::with_capacity_and_hasher(own_cap, Default::default())
-                                };
-                                for &ptr in obj_proto.get_instance_type_list() {
-                                    let color = self.resolve_runtime_ptr(ptr);
-                                    instance_colors.insert(color);
-                                }
-                                let closure_assert_bool = obj_proto.get_closure_assert();
-                                let mut is_closure_assert = Tri::for_boolean(closure_assert_bool);
-                                let mut is_constructor = obj_proto.get_marked_constructor();
-                                let mut is_invalidating = obj_proto.get_is_invalidating();
-                                let mut properties_keep_original_name =
-                                    obj_proto.get_properties_keep_original_name();
-                                for &ptr in obj_proto.get_prototype_list() {
-                                    let color = self.resolve_runtime_ptr(ptr);
-                                    prototypes.insert(color);
-                                }
-                                for i in 0..obj_proto.get_own_property_count() {
-                                    own_properties
-                                        .insert(strings.get(obj_proto.get_own_property(i)));
-                                }
-                                if let Some(obj) = direct_obj {
-                                    for ptr in obj.instance_pointers {
-                                        instance_colors.insert(self.resolve_direct(ptr as usize));
-                                    }
-                                    check_state!(
-                                        is_closure_assert.to_boolean(obj.is_closure_assert)
-                                            == obj.is_closure_assert,
-                                        "Inconsistent values for closure_assert"
-                                    );
-                                    is_closure_assert = Tri::for_boolean(obj.is_closure_assert);
-                                    is_constructor |= obj.is_constructor;
-                                    is_invalidating |= obj.is_invalidating;
-                                    properties_keep_original_name |=
-                                        obj.properties_keep_original_name;
-                                    for ptr in obj.prototype_pointers {
-                                        prototypes.insert(self.resolve_direct(ptr as usize));
-                                    }
-                                    if !obj.own_properties.is_empty() {
-                                        own_properties.extend(obj.own_properties);
-                                    }
-                                }
-                                Color::single_builder()
-                                    .set_id(id)
-                                    .set_instance_colors(instance_colors)
-                                    .set_prototypes(prototypes)
-                                    .set_own_properties(own_properties)
-                                    .set_closure_assert(is_closure_assert.to_boolean(false))
-                                    .set_constructor(is_constructor)
-                                    .set_invalidating(is_invalidating)
-                                    .set_properties_keep_original_name(
-                                        properties_keep_original_name,
-                                    )
-                                    .build()
-                            }
-                            TypeProtoKindCase::UNION => {
-                                let rt_members = proto.get_union().get_union_member_list();
-                                let direct_members = direct_spec.map(|spec| match spec {
-                                    DirectTypeSpec::Union(m) => m,
-                                    _ => panic!("DirectTypeSpec kind mismatch for {id}"),
-                                });
-                                let mut union = IndexSet::with_capacity_and_hasher(
-                                    rt_members.len()
-                                        + direct_members.as_ref().map_or(0, |m| m.len()),
-                                    Default::default(),
-                                );
-                                for &member_ptr in rt_members {
-                                    let member = self.resolve_runtime_ptr(member_ptr);
-                                    MalformedTypedAstException::check_well_formed_with_param(
-                                        !member.is_union(),
-                                        "Reconciling union with non-union",
-                                        &DebugParam(proto),
-                                    );
-                                    union.insert(member);
-                                }
-                                if let Some(members) = direct_members {
-                                    for &member_ptr in members.iter() {
-                                        let member = self.resolve_direct(member_ptr as usize);
-                                        check_state!(
-                                            !member.is_union(),
-                                            "Reconciling union with non-union"
-                                        );
-                                        union.insert(member);
-                                    }
-                                }
-                                let result = Color::create_union_owned_flat(union);
-                                check_state!(id == result.get_id(), "%s == %s", id, result);
-                                result
-                            }
-                            _ => panic!("{proto:?}"),
-                        };
-
-                        self.rt_colors[rt_idx] = Some(result.clone());
-                        self.rt_state[rt_idx] = 2;
-                        if direct_ptr != u32::MAX {
-                            let p = direct_ptr as usize;
-                            self.direct_colors[p] = Some(result.clone());
-                            self.direct_state[p] = 2;
-                        }
-                        result
-                    }
-                }
-
-                // Rust-only (performance divergence): when the sole pre-registered shard is
-                // pre-validated (built-in `runtime_libs.typedast`), resolve only direct-overlapping
-                // runtime colors, `REQUIRED_IDS`, and disambiguation-edge endpoints eagerly, and
-                // defer untouched runtime-only colors to `ColorPool::lazy_runtime`.
-                let lazy_runtime_eligible =
-                    !self.for_testing && shards.first().is_some_and(|s| s.view.prevalidated);
-                {
-                    let (rt_protos, rt_ids, rt_strings) = match shards.first() {
-                        Some(s) => (
-                            s.types.get_type_list(),
-                            s.view.trimmed_offset_to_id.as_ref(),
-                            Some(&s.strings),
-                        ),
-                        None => (&[][..], &[][..], None),
-                    };
-                    let mut reconciler = SingleShardDirectReconciler {
-                        rt_protos,
-                        rt_ids,
-                        rt_strings,
-                        rt_direct_ptr: &rt_direct_ptr,
-                        rt_colors: &mut rt_colors,
-                        rt_state: &mut rt_state,
-                        direct_to_rt: &direct_to_rt,
-                        direct_color_ids: &direct.color_ids,
-                        direct_specs: &mut direct_specs,
-                        direct_colors: &mut direct_colors,
-                        direct_state: &mut direct_state,
-                        axiomatic_len,
-                    };
-                    closure_rhino::rhino_string_pool::RhinoStringPool::with_thread_cache(|| {
-                        if lazy_runtime_eligible {
-                            for ptr in axiomatic_len..total_direct_len {
-                                if reconciler.direct_colors[ptr].is_none() {
-                                    reconciler.resolve_direct(ptr);
-                                }
-                            }
-                            for &color_id in color_registry::REQUIRED_IDS.iter() {
-                                if !required_to_direct.contains_key(&color_id)
-                                    && let Some(&rt_idx) = rt_id_to_idx.get(&color_id)
-                                    && reconciler.rt_colors[rt_idx as usize].is_none()
-                                {
-                                    reconciler.resolve_runtime_idx(rt_idx as usize);
-                                }
-                            }
-                            if let Some(inputs) = shards.first() {
-                                let shard = &inputs.view;
-                                for edge in inputs.types.get_disambiguation_edges_list() {
-                                    let sub_p = validate_pointer(edge.get_subtype(), shard);
-                                    if !TypePointers::is_axiomatic(sub_p) {
-                                        let idx = TypePointers::trim_offset(sub_p) as usize;
-                                        if reconciler.rt_colors[idx].is_none() {
-                                            reconciler.resolve_runtime_idx(idx);
-                                        }
-                                    }
-                                    let sup_p = validate_pointer(edge.get_supertype(), shard);
-                                    if !TypePointers::is_axiomatic(sup_p) {
-                                        let idx = TypePointers::trim_offset(sup_p) as usize;
-                                        if reconciler.rt_colors[idx].is_none() {
-                                            reconciler.resolve_runtime_idx(idx);
-                                        }
-                                    }
-                                }
-                            }
-                        } else {
-                            for rt_idx in 0..rt_len {
-                                if reconciler.rt_colors[rt_idx].is_none() {
-                                    reconciler.resolve_runtime_idx(rt_idx);
-                                }
-                            }
-                            for ptr in axiomatic_len..total_direct_len {
-                                if reconciler.direct_colors[ptr].is_none() {
-                                    reconciler.resolve_direct(ptr);
-                                }
-                            }
-                        }
-                    });
-                }
-
-                if !lazy_runtime_eligible && let Some(shard) = shards.first() {
-                    let rt_ids = shard.view.trimmed_offset_to_id.as_ref();
-                    self.id_to_color.reserve(rt_len);
-                    for (rt_idx, color) in rt_colors.iter().enumerate() {
-                        self.id_to_color
-                            .insert(rt_ids[rt_idx], color.as_ref().unwrap().clone());
-                    }
-                }
-
-                for &color_id in color_registry::REQUIRED_IDS.iter() {
-                    let color = if let Some(&ptr) = required_to_direct.get(&color_id) {
-                        let c = direct_colors[ptr].as_ref().unwrap().clone();
-                        self.id_to_color
-                            .entry(color_id)
-                            .or_insert_with(|| c.clone());
-                        c
-                    } else if let Some(&rt_idx) = rt_id_to_idx.get(&color_id) {
-                        rt_colors[rt_idx as usize].as_ref().unwrap().clone()
-                    } else {
-                        self.id_to_color
-                            .entry(color_id)
-                            .or_insert_with(|| Color::single_builder().set_id(color_id).build())
-                            .clone()
-                    };
-                    self.registry.set_native_color(color);
-                }
-
-                if let Some(inputs) = shards.first() {
-                    let shard = &inputs.view;
-                    for edge in inputs.types.get_disambiguation_edges_list() {
-                        let sub_p = validate_pointer(edge.get_subtype(), shard);
-                        let sup_p = validate_pointer(edge.get_supertype(), shard);
-                        let subtype = if TypePointers::is_axiomatic(sub_p) {
-                            OFFSET_TO_AXIOMATIC_COLOR[sub_p as usize].clone()
-                        } else {
-                            rt_colors[TypePointers::trim_offset(sub_p) as usize]
-                                .as_ref()
-                                .unwrap()
-                                .clone()
-                        };
-                        let supertype = if TypePointers::is_axiomatic(sup_p) {
-                            OFFSET_TO_AXIOMATIC_COLOR[sup_p as usize].clone()
-                        } else {
-                            rt_colors[TypePointers::trim_offset(sup_p) as usize]
-                                .as_ref()
-                                .unwrap()
-                                .clone()
-                        };
-                        self.registry.add_disambiguation_edge(subtype, supertype);
-                    }
-                }
-                for (sub_ptr, sup_ptrs) in direct.disambiguate_edges {
-                    let subtype = direct_colors[sub_ptr as usize].as_ref().unwrap().clone();
-                    for sup_ptr in sup_ptrs {
-                        let supertype = direct_colors[sup_ptr as usize].as_ref().unwrap().clone();
-                        self.registry
-                            .add_disambiguation_edge(subtype.clone(), supertype);
-                    }
-                }
-
-                let mut shard_views_for_testing = Vec::new();
-                if self.for_testing {
-                    for (_, shard) in self.proto_to_shard.values() {
-                        shard_views_for_testing.push(shard.clone());
-                    }
-                }
-
-                let lazy_runtime = if lazy_runtime_eligible {
-                    shards.into_iter().next().map(|shard| {
-                        Mutex::new(LazyRuntimeShard {
-                            types: shard.types,
-                            strings: shard.strings,
-                            rt_ids: Arc::clone(&shard.view.trimmed_offset_to_id),
-                            rt_id_to_idx,
-                            rt_colors,
-                            rt_state,
-                        })
-                    })
-                } else {
-                    None
-                };
-
-                let color_pool = Arc::new(ColorPool::new_with_lazy_runtime(
-                    std::mem::take(&mut self.id_to_color),
-                    lazy_runtime,
-                    Arc::new(self.registry.build()),
-                    shard_views_for_testing,
-                ));
-                for (_, shard) in self.proto_to_shard.values() {
-                    shard.update_state_after_color_pool_is_built(color_pool.clone());
-                }
-                return (color_pool, direct_colors);
-            }
-        }
-
-        let total_runtime_protos: usize = shards
-            .iter()
-            .map(|s| s.types.get_type_count() as usize)
-            .sum();
-        let mut runtime_rows =
-            Definitions::with_capacity_and_hasher(total_runtime_protos, Default::default());
-        for shard in &shards {
-            for (i, proto) in shard.types.get_type_list().iter().enumerate() {
-                let id = shard.view.trimmed_offset_to_id[i];
-                let definition = Definition { shard, proto };
-                runtime_rows
-                    .entry(id)
-                    .and_modify(|row| row.push(definition))
-                    .or_insert(DefinitionRow::One(definition));
-                self.has_proto_rows = true;
-            }
-        }
-        if !direct.color_ids.is_empty() {
+        // At most one shard is registered before (`runtime_libs`), whose color ids are distinct
+        // (`create_trimmed_offset_to_id`), so tables indexed by pointer replace the table of
+        // definitions by color id.
+        check_state!(shards.len() <= 1, "at most one shard with a direct one");
+        let rt_len = shards.first().map_or(0, |s| s.types.get_type_list().len());
+        let rt_index = shards.first().map_or(ColorIdIndex::Prepared(&[]), |shard| {
+            ColorIdIndex::of(&shard.view)
+        });
+        if rt_len > 0 || !direct.color_ids.is_empty() {
             self.has_proto_rows = true;
         }
         for id in standard_colors::AXIOMATIC_COLORS.keys() {
             MalformedTypedAstException::check_well_formed_with_param(
-                !runtime_rows.contains_key(id),
+                rt_index.get(*id).is_none(),
                 "Found serialized definiton for axiomatic color",
                 id,
             );
@@ -1083,41 +749,63 @@ impl Builder {
 
         let mut direct_colors: Vec<Option<Color>> = vec![None; total_direct_len];
         // State: 0 = unvisited direct-only, 1 = visiting direct-only, 2 = resolved,
-        //        3 = overlaps `runtime_rows` (must resolve via `resolve_runtime`).
+        //        3 = overlaps runtime shard (resolved via `resolve_runtime_idx`).
         let mut direct_state: Vec<u8> = vec![0; total_direct_len];
         for (i, color) in OFFSET_TO_AXIOMATIC_COLOR.iter().enumerate() {
             direct_colors[i] = Some(color.clone());
             direct_state[i] = 2;
         }
 
-        let mut runtime_to_direct: LookupMap<ColorId, usize> = LookupMap::default();
+        let mut direct_to_rt: Vec<u32> = vec![u32::MAX; direct_count];
+        let mut rt_direct_ptr: Vec<u32> = vec![u32::MAX; rt_len];
         let mut required_to_direct: LookupMap<ColorId, usize> = LookupMap::default();
-        let has_runtime_rows = !runtime_rows.is_empty();
+        let has_runtime = rt_len > 0;
         for (trimmed, &id) in direct.color_ids.iter().enumerate() {
             let ptr = axiomatic_len + trimmed;
-            if has_runtime_rows && runtime_rows.contains_key(&id) {
-                runtime_to_direct.insert(id, ptr);
+            if has_runtime && let Some(rt_idx) = rt_index.get(id) {
+                direct_to_rt[trimmed] = rt_idx;
+                rt_direct_ptr[rt_idx as usize] = ptr as u32;
                 direct_state[ptr] = 3;
             }
             if color_registry::REQUIRED_IDS.contains(&id) {
                 required_to_direct.insert(id, ptr);
             }
         }
-        let mut direct_specs: Vec<Option<DirectTypeSpec>> =
-            direct.specs.into_iter().map(Some).collect();
+        let own_properties: Arc<dyn OwnPropertySource> = Arc::new(PoolOwnProperties {
+            ast_properties: direct.ast_properties,
+            direct: direct.own_properties,
+            runtime: shards
+                .first()
+                .map(|shard| (Arc::clone(&shard.types), shard.strings.clone())),
+        });
+        let mut rt_colors: Vec<Option<Color>> = vec![None; rt_len];
+        let mut rt_state: Vec<u8> = vec![0; rt_len];
 
-        struct DirectReconciler<'a, 's> {
-            id_to_color: &'a mut IndexMap<ColorId, Color>,
-            runtime_rows: &'a Definitions<'s>,
-            runtime_to_direct: &'a LookupMap<ColorId, usize>,
+        struct SingleShardDirectReconciler<'a> {
+            rt_protos: &'a [TypeProto],
+            rt_ids: &'a [ColorId],
+            rt_direct_ptr: &'a [u32],
+            rt_colors: &'a mut [Option<Color>],
+            rt_state: &'a mut [u8],
+            direct_to_rt: &'a [u32],
             direct_color_ids: &'a [ColorId],
-            direct_specs: &'a mut [Option<DirectTypeSpec>],
+            direct_specs: &'a [DirectTypeSpec],
             direct_colors: &'a mut [Option<Color>],
             direct_state: &'a mut [u8],
+            own_properties: &'a Arc<dyn OwnPropertySource>,
             axiomatic_len: usize,
         }
 
-        impl DirectReconciler<'_, '_> {
+        impl<'a> SingleShardDirectReconciler<'a> {
+            #[inline]
+            fn resolve_runtime_ptr(&mut self, ptr: i32) -> Color {
+                if TypePointers::is_axiomatic(ptr) {
+                    OFFSET_TO_AXIOMATIC_COLOR[ptr as usize].clone()
+                } else {
+                    self.resolve_runtime_idx(TypePointers::trim_offset(ptr) as usize)
+                }
+            }
+
             fn resolve_direct(&mut self, ptr: usize) -> Color {
                 if let Some(existing) = &self.direct_colors[ptr] {
                     return existing.clone();
@@ -1125,7 +813,10 @@ impl Builder {
                 let trimmed = ptr - self.axiomatic_len;
                 let id = self.direct_color_ids[trimmed];
                 match self.direct_state[ptr] {
-                    3 => return self.resolve_runtime(id),
+                    3 => {
+                        let rt_idx = self.direct_to_rt[trimmed] as usize;
+                        return self.resolve_runtime_idx(rt_idx);
+                    }
                     1 => {
                         MalformedTypedAstException::new(format!(
                             "Cyclic Color structure detected: [{{{id}}}]"
@@ -1135,189 +826,158 @@ impl Builder {
                     _ => {}
                 }
                 self.direct_state[ptr] = 1;
-                let spec = self.direct_specs[trimmed].take().expect("spec taken once");
-                let result = match spec {
-                    DirectTypeSpec::Object(obj) => self.build_direct_object(id, obj),
-                    DirectTypeSpec::Union(members) => self.build_direct_union(id, &members),
+                let specs = self.direct_specs;
+                let result = match &specs[trimmed] {
+                    DirectTypeSpec::Object(obj) => {
+                        let instance_colors = self.resolve_direct_set(&obj.instance_pointers);
+                        let prototypes = self.resolve_direct_set(&obj.prototype_pointers);
+                        Color::single_with_lazy_own_properties(
+                            id,
+                            prototypes,
+                            instance_colors,
+                            obj.flags,
+                            Arc::clone(self.own_properties),
+                            (trimmed as u32, NO_DEFINITION),
+                        )
+                    }
+                    DirectTypeSpec::Union(members) => {
+                        let mut union =
+                            IndexSet::with_capacity_and_hasher(members.len(), Default::default());
+                        self.add_direct_members(&mut union, members);
+                        Self::create_union(id, union)
+                    }
                 };
                 self.direct_colors[ptr] = Some(result.clone());
                 self.direct_state[ptr] = 2;
                 result
             }
 
-            fn build_direct_object(&mut self, id: ColorId, obj: DirectObjectSpec) -> Color {
-                let instance_colors = if obj.instance_pointers.is_empty() {
-                    IndexSet::default()
-                } else {
-                    let mut set = IndexSet::with_capacity_and_hasher(
-                        obj.instance_pointers.len(),
-                        Default::default(),
-                    );
-                    for ptr in obj.instance_pointers {
-                        set.insert(self.resolve_direct(ptr as usize));
-                    }
-                    set
-                };
-                let prototypes = if obj.prototype_pointers.is_empty() {
-                    IndexSet::default()
-                } else {
-                    let mut set = IndexSet::with_capacity_and_hasher(
-                        obj.prototype_pointers.len(),
-                        Default::default(),
-                    );
-                    for ptr in obj.prototype_pointers {
-                        set.insert(self.resolve_direct(ptr as usize));
-                    }
-                    set
-                };
-                Color::single_builder()
-                    .set_id(id)
-                    .set_instance_colors(instance_colors)
-                    .set_prototypes(prototypes)
-                    .set_own_properties(obj.own_properties)
-                    .set_closure_assert(obj.is_closure_assert)
-                    .set_constructor(obj.is_constructor)
-                    .set_invalidating(obj.is_invalidating)
-                    .set_properties_keep_original_name(obj.properties_keep_original_name)
-                    .build()
+            fn resolve_direct_set(&mut self, pointers: &SmallPointerSet) -> IndexSet<Color> {
+                let mut set = IndexSet::default();
+                for ptr in pointers.iter() {
+                    set.insert(self.resolve_direct(ptr as usize));
+                }
+                set
             }
 
-            fn build_direct_union(&mut self, id: ColorId, members: &[i32]) -> Color {
-                let mut union =
-                    IndexSet::with_capacity_and_hasher(members.len(), Default::default());
+            fn add_direct_members(&mut self, union: &mut IndexSet<Color>, members: &[i32]) {
                 for &member_ptr in members {
                     let member = self.resolve_direct(member_ptr as usize);
                     check_state!(!member.is_union(), "Reconciling union with non-union");
                     union.insert(member);
                 }
-                let result = Color::create_union_owned_flat(union);
+            }
+
+            fn create_union(id: ColorId, members: IndexSet<Color>) -> Color {
+                let result = Color::create_union_owned_flat(members);
                 check_state!(id == result.get_id(), "%s == %s", id, result);
                 result
             }
 
-            fn resolve_runtime(&mut self, id: ColorId) -> Color {
-                if let Some(existing) = self.id_to_color.get(&id) {
-                    if existing.ptr_eq(&PENDING_COLOR) {
-                        MalformedTypedAstException::new(format!(
-                            "Cyclic Color structure detected: [{{{id}}}]"
-                        ))
-                        .throw();
-                    }
+            fn resolve_runtime_idx(&mut self, rt_idx: usize) -> Color {
+                if let Some(existing) = &self.rt_colors[rt_idx] {
                     return existing.clone();
                 }
-                self.id_to_color.insert(id, PENDING_COLOR.clone());
-
-                let row = check_not_null!(self.runtime_rows.get(&id), "%s", id).as_slice();
-                let direct_ptr = self.runtime_to_direct.get(&id).copied();
-                let direct_spec =
-                    direct_ptr.map(|p| self.direct_specs[p - self.axiomatic_len].take().unwrap());
-                let sample = row[0].proto;
-                let result = match sample.get_kind_case() {
+                let id = self.rt_ids[rt_idx];
+                if self.rt_state[rt_idx] == 1 {
+                    MalformedTypedAstException::new(format!(
+                        "Cyclic Color structure detected: [{{{id}}}]"
+                    ))
+                    .throw();
+                }
+                self.rt_state[rt_idx] = 1;
+                let protos = self.rt_protos;
+                let proto = &protos[rt_idx];
+                let direct_ptr = self.rt_direct_ptr[rt_idx];
+                let direct_trimmed =
+                    (direct_ptr != u32::MAX).then(|| direct_ptr as usize - self.axiomatic_len);
+                let specs = self.direct_specs;
+                let direct_spec = direct_trimmed.map(|trimmed| &specs[trimmed]);
+                let result = match proto.get_kind_case() {
                     TypeProtoKindCase::OBJECT => {
+                        let obj_proto = proto.get_object();
+                        let direct_obj = direct_spec.map(|spec| match spec {
+                            DirectTypeSpec::Object(obj) => obj,
+                            DirectTypeSpec::Union(_) => {
+                                panic!("DirectTypeSpec kind mismatch for {id}")
+                            }
+                        });
                         let mut instance_colors = IndexSet::default();
                         let mut prototypes = IndexSet::default();
-                        let mut own_properties = IndexSet::default();
-                        let mut is_closure_assert = Tri::UNKNOWN;
-                        let mut is_constructor = false;
-                        let mut is_invalidating = false;
-                        let mut properties_keep_original_name = false;
-
-                        for Definition { shard, proto } in row {
-                            check_state!(proto.has_object());
-                            let obj_proto = proto.get_object();
-                            for &ptr in obj_proto.get_instance_type_list() {
-                                let color = self.resolve_runtime(shard.view.get_id(ptr));
-                                instance_colors.insert(color);
-                            }
-                            let closure_assert_bool = obj_proto.get_closure_assert();
-                            MalformedTypedAstException::check_well_formed_with_param(
-                                is_closure_assert.to_boolean(closure_assert_bool)
-                                    == closure_assert_bool,
-                                "Inconsistent values for closure_assert",
-                                &DebugParam(&obj_proto),
-                            );
-                            is_closure_assert = Tri::for_boolean(closure_assert_bool);
-                            is_constructor |= obj_proto.get_marked_constructor();
-                            is_invalidating |= obj_proto.get_is_invalidating();
-                            properties_keep_original_name |=
-                                obj_proto.get_properties_keep_original_name();
-                            for &ptr in obj_proto.get_prototype_list() {
-                                let color = self.resolve_runtime(shard.view.get_id(ptr));
-                                prototypes.insert(color);
-                            }
-                            for i in 0..obj_proto.get_own_property_count() {
-                                own_properties
-                                    .insert(shard.strings.get(obj_proto.get_own_property(i)));
-                            }
+                        for &ptr in obj_proto.get_instance_type_list() {
+                            instance_colors.insert(self.resolve_runtime_ptr(ptr));
                         }
-                        if let Some(spec) = direct_spec {
-                            let DirectTypeSpec::Object(obj) = spec else {
-                                panic!("DirectTypeSpec kind mismatch for {id}");
-                            };
-                            for ptr in obj.instance_pointers {
+                        for &ptr in obj_proto.get_prototype_list() {
+                            prototypes.insert(self.resolve_runtime_ptr(ptr));
+                        }
+                        let mut flags = SingleColorFlags {
+                            invalidating: obj_proto.get_is_invalidating(),
+                            properties_keep_original_name: obj_proto
+                                .get_properties_keep_original_name(),
+                            constructor: obj_proto.get_marked_constructor(),
+                            closure_assert: obj_proto.get_closure_assert(),
+                        };
+                        if let Some(obj) = direct_obj {
+                            for ptr in obj.instance_pointers.iter() {
                                 instance_colors.insert(self.resolve_direct(ptr as usize));
                             }
-                            check_state!(
-                                is_closure_assert.to_boolean(obj.is_closure_assert)
-                                    == obj.is_closure_assert,
-                                "Inconsistent values for closure_assert"
-                            );
-                            is_closure_assert = Tri::for_boolean(obj.is_closure_assert);
-                            is_constructor |= obj.is_constructor;
-                            is_invalidating |= obj.is_invalidating;
-                            properties_keep_original_name |= obj.properties_keep_original_name;
-                            for ptr in obj.prototype_pointers {
+                            for ptr in obj.prototype_pointers.iter() {
                                 prototypes.insert(self.resolve_direct(ptr as usize));
                             }
-                            own_properties.extend(obj.own_properties);
+                            check_state!(
+                                flags.closure_assert == obj.flags.closure_assert,
+                                "Inconsistent values for closure_assert"
+                            );
+                            flags.invalidating |= obj.flags.invalidating;
+                            flags.properties_keep_original_name |=
+                                obj.flags.properties_keep_original_name;
+                            flags.constructor |= obj.flags.constructor;
                         }
-                        Color::single_builder()
-                            .set_id(id)
-                            .set_instance_colors(instance_colors)
-                            .set_prototypes(prototypes)
-                            .set_own_properties(own_properties)
-                            .set_closure_assert(is_closure_assert.to_boolean(false))
-                            .set_constructor(is_constructor)
-                            .set_invalidating(is_invalidating)
-                            .set_properties_keep_original_name(properties_keep_original_name)
-                            .build()
+                        Color::single_with_lazy_own_properties(
+                            id,
+                            prototypes,
+                            instance_colors,
+                            flags,
+                            Arc::clone(self.own_properties),
+                            (
+                                direct_trimmed.map_or(NO_DEFINITION, |i| i as u32),
+                                rt_idx as u32,
+                            ),
+                        )
                     }
                     TypeProtoKindCase::UNION => {
-                        let mut union = IndexSet::default();
-                        for Definition { shard, proto } in row {
-                            check_state!(proto.has_union(), "%s", format!("{proto:?}"));
-                            for &member_ptr in proto.get_union().get_union_member_list() {
-                                let member = self.resolve_runtime(shard.view.get_id(member_ptr));
-                                MalformedTypedAstException::check_well_formed_with_param(
-                                    !member.is_union(),
-                                    "Reconciling union with non-union",
-                                    &DebugParam(&proto),
-                                );
-                                union.insert(member);
+                        let rt_members = proto.get_union().get_union_member_list();
+                        let mut union = IndexSet::with_capacity_and_hasher(
+                            rt_members.len(),
+                            Default::default(),
+                        );
+                        for &member_ptr in rt_members {
+                            let member = self.resolve_runtime_ptr(member_ptr);
+                            MalformedTypedAstException::check_well_formed_with_param(
+                                !member.is_union(),
+                                "Reconciling union with non-union",
+                                &DebugParam(proto),
+                            );
+                            union.insert(member);
+                        }
+                        match direct_spec {
+                            None => {}
+                            Some(DirectTypeSpec::Union(members)) => {
+                                self.add_direct_members(&mut union, members);
+                            }
+                            Some(DirectTypeSpec::Object(_)) => {
+                                panic!("DirectTypeSpec kind mismatch for {id}")
                             }
                         }
-                        if let Some(spec) = direct_spec {
-                            let DirectTypeSpec::Union(members) = spec else {
-                                panic!("DirectTypeSpec kind mismatch for {id}");
-                            };
-                            for &member_ptr in members.iter() {
-                                let member = self.resolve_direct(member_ptr as usize);
-                                check_state!(
-                                    !member.is_union(),
-                                    "Reconciling union with non-union"
-                                );
-                                union.insert(member);
-                            }
-                        }
-                        let result = Color::create_union_owned_flat(union);
-                        check_state!(id == result.get_id(), "%s == %s", id, result);
-                        result
+                        Self::create_union(id, union)
                     }
-                    _ => panic!("{sample:?}"),
+                    _ => panic!("{proto:?}"),
                 };
 
-                self.id_to_color.insert(id, result.clone());
-                if let Some(p) = direct_ptr {
+                self.rt_colors[rt_idx] = Some(result.clone());
+                self.rt_state[rt_idx] = 2;
+                if direct_ptr != u32::MAX {
+                    let p = direct_ptr as usize;
                     self.direct_colors[p] = Some(result.clone());
                     self.direct_state[p] = 2;
                 }
@@ -1325,26 +985,91 @@ impl Builder {
             }
         }
 
+        // Rust-only (performance divergence): when the sole pre-registered shard is
+        // pre-validated (built-in `runtime_libs.typedast`), resolve only direct-overlapping
+        // runtime colors, `REQUIRED_IDS`, and disambiguation-edge endpoints eagerly, and
+        // defer untouched runtime-only colors to `ColorPool::lazy_runtime`.
+        let lazy_runtime_eligible = !self.for_testing
+            && shards
+                .first()
+                .is_some_and(|s| s.view.prepared_index.is_some());
         {
-            let mut reconciler = DirectReconciler {
-                id_to_color: &mut self.id_to_color,
-                runtime_rows: &runtime_rows,
-                runtime_to_direct: &runtime_to_direct,
+            let (rt_protos, rt_ids) = match shards.first() {
+                Some(s) => (
+                    s.types.get_type_list(),
+                    s.view.trimmed_offset_to_id.as_ref(),
+                ),
+                None => (&[][..], &[][..]),
+            };
+            let mut reconciler = SingleShardDirectReconciler {
+                rt_protos,
+                rt_ids,
+                rt_direct_ptr: &rt_direct_ptr,
+                rt_colors: &mut rt_colors,
+                rt_state: &mut rt_state,
+                direct_to_rt: &direct_to_rt,
                 direct_color_ids: &direct.color_ids,
-                direct_specs: &mut direct_specs,
+                direct_specs: &direct.specs,
                 direct_colors: &mut direct_colors,
                 direct_state: &mut direct_state,
+                own_properties: &own_properties,
                 axiomatic_len,
             };
-            for &id in runtime_rows.keys() {
-                if !reconciler.id_to_color.contains_key(&id) {
-                    reconciler.resolve_runtime(id);
+            closure_rhino::rhino_string_pool::RhinoStringPool::with_thread_cache(|| {
+                if lazy_runtime_eligible {
+                    for ptr in axiomatic_len..total_direct_len {
+                        if reconciler.direct_colors[ptr].is_none() {
+                            reconciler.resolve_direct(ptr);
+                        }
+                    }
+                    for &color_id in color_registry::REQUIRED_IDS.iter() {
+                        if !required_to_direct.contains_key(&color_id)
+                            && let Some(rt_idx) = rt_index.get(color_id)
+                            && reconciler.rt_colors[rt_idx as usize].is_none()
+                        {
+                            reconciler.resolve_runtime_idx(rt_idx as usize);
+                        }
+                    }
+                    if let Some(inputs) = shards.first() {
+                        let shard = &inputs.view;
+                        for edge in inputs.types.get_disambiguation_edges_list() {
+                            let sub_p = validate_pointer(edge.get_subtype(), shard);
+                            if !TypePointers::is_axiomatic(sub_p) {
+                                let idx = TypePointers::trim_offset(sub_p) as usize;
+                                if reconciler.rt_colors[idx].is_none() {
+                                    reconciler.resolve_runtime_idx(idx);
+                                }
+                            }
+                            let sup_p = validate_pointer(edge.get_supertype(), shard);
+                            if !TypePointers::is_axiomatic(sup_p) {
+                                let idx = TypePointers::trim_offset(sup_p) as usize;
+                                if reconciler.rt_colors[idx].is_none() {
+                                    reconciler.resolve_runtime_idx(idx);
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    for rt_idx in 0..rt_len {
+                        if reconciler.rt_colors[rt_idx].is_none() {
+                            reconciler.resolve_runtime_idx(rt_idx);
+                        }
+                    }
+                    for ptr in axiomatic_len..total_direct_len {
+                        if reconciler.direct_colors[ptr].is_none() {
+                            reconciler.resolve_direct(ptr);
+                        }
+                    }
                 }
-            }
-            for ptr in axiomatic_len..total_direct_len {
-                if reconciler.direct_colors[ptr].is_none() {
-                    reconciler.resolve_direct(ptr);
-                }
+            });
+        }
+
+        if !lazy_runtime_eligible && let Some(shard) = shards.first() {
+            let rt_ids = shard.view.trimmed_offset_to_id.as_ref();
+            self.id_to_color.reserve(rt_len);
+            for (rt_idx, color) in rt_colors.iter().enumerate() {
+                self.id_to_color
+                    .insert(rt_ids[rt_idx], color.as_ref().unwrap().clone());
             }
         }
 
@@ -1355,6 +1080,8 @@ impl Builder {
                     .entry(color_id)
                     .or_insert_with(|| c.clone());
                 c
+            } else if let Some(rt_idx) = rt_index.get(color_id) {
+                rt_colors[rt_idx as usize].as_ref().unwrap().clone()
             } else {
                 self.id_to_color
                     .entry(color_id)
@@ -1364,26 +1091,13 @@ impl Builder {
             self.registry.set_native_color(color);
         }
 
-        for inputs in &shards {
-            let shard = &inputs.view;
-            for edge in inputs.types.get_disambiguation_edges_list() {
-                let subtype = self.id_to_color
-                    [&shard.get_id(validate_pointer(edge.get_subtype(), shard))]
-                    .clone();
-                let supertype = self.id_to_color
-                    [&shard.get_id(validate_pointer(edge.get_supertype(), shard))]
-                    .clone();
-                self.registry.add_disambiguation_edge(subtype, supertype);
-            }
-        }
-        for (sub_ptr, sup_ptrs) in direct.disambiguate_edges {
-            let subtype = direct_colors[sub_ptr as usize].as_ref().unwrap().clone();
-            for sup_ptr in sup_ptrs {
-                let supertype = direct_colors[sup_ptr as usize].as_ref().unwrap().clone();
-                self.registry
-                    .add_disambiguation_edge(subtype.clone(), supertype);
-            }
-        }
+        let supertypes = single_shard_supertypes(
+            shards.first(),
+            &rt_colors,
+            &rt_direct_ptr,
+            &direct.disambiguate_edges,
+            &direct_colors,
+        );
 
         let mut shard_views_for_testing = Vec::new();
         if self.for_testing {
@@ -1392,9 +1106,25 @@ impl Builder {
             }
         }
 
-        let color_pool = Arc::new(ColorPool::new(
+        let lazy_runtime = if lazy_runtime_eligible {
+            shards.into_iter().next().map(|shard| {
+                Mutex::new(LazyRuntimeShard {
+                    types: shard.types,
+                    strings: shard.strings,
+                    rt_ids: Arc::clone(&shard.view.trimmed_offset_to_id),
+                    rt_index,
+                    rt_colors,
+                    rt_state,
+                })
+            })
+        } else {
+            None
+        };
+
+        let color_pool = Arc::new(ColorPool::new_with_lazy_runtime(
             std::mem::take(&mut self.id_to_color),
-            Arc::new(self.registry.build()),
+            lazy_runtime,
+            Arc::new(self.registry.build_with_supertypes(supertypes)),
             shard_views_for_testing,
         ));
         for (_, shard) in self.proto_to_shard.values() {

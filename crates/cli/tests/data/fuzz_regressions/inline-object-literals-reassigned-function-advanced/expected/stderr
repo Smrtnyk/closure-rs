@@ -1,0 +1,23 @@
+a.js:3:9: WARNING - [JSC_INEXISTENT_PROPERTY] Property s never defined on Window
+  3|   window.s(function() { return opts; });
+              ^
+
+a.js:4:9: WARNING - [JSC_INEXISTENT_PROPERTY] Property s never defined on Window
+  4|   window.s(function() {
+              ^
+
+a.js:6:4: WARNING - [JSC_TYPE_MISMATCH] assignment
+found   : {run: ?}
+required: function(): undefined
+  6|     impl = {run: window.t};
+         ^^^^^^^^^^^^^^^^^^^^^^
+
+a.js:6:24: WARNING - [JSC_INEXISTENT_PROPERTY] Property t never defined on Window
+  6|     impl = {run: window.t};
+                             ^
+
+a.js:7:11: WARNING - [JSC_INEXISTENT_PROPERTY] Property u never defined on Window
+  7|     window.u(function() { return impl; });
+                ^
+
+0 error(s), 5 warning(s), 78.9% typed

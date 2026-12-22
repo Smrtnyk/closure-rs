@@ -27,6 +27,7 @@ use crate::{
     control_flow_graph::ControlFlowGraph,
     diagnostic_type::DiagnosticType,
     evaluation_order::EvaluationOrder,
+    focused_traversal::PathMarks,
     js_chunk::JSChunk,
     js_error::JSError,
     memoized_scope_creator::MemoizedScopeCreator,
@@ -43,7 +44,7 @@ use closure_rhino::{
     check_not_null, check_state,
     input_id::{InputId, InputKey},
     js_string::JsString,
-    node::{Ast, NodeId, SnapshotUse},
+    node::{Ast, NodeId, ScriptRecord, SnapshotUse, TokenSet},
     qualified_name::QualifiedName,
     token::Token,
 };
@@ -52,7 +53,10 @@ use std::{
     collections::VecDeque,
     ops::{Deref, DerefMut},
     panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
-    sync::{Arc, LazyLock},
+    sync::{
+        Arc, LazyLock,
+        atomic::{AtomicBool, Ordering::Relaxed},
+    },
 };
 
 // Rust-only representations of Java's Object-valued lazy scope stack and of
@@ -161,6 +165,28 @@ pub trait Callback: WalkBranch {
         false
     }
 
+    /// Rust-only (performance divergence, `focused_traversal`): marks every node of `root`'s
+    /// subtree at which this callback does anything, scope hooks included, with the nodes it is in,
+    /// and returns true; or returns false when the callback cannot tell without a traversal.
+    fn mark_paths(
+        &mut self,
+        _compiler: &mut AbstractCompiler,
+        _root: NodeId,
+        _marks: &mut PathMarks,
+    ) -> bool {
+        false
+    }
+
+    /// Rust-only (performance divergence): whether `shouldTraverse` returns true and does nothing
+    /// else, and `visit` does nothing, at a node with this token whose parent, in the same scope,
+    /// has the token `parent`. The traversal then goes on with the children of the node without
+    /// calling either (Java calls both at every node). Only for tokens without a handler that
+    /// never create a scope. `CLOSURE_RS_PASS_OVER=off` calls them at every node.
+    #[inline(always)]
+    fn passes_over(&self, _token: Token, _parent: Token) -> bool {
+        false
+    }
+
     // Rust-only counterpart of Java's instanceof ScopedCallback. Implementors
     // of ScopedCallback return Some(self); ordinary callbacks retain None.
     fn as_scoped_callback(&mut self) -> Option<&mut dyn ScopedCallback> {
@@ -218,6 +244,9 @@ pub struct ExternsSkippingCallback<C> {
 impl<C> ExternsSkippingCallback<C> {
     pub fn new(callback: C) -> Self {
         Self { callback }
+    }
+    pub(crate) fn callback(&self) -> &C {
+        &self.callback
     }
 }
 impl<C: AbstractPostOrderCallbackInterface> Callback for ExternsSkippingCallback<C> {
@@ -726,6 +755,87 @@ const MAY_CREATE_BLOCK_SCOPE: u8 = 2;
 /// Reference collection can abbreviate subtrees consisting exclusively of these nodes.
 #[allow(dead_code)]
 pub(crate) fn traverses_children_in_order_without_scope(token: Token) -> bool {
+    traversal_token_class(token) == 0
+}
+
+/// Whether traversals ask `Callback::passes_over`; tests compare with the walk that does not.
+pub(crate) static PASS_OVER: LazyLock<AtomicBool> = LazyLock::new(|| {
+    AtomicBool::new(std::env::var("CLOSURE_RS_PASS_OVER").as_deref() != Ok("off"))
+});
+
+/// The operators and names of expressions, for `Callback::passes_over`: none has a handler,
+/// creates a scope or is a statement.
+pub(crate) static EXPRESSION_TOKENS: TokenSet = TokenSet::of(&[
+    Token::NAME,
+    Token::GETPROP,
+    Token::GETELEM,
+    Token::THIS,
+    Token::SUPER,
+    Token::STRING_KEY,
+    Token::NEW,
+    Token::HOOK,
+    Token::COMMA,
+    Token::TYPEOF,
+    Token::DELPROP,
+    Token::IN,
+    Token::INSTANCEOF,
+    Token::AND,
+    Token::OR,
+    Token::COALESCE,
+    Token::NOT,
+    Token::BITNOT,
+    Token::NEG,
+    Token::POS,
+    Token::INC,
+    Token::DEC,
+    Token::ADD,
+    Token::SUB,
+    Token::MUL,
+    Token::DIV,
+    Token::MOD,
+    Token::EXPONENT,
+    Token::BITAND,
+    Token::BITOR,
+    Token::BITXOR,
+    Token::LSH,
+    Token::RSH,
+    Token::URSH,
+    Token::EQ,
+    Token::NE,
+    Token::SHEQ,
+    Token::SHNE,
+    Token::LT,
+    Token::LE,
+    Token::GT,
+    Token::GE,
+    Token::ASSIGN_ADD,
+    Token::ASSIGN_SUB,
+    Token::ASSIGN_MUL,
+    Token::ASSIGN_DIV,
+    Token::ASSIGN_MOD,
+    Token::ASSIGN_EXPONENT,
+    Token::ASSIGN_BITAND,
+    Token::ASSIGN_BITOR,
+    Token::ASSIGN_BITXOR,
+    Token::ASSIGN_LSH,
+    Token::ASSIGN_RSH,
+    Token::ASSIGN_URSH,
+    Token::ASSIGN_AND,
+    Token::ASSIGN_OR,
+    Token::ASSIGN_COALESCE,
+    Token::OPTCHAIN_GETPROP,
+    Token::OPTCHAIN_GETELEM,
+    Token::OPTCHAIN_CALL,
+    Token::ITER_SPREAD,
+    Token::OBJECT_SPREAD,
+    Token::TEMPLATELIT,
+    Token::TEMPLATELIT_SUB,
+]);
+
+/// Whether the plain child loop handles this token and it never creates a scope (inlined
+/// `traverses_children_in_order_without_scope`).
+#[inline(always)]
+pub(crate) fn is_plain_token(token: Token) -> bool {
     traversal_token_class(token) == 0
 }
 
@@ -1797,7 +1907,15 @@ impl<'a> NodeTraversal<'a> {
             let mut child = n.get_first_child(self);
             while let Some(c) = child {
                 let next = c.get_next(self);
-                self.traverse_branch_static(c, Some(n), callback);
+                let child_token = c.get_token(self);
+                if !creates_block_scope
+                    && callback.passes_over(child_token, token_after)
+                    && PASS_OVER.load(Relaxed)
+                {
+                    self.traverse_below_passed(c, child_token, callback);
+                } else {
+                    self.traverse_branch_static(c, Some(n), callback);
+                }
                 child = next;
             }
         }
@@ -1807,6 +1925,23 @@ impl<'a> NodeTraversal<'a> {
         }
         self.current_node = Some(n);
         callback.visit(self, n, parent);
+    }
+
+    /// Rust-only (performance divergence): `traverse_branch_static` of a node the callback passes
+    /// over (`Callback::passes_over`), which has the token `token`.
+    fn traverse_below_passed<C: Callback>(&mut self, n: NodeId, token: Token, callback: &mut C) {
+        debug_assert_eq!(traversal_token_class(token), 0);
+        let mut child = n.get_first_child(self);
+        while let Some(c) = child {
+            let next = c.get_next(self);
+            let child_token = c.get_token(self);
+            if !callback.passes_over(child_token, token) {
+                self.traverse_branch_static(c, Some(n), callback);
+            } else if c.has_children(self) {
+                self.traverse_below_passed(c, child_token, callback);
+            }
+            child = next;
+        }
     }
 
     // port: NodeTraversal#traverseFunction
@@ -1958,6 +2093,20 @@ impl<'a> NodeTraversal<'a> {
         self.parsed_script_record(script, usage)
     }
 
+    /// Rust-only (performance divergence): the record of an unchanged bundled script with the
+    /// statements DeclaredGlobalExternsOnWindow appended to it (`window.X;`, `window.X = X;` or
+    /// `window.X = Y.Z;` for its global declarations X) told apart from other appended ones.
+    pub(crate) fn bundled_script(
+        &self,
+        script: NodeId,
+        usage: SnapshotUse,
+    ) -> Option<ScriptRecord<BundledScript>> {
+        if self.may_contain_synthetic_blocks {
+            return None;
+        }
+        self.parsed_script_record_with_generated(script, usage)
+    }
+
     /// Finish a script after a callback has handled its original statement prefix.
     /// The ordinary child walker sees every appended statement, including its live scopes.
     pub(crate) fn traverse_script_suffix(
@@ -2093,6 +2242,22 @@ impl<'a> NodeTraversal<'a> {
         names
             .iter()
             .all(|&name| data.vars.contains_key(&JsString::from(name)))
+    }
+
+    /// `global_declares_all` for every name that a NAME in the unchanged bundled script resolves
+    /// in the global scope. The generated statements name the variables they were made from, their
+    /// values, which the script names too, and `window`.
+    pub(crate) fn global_declares_names_of(&self, script: &ScriptRecord<BundledScript>) -> bool {
+        let [ScopeObject::Scope(AbstractScopeHandle::Untyped(scope))] = self.scopes.as_slice()
+        else {
+            return false;
+        };
+        let data = scope.scope_data(self.compiler);
+        (script.generated.is_none() || self.global_declares_all(&["window"]))
+            && script
+                .data
+                .referenced_names()
+                .is_some_and(|mut names| names.all(|name| data.vars.contains_key(&name)))
     }
 
     // port: NodeTraversal#getScope

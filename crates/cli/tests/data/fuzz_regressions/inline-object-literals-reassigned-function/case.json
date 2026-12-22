@@ -1,0 +1,15 @@
+{
+ "argv": [
+  "--js",
+  "a.js",
+  "-O",
+  "SIMPLE",
+  "--js_output_file",
+  "out/out.js"
+ ],
+ "origin": "a local hoisted function is assigned an object literal; InlineObjectLiterals recorded only a part of the references to its variable, without the name of the declaration, and deleted the assignment (review of the performance work of 20261216.1.0, wrong in earlier releases since 20261208.1.0)",
+ "exit_code": 0,
+ "outputs": [
+  "out/out.js"
+ ]
+}

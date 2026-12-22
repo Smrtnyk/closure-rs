@@ -50,10 +50,10 @@ use closure_jstype::prelude::*;
 use closure_regex::reg_exp_tree::RegExpTree;
 use closure_rhino::fast_hash::LookupSet;
 use closure_rhino::js_string::JsString;
-use closure_rhino::node::{Ast, NodeId};
+use closure_rhino::node::{Ast, NodeId, Prop, TokenSet};
 use closure_rhino::token::Token;
 use closure_rhino::{check_argument, check_not_null, check_state};
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 // port: StrictModeCheck#USE_OF_WITH
 pub static USE_OF_WITH: DiagnosticType = DiagnosticType::error(
@@ -357,10 +357,11 @@ impl Callback for StrictModeCheck {
     }
 
     /// Rust-only (performance divergence): Java visits every node of the bundled externs. An
-    /// unchanged `normalize_clean` bundled prefix holds no DELPROP, WITH or class, its object
-    /// literals are empty and no assignment in it targets the name `arguments` or `eval` (a test
-    /// checks this), so `visit` reports nothing there. Statements appended to the script are
-    /// visited.
+    /// unchanged bundled prefix with plain statements holds no DELPROP, WITH or class, its object
+    /// literals have no duplicate keys and no assignment in it targets the name `arguments` or
+    /// `eval` (a test checks this), so `visit` reports nothing there, nor in the assignments to
+    /// `window.X` that DeclaredGlobalExternsOnWindow appended. Other statements appended to the
+    /// script are visited.
     fn should_traverse_script(
         &mut self,
         t: &mut NodeTraversal<'_>,
@@ -368,11 +369,11 @@ impl Callback for StrictModeCheck {
         parent: Option<NodeId>,
     ) -> bool {
         if *crate::variable_reference_check::SKIP_BUNDLED_EXTERNS
-            && let Some((facts, first)) =
-                t.bundled_script_prefix(script, closure_rhino::node::SnapshotUse::SyntaxAndNames)
-            && facts.normalize_clean
+            && let Some(record) =
+                t.bundled_script(script, closure_rhino::node::SnapshotUse::SyntaxAndNames)
+            && record.data.has_plain_statements()
         {
-            t.traverse_script_suffix(script, parent, first, self);
+            t.traverse_script_suffix(script, parent, record.rest, self);
             return false;
         }
         true
@@ -771,9 +772,10 @@ impl Callback for Shared<'_> {
     }
 }
 
-/// Rust-only (performance divergence): `CLOSURE_RS_CHECKS_PARALLEL=off` runs `traverse_leading`
-/// serially on the compiler thread; `=verify` runs both parallel per-script workers and serial
-/// `Shared` traversal and compares every leader diagnostic and `CheckLookahead` capture.
+/// Rust-only (performance divergence): `traverse_leading` checks the scripts with workers that read
+/// the tree directly, on several threads if there is much code and else on the compiler thread.
+/// `CLOSURE_RS_CHECKS_PARALLEL=off` makes the serial `Shared` traversal; `=verify` runs both and
+/// compares every leader diagnostic and `CheckLookahead` capture.
 static CHECKS_PARALLEL_MODE: LazyLock<crate::parallel_parse::ParallelAnalysisMode> = LazyLock::new(
     || match std::env::var("CLOSURE_RS_CHECKS_PARALLEL").as_deref() {
         Ok("off") => crate::parallel_parse::ParallelAnalysisMode::Off,
@@ -794,12 +796,32 @@ fn name_bloom_bit(s: &JsString) -> u64 {
     1u64 << ((h ^ (h >> 32)) & 63)
 }
 
+#[derive(Clone)]
 struct WorkerScopeFrame {
     root: NodeId,
     populated: bool,
     start: usize,
     len: usize,
     bloom: u64,
+    /// The declared names once there are more than `FEW_NAMES`.
+    names: Option<LookupSet<JsString>>,
+}
+
+impl WorkerScopeFrame {
+    const FEW_NAMES: usize = 32;
+
+    /// Whether `name`, whose bit is `bit`, is declared in this scope. `entries` are those of the
+    /// stack.
+    #[inline]
+    fn declares(&self, entries: &[(JsString, NodeId)], name: &JsString, bit: u64) -> bool {
+        self.bloom & bit != 0
+            && match &self.names {
+                Some(names) => names.contains(name),
+                None => entries[self.start..self.start + self.len]
+                    .iter()
+                    .any(|(existing, _)| existing == name),
+            }
+    }
 }
 
 /// Rust-only (performance divergence): lazy read-only lexical/hoist scope tracker over `&Ast` for
@@ -809,6 +831,8 @@ struct WorkerScopeStack {
     frames: Vec<WorkerScopeFrame>,
     entries: Vec<(JsString, NodeId)>,
     may_contain_synthetic_blocks: bool,
+    /// The scopes around deferred statements, all populated: `frames` are inside them.
+    outer: Option<Arc<WorkerScopeStack>>,
 }
 
 impl WorkerScopeStack {
@@ -817,7 +841,35 @@ impl WorkerScopeStack {
             frames: Vec::with_capacity(16),
             entries: Vec::with_capacity(64),
             may_contain_synthetic_blocks,
+            outer: None,
         }
+    }
+
+    /// The scopes as they are, populated, for the workers of statements in them.
+    fn share(&mut self, ast: &Ast) -> Option<Arc<Self>> {
+        debug_assert!(self.outer.is_none(), "deferred statements defer none");
+        let last = self.frames.len().checked_sub(1)?;
+        self.ensure_populated_through(ast, last);
+        Some(Arc::new(Self {
+            frames: self.frames.clone(),
+            entries: self.entries.clone(),
+            may_contain_synthetic_blocks: self.may_contain_synthetic_blocks,
+            outer: None,
+        }))
+    }
+
+    /// The frames from the innermost, each with the entries it points into.
+    fn frames_inside_out(
+        &self,
+    ) -> impl Iterator<Item = (&WorkerScopeFrame, &[(JsString, NodeId)])> {
+        let outer = self.outer.as_deref();
+        [Some(self), outer].into_iter().flatten().flat_map(|stack| {
+            stack
+                .frames
+                .iter()
+                .rev()
+                .map(|frame| (frame, stack.entries.as_slice()))
+        })
     }
 
     #[inline]
@@ -828,6 +880,7 @@ impl WorkerScopeStack {
             start: 0,
             len: 0,
             bloom: 0,
+            names: None,
         });
     }
 
@@ -852,15 +905,18 @@ impl WorkerScopeStack {
         let name = name_node.get_string_ref(ast);
         let bit = name_bloom_bit(name);
         let frame = &mut self.frames[frame_idx];
-        if frame.bloom & bit != 0 {
-            let slice = &self.entries[frame.start..frame.start + frame.len];
-            if slice.iter().any(|(existing, _)| existing == name) {
-                return;
-            }
+        if frame.declares(&self.entries, name, bit) {
+            return;
         }
         frame.bloom |= bit;
         frame.len += 1;
         self.entries.push((name.clone(), name_node));
+        if let Some(names) = &mut frame.names {
+            names.insert(name.clone());
+        } else if frame.len > WorkerScopeFrame::FEW_NAMES {
+            let names = &self.entries[frame.start..frame.start + frame.len];
+            frame.names = Some(names.iter().map(|(name, _)| name.clone()).collect());
+        }
     }
 
     fn declare_lhs_in_frame(&mut self, ast: &Ast, frame_idx: usize, n: NodeId) {
@@ -1013,42 +1069,43 @@ impl WorkerScopeStack {
         }
         if let Some(imp) = ImplicitVar::of(name)
             && self
-                .frames
-                .iter()
-                .rev()
-                .any(|f| view_is_made_by_scope(ast, f.root, imp))
+                .frames_inside_out()
+                .any(|(f, _)| view_is_made_by_scope(ast, f.root, imp))
         {
             return true;
         }
-        if self.frames.is_empty() {
-            return false;
-        }
-        self.ensure_populated_through(ast, self.frames.len() - 1);
+        // Any scope will do, so the declarations of an inner one are collected only if none around
+        // it has the name.
         let bit = name_bloom_bit(name);
-        for frame in self.frames.iter().rev() {
-            if frame.bloom & bit != 0 {
-                let slice = &self.entries[frame.start..frame.start + frame.len];
-                if slice.iter().any(|(existing, _)| existing == name) {
-                    return true;
-                }
+        if let Some(outer) = &self.outer {
+            let declares = |frame: &WorkerScopeFrame| frame.declares(&outer.entries, name, bit);
+            if outer.frames.iter().any(declares) {
+                return true;
+            }
+        }
+        for idx in 0..self.frames.len() {
+            if !self.frames[idx].populated {
+                self.populate_frame(ast, idx);
+            }
+            if self.frames[idx].declares(&self.entries, name, bit) {
+                return true;
             }
         }
         false
     }
 
     fn resolve_local_decl(&mut self, ast: &Ast, name: &JsString) -> Option<NodeId> {
-        if self.frames.is_empty() {
-            return None;
+        if let Some(last) = self.frames.len().checked_sub(1) {
+            self.ensure_populated_through(ast, last);
         }
-        self.ensure_populated_through(ast, self.frames.len() - 1);
         let imp = ImplicitVar::of(name);
         let bit = name_bloom_bit(name);
-        for frame in self.frames.iter().rev() {
-            if frame.bloom & bit != 0 {
-                let slice = &self.entries[frame.start..frame.start + frame.len];
-                if let Some((_, node)) = slice.iter().find(|(existing, _)| existing == name) {
-                    return Some(*node);
-                }
+        for (frame, entries) in self.frames_inside_out() {
+            if frame.declares(entries, name, bit) {
+                return entries[frame.start..frame.start + frame.len]
+                    .iter()
+                    .find(|(existing, _)| existing == name)
+                    .map(|&(_, node)| node);
             }
             if let Some(imp) = imp
                 && view_is_made_by_scope(ast, frame.root, imp)
@@ -1432,6 +1489,7 @@ struct LeaderEvent {
     kind: LeaderEventKind,
 }
 
+#[derive(Default)]
 struct ScriptCheckResult {
     leader_events: Vec<LeaderEvent>,
     strict_errors: Vec<JSError>,
@@ -1443,6 +1501,45 @@ struct ScriptCheckResult {
     saw_j2cl_protector_name: bool,
     regexp_errors: Vec<JSError>,
     global_reg_exp_properties_used: bool,
+}
+
+impl ScriptCheckResult {
+    /// How much was noted so far.
+    fn counts(&self) -> [usize; 10] {
+        [
+            self.leader_events.len(),
+            self.strict_errors.len(),
+            self.non_extern_errors.len(),
+            self.strict_gave_up.into(),
+            self.super_errors.len(),
+            self.side_effect_events.len(),
+            self.saw_protector_name.into(),
+            self.saw_j2cl_protector_name.into(),
+            self.regexp_errors.len(),
+            self.global_reg_exp_properties_used.into(),
+        ]
+    }
+}
+
+/// Rust-only (performance divergence): sibling statements of a large script that the walk of the
+/// script leaves to another worker, with the state of the walk where it stands.
+struct DeferredStatements {
+    parent: NodeId,
+    first: NodeId,
+    count: usize,
+    chars: usize,
+    scopes: Option<Arc<WorkerScopeStack>>,
+    current_hoist_scope_root: Option<NodeId>,
+    super_context_node: NodeId,
+    module_imports: Arc<LookupSet<JsString>>,
+    module_imports_bloom: u64,
+}
+
+/// Rust-only (performance divergence): what the walk of one script found, in traversal order.
+enum CheckSegment {
+    Found(ScriptCheckResult),
+    /// What the worker of these statements finds belongs here.
+    Deferred(DeferredStatements),
 }
 
 struct ParallelChecksCtx<'a> {
@@ -1460,20 +1557,26 @@ struct ScriptWorker<'a> {
     ctx: &'a ParallelChecksCtx<'a>,
     scopes: WorkerScopeStack,
     current_hoist_scope_root: Option<NodeId>,
-    module_imports: LookupSet<JsString>,
+    module_imports: Arc<LookupSet<JsString>>,
     module_imports_bloom: u64,
     check_super: WorkerCheckSuper,
     jsdoc_errors_scratch: Vec<JSError>,
     jsdoc_rewrites_scratch: Vec<(NodeId, JsString)>,
     result: ScriptCheckResult,
+    /// The source length of the statement runs left to other workers (`usize::MAX`: none are).
+    deferred_run_chars: usize,
+    segments: Vec<CheckSegment>,
 }
 
 impl<'a> ScriptWorker<'a> {
+    /// Checks one script. With `deferred_run_chars`, runs of statements of that source length are
+    /// left as `CheckSegment::Deferred` for `run_statements`.
     fn run_script(
         ctx: &'a ParallelChecksCtx<'a>,
         root: NodeId,
         script: NodeId,
-    ) -> ScriptCheckResult {
+        deferred_run_chars: usize,
+    ) -> Vec<CheckSegment> {
         let mut module_imports = LookupSet::default();
         let mut module_imports_bloom = 0u64;
         if let Some(first) = script.get_first_child(ctx.ast)
@@ -1495,28 +1598,122 @@ impl<'a> ScriptWorker<'a> {
             ctx,
             scopes: WorkerScopeStack::new(ctx.may_contain_synthetic_blocks),
             current_hoist_scope_root: None,
-            module_imports,
+            module_imports: Arc::new(module_imports),
             module_imports_bloom,
             check_super: WorkerCheckSuper::new(root),
             jsdoc_errors_scratch: Vec::new(),
             jsdoc_rewrites_scratch: Vec::new(),
-            result: ScriptCheckResult {
-                leader_events: Vec::new(),
-                strict_errors: Vec::new(),
-                non_extern_errors: Vec::new(),
-                strict_gave_up: false,
-                super_errors: Vec::new(),
-                side_effect_events: Vec::new(),
-                saw_protector_name: false,
-                saw_j2cl_protector_name: false,
-                regexp_errors: Vec::new(),
-                global_reg_exp_properties_used: false,
-            },
+            result: ScriptCheckResult::default(),
+            deferred_run_chars,
+            segments: Vec::new(),
         };
         worker.walk_branch(script, Some(root));
         check_state!(worker.check_super.context_stack.len() == 1);
+        worker.finish_segment();
+        worker.segments
+    }
+
+    /// Checks statements that `run_script` deferred, in the state its walk had there.
+    fn run_statements(
+        ctx: &'a ParallelChecksCtx<'a>,
+        statements: &DeferredStatements,
+    ) -> ScriptCheckResult {
+        let mut scopes = WorkerScopeStack::new(ctx.may_contain_synthetic_blocks);
+        scopes.outer.clone_from(&statements.scopes);
+        let mut worker = Self {
+            ctx,
+            scopes,
+            current_hoist_scope_root: statements.current_hoist_scope_root,
+            module_imports: Arc::clone(&statements.module_imports),
+            module_imports_bloom: statements.module_imports_bloom,
+            check_super: WorkerCheckSuper::new(statements.super_context_node),
+            jsdoc_errors_scratch: Vec::new(),
+            jsdoc_rewrites_scratch: Vec::new(),
+            result: ScriptCheckResult::default(),
+            deferred_run_chars: usize::MAX,
+            segments: Vec::new(),
+        };
+        let mut next = Some(statements.first);
+        for _ in 0..statements.count {
+            let statement = next.expect("deferred statements are siblings");
+            worker.walk_branch(statement, Some(statements.parent));
+            next = statement.get_next(ctx.ast);
+        }
+        check_state!(worker.check_super.context_stack.len() == 1);
         worker.result.super_errors = worker.check_super.errors;
         worker.result
+    }
+
+    /// Ends the segment of what the walk found since the last deferred statements.
+    fn finish_segment(&mut self) {
+        let mut found = std::mem::take(&mut self.result);
+        found.super_errors = std::mem::take(&mut self.check_super.errors);
+        self.segments.push(CheckSegment::Found(found));
+    }
+
+    /// Walks the children of `n`, or defers them: all of the walk's state is then the scopes, the
+    /// hoist scope and the `super` context, and a `SuperNotAllowed` one records nothing.
+    fn walk_children(&mut self, n: NodeId) {
+        let ast = self.ctx.ast;
+        let mut child = n.get_first_child(ast);
+        let run_chars = self.deferred_run_chars;
+        if run_chars == usize::MAX
+            || !matches!(
+                n.get_token(ast),
+                Token::SCRIPT | Token::MODULE_BODY | Token::BLOCK
+            )
+            || (n.get_length(ast).max(0) as usize) < run_chars
+        {
+            while let Some(c) = child {
+                self.walk_branch(c, Some(n));
+                child = c.get_next(ast);
+            }
+            return;
+        }
+        let super_context =
+            &self.check_super.contexts[*self.check_super.context_stack.last().unwrap()];
+        let super_context_node = super_context.context_node;
+        let can_defer = matches!(super_context.kind, WorkerSuperContextKind::SuperNotAllowed);
+        let scopes = if can_defer {
+            self.scopes.share(ast)
+        } else {
+            None
+        };
+        let mut run: Option<DeferredStatements> = None;
+        while let Some(c) = child {
+            let chars = c.get_length(ast).max(0) as usize;
+            // A statement much longer than a run is walked here: it may hold blocks to defer.
+            if !can_defer || chars >= run_chars.saturating_mul(3) {
+                self.defer_statements(run.take());
+                self.walk_branch(c, Some(n));
+            } else {
+                let current = run.get_or_insert_with(|| DeferredStatements {
+                    parent: n,
+                    first: c,
+                    count: 0,
+                    chars: 0,
+                    scopes: scopes.clone(),
+                    current_hoist_scope_root: self.current_hoist_scope_root,
+                    super_context_node,
+                    module_imports: Arc::clone(&self.module_imports),
+                    module_imports_bloom: self.module_imports_bloom,
+                });
+                current.count += 1;
+                current.chars += chars;
+                if current.chars >= run_chars {
+                    self.defer_statements(run.take());
+                }
+            }
+            child = c.get_next(ast);
+        }
+        self.defer_statements(run);
+    }
+
+    fn defer_statements(&mut self, run: Option<DeferredStatements>) {
+        if let Some(run) = run {
+            self.finish_segment();
+            self.segments.push(CheckSegment::Deferred(run));
+        }
     }
 
     fn walk_branch(&mut self, n: NodeId, parent: Option<NodeId>) {
@@ -1549,11 +1746,7 @@ impl<'a> ScriptWorker<'a> {
             Token::MODULE_BODY => {
                 self.current_hoist_scope_root = Some(n);
                 self.scopes.push(n);
-                let mut child = n.get_first_child(ast);
-                while let Some(c) = child {
-                    self.walk_branch(c, Some(n));
-                    child = c.get_next(ast);
-                }
+                self.walk_children(n);
                 self.visit_node(n, parent, token);
                 self.scopes.pop();
                 self.current_hoist_scope_root = None;
@@ -1640,11 +1833,7 @@ impl<'a> ScriptWorker<'a> {
                 self.current_hoist_scope_root = Some(n);
             }
         }
-        let mut child = n.get_first_child(ast);
-        while let Some(c) = child {
-            self.walk_branch(c, Some(n));
-            child = c.get_next(ast);
-        }
+        self.walk_children(n);
         if creates_block_scope {
             self.scopes.pop();
             self.current_hoist_scope_root = prev_hoist;
@@ -1726,7 +1915,89 @@ impl<'a> ScriptWorker<'a> {
         }
     }
 
+    /// Rust-only (performance divergence): whether no check has anything to do or to note at `n`,
+    /// which goes for most nodes: one without JSDoc, whose token or name none of the checks looks
+    /// for, and whose value its parent uses. Java calls every check at every node. A build with
+    /// debug assertions still does, and compares.
+    #[inline]
+    fn is_quiet(&self, n: NodeId, parent: Option<NodeId>, token: Token) -> bool {
+        /// The tokens that `check_node` and what it calls look for, whatever the parent is, but for
+        /// those told apart below.
+        static LOOKED_FOR: TokenSet = TokenSet::of(&[
+            Token::ROOT,
+            Token::SCRIPT,
+            Token::MODULE_BODY,
+            // CheckJSDoc
+            Token::FUNCTION,
+            Token::ITER_REST,
+            Token::OBJECT_REST,
+            Token::DEFAULT_VALUE,
+            // Es6CheckModule, StrictModeCheck
+            Token::THIS,
+            Token::GETELEM,
+            Token::ASSIGN,
+            Token::DELPROP,
+            Token::OBJECTLIT,
+            Token::CLASS,
+            Token::WITH,
+            // CheckSuper
+            Token::SUPER,
+            Token::RETURN,
+            Token::MEMBER_FIELD_DEF,
+            Token::BLOCK,
+            // CheckRegExp
+            Token::REGEXP,
+        ]);
+        /// The parents that `NodeUtil::is_expression_result_used` tells apart.
+        static MAY_IGNORE_CHILD: TokenSet = TokenSet::of(&[
+            Token::BLOCK,
+            Token::EXPR_RESULT,
+            Token::CAST,
+            Token::HOOK,
+            Token::AND,
+            Token::OR,
+            Token::COALESCE,
+            Token::COMMA,
+            Token::FOR,
+        ]);
+        let ast = self.ctx.ast;
+        if LOOKED_FOR.contains(token)
+            || ast.node_has_any_prop(n, 1 << Prop::JSDOC_INFO as u8)
+            || parent.is_none_or(|parent| MAY_IGNORE_CHILD.contains(parent.get_token(ast)))
+        {
+            return false;
+        }
+        match token {
+            Token::NAME => {
+                let name = n.get_string_ref(ast);
+                // As long as "eval", "RegExp", "arguments" or a name of a protector function.
+                !matches!(name.length(), 4 | 6 | 9 | 15 | 19)
+                    && (self.module_imports_bloom == 0
+                        || self.module_imports_bloom & name_bloom_bit(name) == 0)
+            }
+            Token::GETPROP => {
+                // As long as "callee" and "caller"; the other property may be one of an import.
+                n.get_string_ref(ast).length() != 6
+                    && (self.module_imports_bloom == 0
+                        || !n.get_first_child(ast).unwrap().is_name(ast))
+            }
+            Token::CALL => !n.get_first_child(ast).unwrap().is_super(ast),
+            _ => true,
+        }
+    }
+
+    #[inline]
     fn visit_node(&mut self, n: NodeId, parent: Option<NodeId>, token: Token) {
+        if !self.is_quiet(n, parent, token) {
+            self.check_node(n, parent, token);
+        } else if cfg!(debug_assertions) {
+            let before = self.result.counts();
+            self.check_node(n, parent, token);
+            assert_eq!(self.result.counts(), before, "{token} is not quiet");
+        }
+    }
+
+    fn check_node(&mut self, n: NodeId, parent: Option<NodeId>, token: Token) {
         let ast = self.ctx.ast;
 
         // 1. CheckJSDoc (leader callback #1)
@@ -2087,29 +2358,65 @@ fn run_parallel_leading(
         may_contain_synthetic_blocks,
     };
 
-    // Order scripts by descending length so large scripts start first while merging stays in
-    // strict script order `0..scripts.len()`.
-    let mut order: Vec<usize> = (0..scripts.len()).collect();
-    order.sort_by(|&a, &b| {
-        scripts[b]
-            .get_length(ctx.ast)
-            .cmp(&scripts[a].get_length(ctx.ast))
+    // Rust-only (performance divergence): a script much longer than a worker's share is walked
+    // here first, which leaves its statements as `CheckSegment::Deferred` to the workers.
+    enum CheckUnit {
+        Script(NodeId),
+        Statements(DeferredStatements),
+    }
+    let chars = |n: NodeId| n.get_length(ctx.ast).max(0) as usize;
+    let total_chars: usize = scripts.iter().map(|&s| chars(s)).sum();
+    let run_chars = match *CHECKS_PARALLEL_MODE {
+        crate::parallel_parse::ParallelAnalysisMode::Verify => 200,
+        _ if threads < 2 => usize::MAX,
+        _ => (total_chars / (threads * 5)).max(20_000),
+    };
+    // The units in script order: the ones found already hold their result.
+    let mut units: Vec<(usize, CheckUnit)> = Vec::new();
+    let mut found: Vec<Option<ScriptCheckResult>> = Vec::new();
+    for &script in scripts {
+        if chars(script) < run_chars.saturating_mul(2) {
+            units.push((found.len(), CheckUnit::Script(script)));
+            found.push(None);
+            continue;
+        }
+        for segment in ScriptWorker::run_script(&ctx, root, script, run_chars) {
+            match segment {
+                CheckSegment::Found(result) => found.push(Some(result)),
+                CheckSegment::Deferred(statements) => {
+                    units.push((found.len(), CheckUnit::Statements(statements)));
+                    found.push(None);
+                }
+            }
+        }
+    }
+    // Long units start first, while merging stays in script order.
+    units.sort_by_key(|(_, unit)| {
+        std::cmp::Reverse(match unit {
+            CheckUnit::Script(script) => chars(*script),
+            CheckUnit::Statements(statements) => statements.chars,
+        })
     });
 
     let batches = crate::parallel_parse::run_scoped_indexed(
         "closure-checks",
         threads,
-        &order,
-        |_, &script_idx| {
-            Some((
-                script_idx,
-                ScriptWorker::run_script(&ctx, root, scripts[script_idx]),
-            ))
+        &units,
+        |_, (position, unit)| {
+            let result = match unit {
+                CheckUnit::Script(script) => {
+                    match ScriptWorker::run_script(&ctx, root, *script, usize::MAX).pop() {
+                        Some(CheckSegment::Found(result)) => result,
+                        _ => unreachable!("an undeferred script is one segment"),
+                    }
+                }
+                CheckUnit::Statements(statements) => ScriptWorker::run_statements(&ctx, statements),
+            };
+            Some((*position, result))
         },
     );
-    let mut per_script: Vec<Option<ScriptCheckResult>> = (0..scripts.len()).map(|_| None).collect();
-    for (_, (script_idx, res)) in batches.into_iter().flatten() {
-        per_script[script_idx] = Some(res);
+    for (_, (position, result)) in batches.into_iter().flatten() {
+        found[position] = Some(result);
     }
 
     let mut merged = MergedParallelChecks {
@@ -2124,7 +2431,7 @@ fn run_parallel_leading(
         regexp_errors: Vec::new(),
         global_reg_exp_properties_used: false,
     };
-    for res in per_script.into_iter().flatten() {
+    for res in found.into_iter().flatten() {
         merged.leader_events.extend(res.leader_events);
         merged.strict_gave_up |= res.strict_gave_up;
         merged.strict_errors.extend(res.strict_errors);
@@ -2173,25 +2480,16 @@ fn try_traverse_leading_parallel(
             .iter()
             .map(|&s| s.get_length(&compiler.ast).max(0) as usize)
             .sum();
-        let t = crate::parallel_parse::parallel_thread_count_for_chars(
-            scripts.len(),
-            2,
-            script_chars,
-            500_000,
-            8,
-        );
-        if t < 2 {
-            return None;
-        }
-        t
+        // The workers read the tree alone, so that one of them on this thread also costs about half
+        // of the `Shared` traversal: they check every input that they can check. One script is work
+        // for several threads too: `run_parallel_leading` splits it.
+        crate::parallel_parse::parallel_thread_count_for_long_pass(usize::MAX, 2, script_chars)
     };
-    Some(run_parallel_leading(
-        compiler,
-        root,
-        &scripts,
-        threads,
-        default_level,
-    ))
+    // A check that panics does so again in the `Shared` traversal, which reports the node and what
+    // the checks found before it. The workers change nothing.
+    crate::parallel_parse::catch_unwind_quietly(|| {
+        run_parallel_leading(compiler, root, &scripts, threads, default_level)
+    })
 }
 
 /// Rust-only (performance divergence): the traversal of checkJsDocAndEs6Modules, a
@@ -2496,5 +2794,108 @@ impl StrictModeCheck {
         if let (Some(errors), Some(more)) = (&mut self.capture, non_extern.capture) {
             errors.extend(more);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::compiler::Compiler;
+    use closure_rhino::ir::IR;
+
+    // Rust-only: with few names in a scope and with more than `FEW_NAMES`.
+    #[test]
+    fn worker_scopes_of_any_size_find_their_names() {
+        for count in [0, 1, 31, 32, 33, 34, 100] {
+            let vars: String = (0..count)
+                .map(|i| format!("var v{i}; var v{i}; "))
+                .collect();
+            let mut compiler = Compiler::new();
+            let script = compiler.parse_test_code(format!(
+                "function f(p) {{ {vars} {{ let inner; let v0; }} var last; }}"
+            ));
+            let ast = &compiler.ast;
+            let function = script.get_first_child(ast).unwrap();
+            let body = function.get_last_child(ast).unwrap();
+            let last = body.get_last_child(ast).unwrap();
+            let block = last.get_previous(ast).unwrap();
+            let globals = LookupSet::from_iter([JsString::from("global")]);
+
+            let mut scopes = WorkerScopeStack::new(false);
+            for root in [function, body, block] {
+                scopes.push(root);
+            }
+            let is_declared = |scopes: &mut WorkerScopeStack, name: &str| {
+                scopes.is_declared(ast, &globals, &JsString::from(name))
+            };
+            // Found in the outermost scope, so that the inner ones are not looked at.
+            assert!(is_declared(&mut scopes, "p"));
+            assert_eq!(
+                scopes
+                    .frames
+                    .iter()
+                    .map(|f| f.populated)
+                    .collect::<Vec<_>>(),
+                [true, false, false]
+            );
+            for name in ["global", "last", "inner", "v0", "arguments"] {
+                assert!(is_declared(&mut scopes, name), "{name}");
+            }
+            for i in 0..count {
+                assert!(is_declared(&mut scopes, &format!("v{i}")));
+            }
+            for name in ["f", "w", "v", "v100"] {
+                assert!(!is_declared(&mut scopes, name), "{name}");
+            }
+            assert_eq!(scopes.frames[1].len, count + 1);
+            assert_eq!(
+                scopes.frames[1].names.is_some(),
+                count + 1 > WorkerScopeFrame::FEW_NAMES
+            );
+
+            // The innermost declaration, and of several in a scope the first.
+            let inner = scopes
+                .resolve_local_decl(ast, &JsString::from("v0"))
+                .unwrap();
+            assert_eq!(inner.get_grandparent(ast), Some(block));
+            scopes.pop();
+            assert!(!is_declared(&mut scopes, "inner"));
+            let mut var = body.get_first_child(ast);
+            for i in 0..count {
+                let decl = scopes.resolve_local_decl(ast, &JsString::from(format!("v{i}")));
+                assert_eq!(decl, var.unwrap().get_first_child(ast));
+                var = var.and_then(|var| var.get_next(ast)?.get_next(ast));
+            }
+            scopes.pop();
+            assert!(!is_declared(&mut scopes, "last"));
+            assert!(is_declared(&mut scopes, "p"));
+        }
+    }
+
+    // Rust-only: `visit_node` asserts that no check notes anything at a node called quiet.
+    #[test]
+    fn the_checks_note_what_they_look_for() {
+        let mut compiler = Compiler::new();
+        let script = compiler.parse_test_code(
+            "function f(a) {
+               a, 1; a.b; arguments.callee; arguments.caller; x.callee; `t`; -a; a[0];
+               arguments = 1; eval = 2; delete a; with (a) {} var eval;
+               for (a.b; a.c; a.d) {} a && a.b; a ? a.b : a.c; f(a.b, a = a.c);
+               /** @const */ var c = JSCOMPILER_PRESERVE; $J2CL_PRESERVE$; return a;
+             }
+             var o = {x: 1, x: 2, get y() { return super.z; }, ...p, [q]: r};
+             class A { constructor() { super(); } }
+             class B extends A { constructor(...[r = 1]) { this.a; super(); } z = super.w; }
+             class C extends A { constructor() {} static { super.x; this.y; } }
+             super.x; super();",
+        );
+        let root = IR::root(&mut compiler, &[script]);
+        let noted = run_parallel_leading(&mut compiler, root, &[script], 1, CheckLevel::ERROR);
+        assert!(noted.strict_gave_up);
+        assert!(noted.strict_errors.len() > 3);
+        assert!(noted.non_extern_errors.len() > 2);
+        assert!(noted.super_errors.len() > 3);
+        assert!(noted.side_effect_events.len() > 5);
+        assert!(noted.saw_protector_name && noted.saw_j2cl_protector_name);
     }
 }

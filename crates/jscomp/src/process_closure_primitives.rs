@@ -47,7 +47,7 @@ use closure_rhino::{
     ir::IR,
     js_string::JsString,
     jsdoc_info::JSDocInfo,
-    node::{Ast, NodeId, SnapshotUse, WatchedName},
+    node::{Ast, NodeId, SnapshotUse, TokenSet, WatchedName},
     qualified_name::QualifiedName,
     token::Token,
 };
@@ -1019,11 +1019,12 @@ impl CompilerPass for ProcessClosurePrimitives {
                 return;
             }
             let work_chars = root_source_chars(&compiler.ast, root);
-            if work_chars < 500_000 {
-                self.walk_calls_only(compiler, root, false);
-                return;
-            }
-            let matches = {
+            let matches = if work_chars < 500_000 {
+                let mut out = Vec::new();
+                let convention = compiler.get_coding_convention();
+                Self::collect_calls_only_subtree(&compiler.ast, convention, root, &mut out);
+                out
+            } else {
                 let ast = &compiler.ast;
                 let conv = compiler.get_coding_convention();
                 let units = collect_split_postorder_units(ast, root, true);
@@ -1094,13 +1095,10 @@ impl ProcessClosurePrimitives {
         n: NodeId,
         out: &mut Vec<(NodeId, bool, bool)>,
     ) {
-        let mut child = n.get_first_child(ast);
-        while let Some(c) = child {
-            let next = c.get_next(ast);
-            Self::collect_calls_only_subtree(ast, convention, c, out);
-            child = next;
-        }
-        Self::check_call_only_node(ast, convention, n, out);
+        static CALL: TokenSet = TokenSet::of(&[Token::CALL]);
+        n.skim_visits(ast, &CALL, &mut |n, _| {
+            Self::check_call_only_node(ast, convention, n, out);
+        });
     }
 
     fn walk_calls_only(&mut self, compiler: &mut AbstractCompiler, n: NodeId, is_externs: bool) {

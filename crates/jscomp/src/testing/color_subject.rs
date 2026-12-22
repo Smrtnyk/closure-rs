@@ -19,7 +19,7 @@
 use crate::colors::{Color, ColorId, ColorRegistry};
 use closure_rhino::fast_hash::IndexSet;
 use closure_rhino::js_string::JsString;
-use std::{fmt::Debug, hash::Hash, sync::LazyLock};
+use std::{borrow::Cow, fmt::Debug, hash::Hash};
 
 pub struct ColorSubject {
     actual: Option<Color>,
@@ -106,7 +106,7 @@ impl ColorSubject {
     // port: ColorSubject#hasOwnPropertiesSetThat
     pub fn has_own_properties_set_that(&self) -> IterableSubject<'_, JsString> {
         IterableSubject {
-            actual: self.actual_non_null().get_own_properties(),
+            actual: Cow::Borrowed(self.actual_non_null().get_own_properties()),
             check: "getOwnProperties()".into(),
         }
     }
@@ -114,7 +114,7 @@ impl ColorSubject {
     pub fn has_alternates(&self, alternates: &[Color]) {
         self.is_union();
         IterableSubject {
-            actual: self.actual_non_null().get_union_elements(),
+            actual: Cow::Borrowed(self.actual_non_null().get_union_elements()),
             check: "getAlternates().containsExactly()".into(),
         }
         .contains_exactly(alternates);
@@ -124,11 +124,15 @@ impl ColorSubject {
         &self,
         registry: &'a ColorRegistry,
     ) -> IterableSubject<'a, Color> {
-        static EMPTY: LazyLock<IndexSet<Color>> = LazyLock::new(IndexSet::<_>::default);
         IterableSubject {
-            actual: self.actual.as_ref().map_or(&*EMPTY, |actual| {
-                registry.get_disambiguation_supertypes(actual)
-            }),
+            actual: Cow::Owned(
+                self.actual
+                    .as_ref()
+                    .map_or_else(IndexSet::default, |actual| {
+                        let supertypes = registry.get_disambiguation_supertypes(actual);
+                        supertypes.iter().cloned().collect()
+                    }),
+            ),
             check: format!(
                 "registry.getDisambiguationSupertypes({})",
                 self.actual
@@ -139,11 +143,11 @@ impl ColorSubject {
     }
 }
 
-pub struct IterableSubject<'a, T> {
-    actual: &'a IndexSet<T>,
+pub struct IterableSubject<'a, T: Clone> {
+    actual: Cow<'a, IndexSet<T>>,
     check: String,
 }
-impl<T: Eq + Hash + Debug> IterableSubject<'_, T> {
+impl<T: Clone + Eq + Hash + Debug> IterableSubject<'_, T> {
     // port: IterableSubject#containsExactly
     pub fn contains_exactly(&self, expected: &[T]) -> &Self {
         // Truth checks multiplicity too, so a repeated expected value must fail.

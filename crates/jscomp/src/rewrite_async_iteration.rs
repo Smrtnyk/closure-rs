@@ -49,6 +49,7 @@ use crate::{
     ast_factory::{AstFactory, Type},
     compiler_pass::CompilerPass,
     diagnostic_type::DiagnosticType,
+    focused_traversal::{Focused, FocusedCallback, PathMarks, skip_unique_ids},
     js::runtime_js_lib_manager::JsLibField,
     js_error::JSError,
     node_traversal::{Callback, NodeTraversal},
@@ -61,7 +62,7 @@ use closure_rhino::fast_hash::IndexSet;
 use closure_rhino::{
     check_argument, check_not_null, check_state,
     jscomp_colors::standard_colors,
-    node::{NodeId, Prop},
+    node::{Ast, NodeId, Prop, TokenSet},
     token::Token,
 };
 use std::collections::VecDeque;
@@ -1248,7 +1249,14 @@ impl CompilerPass for RewriteAsyncIteration {
         check_state!(self.context_stack.is_empty());
         let global_context = self.new_global_context(root);
         self.context_stack.push_front(global_context);
-        TranspilationPasses::process_transpile(compiler, root, transpiled_features(), &mut [self]);
+        // Rust-only (performance divergence): only the paths to async generators and
+        // `for await` loops are traversed.
+        TranspilationPasses::process_transpile(
+            compiler,
+            root,
+            transpiled_features(),
+            &mut [&mut Focused::new(self)],
+        );
         TranspilationPasses::maybe_mark_features_as_transpiled_away(
             compiler,
             root,
@@ -1263,6 +1271,51 @@ impl CompilerPass for RewriteAsyncIteration {
             .pop_front()
             .expect("java.util.NoSuchElementException");
         check_state!(self.context_stack.is_empty());
+    }
+}
+
+impl FocusedCallback for RewriteAsyncIteration {
+    /// `visit` acts on `for await` loops and on async generator functions: what it rewrites for
+    /// the contexts of one (`this`, `arguments`, `super`, `await`, `yield`, `return`) is below it.
+    /// Outside of functions `await`, `yield` and `return` fail in `visit`, as in Java.
+    fn mark_script(&mut self, ast: &Ast, script: NodeId, marks: &mut PathMarks) {
+        static ACTED_ON: TokenSet = TokenSet::of(&[Token::FUNCTION, Token::FOR_AWAIT_OF]);
+        static TOP_LEVEL: TokenSet = TokenSet::of(&[
+            Token::FUNCTION,
+            Token::AWAIT,
+            Token::YIELD,
+            Token::RETURN,
+            Token::FOR_AWAIT_OF,
+        ]);
+        script.skim_subtree(ast, &ACTED_ON, |n, token| {
+            if token == Token::FOR_AWAIT_OF {
+                marks.mark_path(ast, n);
+                return true;
+            }
+            let is_async_generator = n.is_async_generator_function(ast);
+            if is_async_generator {
+                marks.mark_subtree(ast, n);
+            }
+            !is_async_generator
+        });
+        script.skim_subtree(ast, &TOP_LEVEL, |n, token| {
+            if token != Token::FUNCTION {
+                marks.mark_path(ast, n);
+            }
+            token != Token::FUNCTION
+        });
+    }
+
+    /// `shouldTraverse` takes a unique id for every function that is not an arrow function, which
+    /// only the names made for an async generator read.
+    fn skipped(&mut self, t: &mut NodeTraversal<'_>, n: NodeId) {
+        static FUNCTIONS: TokenSet = TokenSet::of(&[Token::FUNCTION]);
+        let mut contexts = 0;
+        n.skim_subtree(t, &FUNCTIONS, |function, _| {
+            contexts += i32::from(!function.is_arrow_function(t));
+            true
+        });
+        skip_unique_ids(t, contexts);
     }
 }
 

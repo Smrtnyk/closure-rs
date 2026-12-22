@@ -367,6 +367,123 @@ fn run_liveness_u128(
     (cfg, in_bits, out_bits, ordered_escaped_mask)
 }
 
+/// The variables of a function as bits by their index in `FunctionVars::ordered`.
+struct FunctionMasks {
+    /// A bit for the hash of each name.
+    name_bits: u64,
+    /// `escaped` by name, and all escaped variables.
+    escaped_mask: u128,
+    ordered_escaped_mask: u128,
+    /// The parameters, which a use of `arguments` lets escape.
+    param_escaped_mask: u128,
+    param_ordered_escaped_mask: u128,
+}
+
+impl FunctionMasks {
+    fn new(
+        ast: &Ast,
+        function: NodeId,
+        vars: &crate::function_vars::FunctionVars,
+        escaped: &[usize],
+        escape_params_immediately: bool,
+    ) -> Option<Self> {
+        let params = NodeUtil::get_function_parameters(ast, function);
+        let mut param_escaped_mask = 0u128;
+        let mut param_ordered_escaped_mask = 0u128;
+        let mut child = params.get_first_child(ast);
+        while let Some(param) = child {
+            child = param.get_next(ast);
+            if param.is_name(ast) {
+                let name = param.get_string_ref(ast);
+                let index = vars
+                    .ordered
+                    .iter()
+                    .position(|var| var.scope == 0 && var.name == *name)?;
+                param_ordered_escaped_mask |= 1u128 << index;
+                if vars.all.get(name).copied() == Some(index) {
+                    param_escaped_mask |= 1u128 << index;
+                }
+            }
+        }
+        let mut ordered_escaped_mask = 0u128;
+        for &e in escaped {
+            ordered_escaped_mask |= 1u128 << e;
+        }
+        let mut name_bits = 0u64;
+        let mut escaped_mask = 0u128;
+        for (name, &idx) in &vars.all {
+            name_bits |= 1u64 << (name.hash_code() as u32 & 63);
+            if (ordered_escaped_mask & (1u128 << idx)) != 0 {
+                escaped_mask |= 1u128 << idx;
+            }
+        }
+        if escape_params_immediately {
+            escaped_mask |= param_escaped_mask;
+            ordered_escaped_mask |= param_ordered_escaped_mask;
+        }
+        Some(Self {
+            name_bits,
+            escaped_mask,
+            ordered_escaped_mask,
+            param_escaped_mask,
+            param_ordered_escaped_mask,
+        })
+    }
+}
+
+/// Rust-only (performance divergence): `gen` and `kill` of single graph nodes for an analysis
+/// without the graph (`structured_liveness`).
+pub(crate) struct NodeGenKill<'a> {
+    vars: &'a crate::function_vars::FunctionVars,
+    masks: FunctionMasks,
+}
+
+impl<'a> NodeGenKill<'a> {
+    /// None unless `run_for_function_vars` has a bit for every variable.
+    pub(crate) fn new(
+        ast: &Ast,
+        function: NodeId,
+        vars: &'a crate::function_vars::FunctionVars,
+        escaped: &[usize],
+        escape_params_immediately: bool,
+    ) -> Option<Self> {
+        if vars.ordered.len() > 128 || *FAST_LIVENESS_MODE != FastLivenessMode::On {
+            return None;
+        }
+        let masks = FunctionMasks::new(ast, function, vars, escaped, escape_params_immediately)?;
+        Some(Self { vars, masks })
+    }
+
+    pub(crate) fn ordered_escaped_mask(&self) -> u128 {
+        self.masks.ordered_escaped_mask
+    }
+
+    /// `gen` and `kill` of the graph node `root`, which has no edge to an exception handler; None
+    /// when it lets the parameters escape, which changes the sets of the other nodes.
+    pub(crate) fn of(&self, ast: &Ast, root: NodeId) -> Option<(u128, u128)> {
+        let (mut r#gen, mut kill) = (0, 0);
+        let mut escaped_mask = self.masks.escaped_mask;
+        let mut ordered_escaped_mask = self.masks.ordered_escaped_mask;
+        compute_gen_kill_u128(
+            ast,
+            root,
+            &mut r#gen,
+            &mut kill,
+            /* conditional= */ false,
+            self.masks.name_bits,
+            &|name| self.vars.all.get(name).map(|&idx| idx as u32),
+            &mut escaped_mask,
+            &mut ordered_escaped_mask,
+            self.masks.param_escaped_mask,
+            self.masks.param_ordered_escaped_mask,
+            &mut false,
+        );
+        (ordered_escaped_mask == self.masks.ordered_escaped_mask
+            && escaped_mask == self.masks.escaped_mask)
+            .then_some((r#gen, kill))
+    }
+}
+
 #[inline]
 fn add_to_mask_if_local(
     ast: &Ast,
@@ -906,40 +1023,13 @@ impl PreparedLiveness {
     ) -> Option<BorrowedLiveness> {
         let num_vars = vars.ordered.len();
         if num_vars <= 128 && *FAST_LIVENESS_MODE == FastLivenessMode::On {
-            let params = NodeUtil::get_function_parameters(ast, function);
-            let mut param_escaped_mask = 0u128;
-            let mut param_ordered_escaped_mask = 0u128;
-            let mut child = params.get_first_child(ast);
-            while let Some(param) = child {
-                child = param.get_next(ast);
-                if param.is_name(ast) {
-                    let name = param.get_string_ref(ast);
-                    let index = vars
-                        .ordered
-                        .iter()
-                        .position(|var| var.scope == 0 && var.name == *name)?;
-                    param_ordered_escaped_mask |= 1u128 << index;
-                    if vars.all.get(name).copied() == Some(index) {
-                        param_escaped_mask |= 1u128 << index;
-                    }
-                }
-            }
-            let mut ordered_escaped_mask = 0u128;
-            for &e in escaped {
-                ordered_escaped_mask |= 1u128 << e;
-            }
-            let mut name_bits = 0u64;
-            let mut escaped_mask = 0u128;
-            for (name, &idx) in &vars.all {
-                name_bits |= 1u64 << (name.hash_code() as u32 & 63);
-                if (ordered_escaped_mask & (1u128 << idx)) != 0 {
-                    escaped_mask |= 1u128 << idx;
-                }
-            }
-            if escape_params_immediately {
-                escaped_mask |= param_escaped_mask;
-                ordered_escaped_mask |= param_ordered_escaped_mask;
-            }
+            let FunctionMasks {
+                name_bits,
+                escaped_mask,
+                ordered_escaped_mask,
+                param_escaped_mask,
+                param_ordered_escaped_mask,
+            } = FunctionMasks::new(ast, function, vars, escaped, escape_params_immediately)?;
             let (cfg, in_bits, out_bits, final_ordered_escaped) = run_liveness_u128(
                 ast,
                 cfg,

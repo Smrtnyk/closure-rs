@@ -3090,29 +3090,37 @@ impl RemoveUnusedCode {
     /// Rust-only (performance divergence): whether this run can be skipped because it would
     /// change nothing, with the functions verified for that (Java traverses the program again).
     ///
-    /// The previous run of the pass changed nothing (`CleanRun`): every var it found removable
-    /// had only removals that change nothing, every property assignment it could remove was
-    /// pinned, every polyfill was used. What a run removes is a function of the tree and of the
+    /// The previous run of the pass changed nothing (`CleanRun`): every var it found removable had
+    /// only removals that change nothing, every property assignment it could remove was pinned,
+    /// every polyfill was used. What a run removes is a function of the tree and of the
     /// environment it reads: the options (`flags_bits`), the accessor summary and the extern
     /// property names, kept and compared here, the coding convention, which does not change, and
     /// the summaries, which give the same end state as a traversal. The vars a run marks, the
-    /// properties it pins and the removables it keeps at its end do not depend on the order of
-    /// its steps (summaries reorder them already), with one exception: a reference to a polyfill
-    /// counts only once the polyfill is registered. So this run changes nothing if every change
-    /// the tree took since (`SyntacticScopeCache::nodes_changed_since`, which misses no
-    /// structural change and no in-place change of the flags a run reads) lies in functions, and
-    /// the innermost function around each change whose contribution to the previous run was a
-    /// summary (replayed or made then, `CleanRun::covered`, which leaves out the functions reached
-    /// before the last polyfill was registered) contributes the same now: traversed and recorded
-    /// again, it must make a summary that passes the checks of `commit_leaf_summaries` (no local
-    /// var removable, nothing that ends a recording) and has the same outer vars with the same
-    /// marks, the same pinned and required properties, and the same name flags and parent
-    /// (`verify_contribution`). Everything outside these functions is the same tree, traversed
-    /// from the same state up to them, all polyfills registered by then, and the run then ends
-    /// in the end state of the previous one. A change at the top level of a script, in the
-    /// externs, to the scripts themselves, or in a function without such a summary around it
-    /// makes the run go ahead. A skipped run makes no change, reports none and records nothing
-    /// but the `CleanRun` it keeps.
+    /// properties it pins and the removables it keeps at its end do not depend on the order of its
+    /// steps (summaries reorder them already), with two exceptions. A reference to a polyfill
+    /// counts only once the polyfill is registered. And `v.p = ...` can be removed by itself only
+    /// if a function or class was assigned to `v` earlier in the run
+    /// (`removable_is_static_property`): neither the summaries replayed late nor the check here
+    /// see to that order (a known gap, for a var that is assigned a function after its
+    /// declaration). So this run changes nothing if every change the tree took since
+    /// (`SyntacticScopeCache::nodes_changed_since`, which misses no structural change and no
+    /// in-place change of the flags a run reads) lies in functions, and the innermost function
+    /// around each change whose contribution to the previous run was a summary (replayed or made
+    /// then, `CleanRun::covered`, which leaves out the functions reached before the last polyfill
+    /// was registered) contributes the same now: traversed and recorded again, it must make a
+    /// summary that passes the checks of `commit_leaf_summaries` (no local var removable, nothing
+    /// that ends a recording) and has the same outer vars with the same marks, the same pinned
+    /// properties, and the same name flags and parent (`verify_contribution`). It must contribute
+    /// that whatever the rest of the run does (`contributes_unconditionally`): it is recorded with
+    /// everything pinned and marked that was at the end of the previous run, and what it
+    /// contributes only because of that may support itself. In `this.p = q.p`, `x = [x]` or a
+    /// method `m` that calls `q.m` the only read left of a property or var can be the one in the
+    /// value of a removable assignment to it, also across functions, and Java then removes the
+    /// assignment. Everything outside these functions is the same tree, traversed from the same
+    /// state up to them, all polyfills registered by then, and the run then ends in the end state
+    /// of the previous one. A change at the top level of a script, in the externs, to the scripts
+    /// themselves, or in a function without such a summary around it makes the run go ahead. A
+    /// skipped run makes no change, reports none and records nothing but the `CleanRun` it keeps.
     fn try_skip_clean_run(
         &mut self,
         compiler: &mut AbstractCompiler,
@@ -3184,6 +3192,10 @@ impl RemoveUnusedCode {
                 if stamp_unchanged {
                     continue;
                 }
+                let old = Arc::clone(old);
+                if !self.contributes_unconditionally(compiler, root, function, &old) {
+                    return None;
+                }
                 let mut cur = function.get_parent(compiler);
                 let mut has_verified_ancestor = false;
                 while let Some(p) = cur {
@@ -3236,6 +3248,38 @@ impl RemoveUnusedCode {
         clean.mark = SyntacticScopeCache::change_mark(compiler);
         compiler.remove_unused_code_cache.clean_run = Some(clean);
         Some(verified.into_iter().collect())
+    }
+
+    /// Rust-only (performance divergence): whether a run finds everything that `summary` says of
+    /// `function` as soon as it traverses the function, whatever else it has pinned or marked then:
+    /// the function requires no pinned property, and each var it requires not to be removable
+    /// (`OUTER_REQUIRES_NON_REMOVABLE`) is never removable (a fresh pass knows only those). An
+    /// independently removable assignment, class member, prototype property or definition of
+    /// `Object.defineProperties`, in the function or in one nested in it, makes it require its
+    /// property, unless the function's own body pins that anyway; an assignment to an outer var or
+    /// to a property of one makes it require the var.
+    fn contributes_unconditionally(
+        &mut self,
+        compiler: &mut AbstractCompiler,
+        root: NodeId,
+        function: NodeId,
+        summary: &LeafFunctionSummary,
+    ) -> bool {
+        if !summary.required_pinned_props.is_empty() {
+            return false;
+        }
+        if !summary.has_req_non_removable_outer {
+            return true;
+        }
+        let Some(scope) = self.scope_for_function(compiler, root, function) else {
+            return false;
+        };
+        summary.outer_vars.iter().all(|&(node, flags)| {
+            (flags & OUTER_REQUIRES_NON_REMOVABLE) == 0
+                || scope
+                    .get_var_of_node(compiler, node)
+                    .is_some_and(|var| self.var_is_definitely_non_removable(compiler, var))
+        })
     }
 
     /// Rust-only (performance divergence): the functions whose change scope changed structurally
@@ -3337,6 +3381,9 @@ impl RemoveUnusedCode {
     /// and the functions reached before its last polyfill was registered are not covered, so a
     /// polyfill use in `function` neither keeps nor frees one (one it adds is used anyway, one it
     /// drops was used before `function` was reached, or `old` would not have been recorded).
+    /// `old` contributes unconditionally (`contributes_unconditionally`), and so must `function`:
+    /// it requires no pinned property, the functions nested in it included, and the outer vars it
+    /// requires not to be removable are those of `old`.
     fn verify_contribution(
         &mut self,
         compiler: &mut AbstractCompiler,
@@ -3357,6 +3404,8 @@ impl RemoveUnusedCode {
         let first = self.leaf_recorders.len();
         self.traverse_function(compiler, function, parent_scope);
         self.drain_worklist(compiler);
+        // What a nested function requires is in its own recorder.
+        Self::propagate_required_pinned_props(&mut self.leaf_recorders);
         let Some(rec) = self.leaf_recorders.get(first) else {
             // A hit: the kept summary holds for the function as it is now.
             let Some(now) = compiler
@@ -3376,24 +3425,11 @@ impl RemoveUnusedCode {
         for &(var, _, flags) in &rec.outer_vars {
             outer.insert((var, flags));
         }
-        let direct: LookupSet<u32> = rec.direct_pinned_props.iter().copied().collect();
-        let required: IndexSet<u32> = rec
-            .required_pinned_props
-            .iter()
-            .copied()
-            .filter(|id| !direct.contains(id))
-            .collect();
-        let pinned: IndexSet<u32> = rec
-            .pinned_props
-            .iter()
-            .copied()
-            .filter(|id| !required.contains(id))
-            .collect();
+        let pinned: IndexSet<u32> = rec.pinned_props.iter().copied().collect();
         let old_pinned: IndexSet<u32> = old.pinned_props.iter().copied().collect();
-        let old_required: IndexSet<u32> = old.required_pinned_props.iter().copied().collect();
         if rec.name_non_local != old.name_non_local
             || pinned != old_pinned
-            || required != old_required
+            || !rec.required_pinned_props.is_empty()
         {
             return false;
         }
@@ -3409,8 +3445,9 @@ impl RemoveUnusedCode {
         )
     }
 
-    /// Rust-only: whether the summaries `old` and `now` of a function have the same outer vars
-    /// (resolved where the function is) and pinned and required properties.
+    /// Rust-only: whether the summaries `old`, which requires no pinned property, and `now` of a
+    /// function have the same outer vars (resolved where the function is) and pinned properties and
+    /// `now` requires none either.
     fn same_contribution(
         compiler: &mut AbstractCompiler,
         parent_scope: ScopeId,
@@ -3420,7 +3457,7 @@ impl RemoveUnusedCode {
         let set = |ids: &[u32]| ids.iter().copied().collect::<IndexSet<u32>>();
         if now.name_non_local != old.name_non_local
             || set(&now.pinned_props) != set(&old.pinned_props)
-            || set(&now.required_pinned_props) != set(&old.required_pinned_props)
+            || !now.required_pinned_props.is_empty()
         {
             return false;
         }
@@ -3871,44 +3908,7 @@ impl RemoveUnusedCode {
     ) {
         let flags = self.flags_bits();
         let mut recorders = std::mem::take(&mut self.leaf_recorders);
-        // Bottom-up propagation of `required_pinned_props`: each recorder strips properties that
-        // its own body unconditionally pins (`direct_pinned_props`) before propagating remaining
-        // requirements to its nearest live enclosing recorder. Since `rec.outer < idx`, reverse
-        // order visits every nested recorder before its enclosing recorders.
-        let mut direct_set: LookupSet<u32> = LookupSet::default();
-        for idx in (0..recorders.len()).rev() {
-            if recorders[idx].aborted || recorders[idx].required_pinned_props.is_empty() {
-                continue;
-            }
-            if !recorders[idx].direct_pinned_props.is_empty() {
-                if recorders[idx].direct_pinned_props.len() <= 16 {
-                    let (req, direct) = {
-                        let rec = &mut recorders[idx];
-                        (&mut rec.required_pinned_props, &rec.direct_pinned_props)
-                    };
-                    req.retain(|prop_id| !direct.contains(prop_id));
-                } else {
-                    direct_set.clear();
-                    for &id in &recorders[idx].direct_pinned_props {
-                        direct_set.insert(id);
-                    }
-                    recorders[idx]
-                        .required_pinned_props
-                        .retain(|prop_id| !direct_set.contains(prop_id));
-                }
-            }
-            let mut outer = recorders[idx].outer;
-            while outer != NO_LEAF && recorders[outer as usize].aborted {
-                outer = recorders[outer as usize].outer;
-            }
-            if outer != NO_LEAF && !recorders[idx].required_pinned_props.is_empty() {
-                let req = recorders[idx].required_pinned_props.clone();
-                let outer_rec = &mut recorders[outer as usize];
-                for prop_id in req {
-                    outer_rec.record_required_pinned(prop_id);
-                }
-            }
-        }
+        Self::propagate_required_pinned_props(&mut recorders);
         let mut dedup: IndexSet<u32> = IndexSet::default();
         let mut expected = std::mem::take(&mut self.verify_expected);
         for rec in recorders {
@@ -3928,16 +3928,16 @@ impl RemoveUnusedCode {
                 // only because a `this.prop = ...` property wasn't pinned yet may still have a
                 // valid precomputed/cached summary whose `required_pinned_props` are all pinned
                 // by the end of the run, covering it for `CleanRun`.
+                // The recorder did not see which polyfills the function was the first to use after
+                // the recording ended, so the summary must refer to none.
                 if record_covered
-                    && !rec.marked_any_polyfill
                     && let Some(slot) = compiler.remove_unused_code_cache.summaries.get(&function)
                     && {
                         let existing = &slot.summary;
                         existing.flags == flags
                             && (self.current_polyfill_mask & !existing.polyfill_mask) == 0
-                            && (self.removable_polyfill_mask & existing.required_used_polyfills)
-                                == 0
-                            && (self.removable_polyfill_mask & existing.polyfill_replay_bits) == 0
+                            && existing.required_used_polyfills == 0
+                            && existing.polyfill_replay_bits == 0
                             && existing.parent == rec.parent
                             && existing.name_value_used == rec.name_value_used
                             && {
@@ -4071,6 +4071,48 @@ impl RemoveUnusedCode {
                 .remove_unused_code_cache
                 .summaries
                 .insert(function, SummarySlot::new(summary, commit_epoch));
+        }
+    }
+
+    /// Rust-only (performance divergence): bottom-up propagation of `required_pinned_props`: each
+    /// recorder strips properties that its own body unconditionally pins (`direct_pinned_props`)
+    /// before propagating remaining requirements to its nearest live enclosing recorder. Since
+    /// `rec.outer < idx`, reverse order visits every nested recorder before its enclosing
+    /// recorders.
+    fn propagate_required_pinned_props(recorders: &mut [LeafRecorder]) {
+        let mut direct_set: LookupSet<u32> = LookupSet::default();
+        for idx in (0..recorders.len()).rev() {
+            if recorders[idx].aborted || recorders[idx].required_pinned_props.is_empty() {
+                continue;
+            }
+            if !recorders[idx].direct_pinned_props.is_empty() {
+                if recorders[idx].direct_pinned_props.len() <= 16 {
+                    let (req, direct) = {
+                        let rec = &mut recorders[idx];
+                        (&mut rec.required_pinned_props, &rec.direct_pinned_props)
+                    };
+                    req.retain(|prop_id| !direct.contains(prop_id));
+                } else {
+                    direct_set.clear();
+                    for &id in &recorders[idx].direct_pinned_props {
+                        direct_set.insert(id);
+                    }
+                    recorders[idx]
+                        .required_pinned_props
+                        .retain(|prop_id| !direct_set.contains(prop_id));
+                }
+            }
+            let mut outer = recorders[idx].outer;
+            while outer != NO_LEAF && recorders[outer as usize].aborted {
+                outer = recorders[outer as usize].outer;
+            }
+            if outer != NO_LEAF && !recorders[idx].required_pinned_props.is_empty() {
+                let req = recorders[idx].required_pinned_props.clone();
+                let outer_rec = &mut recorders[outer as usize];
+                for prop_id in req {
+                    outer_rec.record_required_pinned(prop_id);
+                }
+            }
         }
     }
 
@@ -11103,6 +11145,113 @@ impl RemoveUnusedCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        abstract_compiler::LifeCycleStage, compiler::Compiler, compiler_options::CompilerOptions,
+        source_file::SourceFile,
+    };
+
+    /// Runs the pass, detaches the first statement of the last function in the script, runs the
+    /// pass again, and returns the source and whether the second run was skipped.
+    fn run_without_first_statement(js: &str) -> (String, bool) {
+        let file = |name: &str, code: &str| Arc::new(SourceFile::from_code(name, code));
+        let mut compiler = Compiler::new();
+        compiler.init(
+            &[file("externs", "var window, Object; function alert(x) {}")],
+            &[file("testcode", js)],
+            CompilerOptions::new(),
+        );
+        compiler.parse_inputs();
+        let externs = compiler.get_externs_root().unwrap();
+        let root = compiler.get_js_root().unwrap();
+        compiler.set_life_cycle_stage(LifeCycleStage::NORMALIZED);
+        compiler.set_accessor_summary(Arc::new(AccessorSummary::create(Default::default())));
+        compiler.set_extern_properties(["f", "g"].map(String::from).into_iter().collect());
+        let run = |compiler: &mut Compiler| {
+            compiler.before_pass("RemoveUnusedCode");
+            let pass = RemoveUnusedCode::builder(compiler)
+                .remove_local_vars(true)
+                .remove_globals(true)
+                .remove_unused_prototype_properties(true)
+                .remove_unused_this_properties(true)
+                .remove_unused_object_define_properties_definitions(true)
+                .build();
+            Box::new(pass).process_once(compiler, externs, root);
+        };
+        let before = compiler.to_source_for_node(root);
+        run(&mut compiler);
+        assert_eq!(
+            compiler.to_source_for_node(root),
+            before,
+            "the first run changed the code"
+        );
+        let mut function = root.get_last_child(&compiler).unwrap();
+        while !function.is_function(&compiler) {
+            function = function.get_last_child(&compiler).unwrap();
+        }
+        let body = function.get_last_child(&compiler).unwrap();
+        let first = body.get_first_child(&compiler).unwrap();
+        compiler.report_change_to_enclosing_scope(first);
+        first.detach(&mut compiler.ast);
+        let runs = compiler.remove_unused_code_cache.run_count;
+        run(&mut compiler);
+        let skipped = compiler.remove_unused_code_cache.run_count == runs;
+        (compiler.to_source_for_node(root), skipped)
+    }
+
+    #[test]
+    fn a_run_is_not_skipped_when_a_removable_assignment_holds_the_last_read() {
+        // The statement that goes away holds the only read that does not depend on itself.
+        for (js, removed) in [
+            // A property and an outer var, read in the value assigned to them.
+            (
+                "window.f = function(x) { alert(function() { return x.p; }); alert(x); \
+                 window.g = class { constructor(q) { this.p = q.p; } }; };",
+                "this.p",
+            ),
+            (
+                "var list = null; \
+                 window.f = function(x) { alert(function() { return list; }); alert(x); list = [x, list]; };",
+                "list",
+            ),
+            // A method that calls itself on another object.
+            (
+                "window.f = function(x) { alert(function() { return x.p; }); alert(x); \
+                 window.g = class { p(q) { q.p(1); } }; };",
+                "p(q)",
+            ),
+            // Two functions whose assignments support each other.
+            (
+                "window.g = function() { window.g = class { constructor(q) { this.r = q.p; } }; }; \
+                 window.f = function(x) { alert(function() { return x.r; }); alert(x); \
+                 window.g = class { constructor(q) { this.p = q.r; } }; };",
+                "this.r",
+            ),
+            (
+                "function C() {} window.g = C; window.f = function(x) { \
+                 alert(function() { return x.p; }); alert(x); \
+                 Object.defineProperties(C, {p: {value: function() { return C.p; }}}); };",
+                "return C.p",
+            ),
+        ] {
+            let (out, skipped) = run_without_first_statement(js);
+            assert!(!skipped && !out.contains(removed), "{js} became {out}");
+        }
+    }
+
+    #[test]
+    fn a_run_is_skipped_when_the_changed_function_contributes_the_same_unconditionally() {
+        for js in [
+            "var a = window; window.f = function(x) { alert(1); alert(x.p); alert(a); };",
+            // The function itself pins the property it assigns.
+            "window.g = function(x) { alert(x.p); }; \
+             window.f = function(x) { alert(1); this.p = x; alert(x.p); };",
+            // `window` is never removable.
+            "window.f = function(x) { alert(1); alert(x); window.g = x; };",
+        ] {
+            let (out, skipped) = run_without_first_statement(js);
+            assert!(skipped, "{js} became {out}");
+        }
+    }
 
     #[test]
     fn sparse_var_info_lookup_preserves_first_visit_order() {

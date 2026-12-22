@@ -79,7 +79,8 @@ jobs:
       matrix:
         include:
           # static: musl's C library and LLVM's libunwind are linked in, no system C library needed
-          - os: ubuntu-22.04
+          # Ubuntu 26.04: its archive has BOLT 22, which the release builds use (scripts/pgo_build.sh)
+          - os: ubuntu-26.04
             platform: linux
             arch: x64
             exe: closure-rs
@@ -158,6 +159,16 @@ jobs:
         shell: bash
         run: rustup component add llvm-tools || echo "::warning::rustup could not add llvm-tools"
 
+      # BOLT, which lays the machine code of the Linux x64 binary out by the same training runs. Not
+      # on arm64: Rust links a static binary without a dynamic section there, and BOLT 22 cannot
+      # start its instrumentation runtime in one, so it gets no profile.
+      - name: BOLT
+        if: github.event_name == 'workflow_dispatch' && matrix.platform == 'linux' && matrix.arch == 'x64'
+        shell: bash
+        run: |
+          sudo apt-get install -y -q bolt-22 libbolt-22-dev
+          echo "BOLT_BIN=/usr/lib/llvm-22/bin" >> "$GITHUB_ENV"
+
       - uses: actions/download-artifact@v8
         with:
           name: inputs
@@ -175,7 +186,8 @@ jobs:
         run: |
           if [ "$PGO" != true ]; then
             cargo build --release --locked --bin closure-rs ${TARGET:+--target "$TARGET"}
-          elif ! bash scripts/pgo_build.sh --training pgo-training ${TARGET:+--target "$TARGET"}; then
+          elif ! bash scripts/pgo_build.sh --training pgo-training ${TARGET:+--target "$TARGET"} \
+              ${BOLT_BIN:+--bolt}; then
             if [ "$PUBLISH" = true ]; then
               echo "::error::the profile-guided build failed; a publish run ships only profile-guided binaries"
               exit 1
@@ -183,6 +195,22 @@ jobs:
             echo "::warning::the profile-guided build failed; building without a profile"
             cargo build --release --locked --bin closure-rs ${TARGET:+--target "$TARGET"}
           fi
+
+      # The linker takes the memory functions of crates/memory for the static x64 binary only as long
+      # as it meets them before those of musl's libc.a, which would work as well but slower.
+      - name: Memory functions of the static binary
+        if: matrix.target == 'x86_64-unknown-linux-musl'
+        shell: bash
+        run: |
+          cargo test --locked -p closure-memory --target ${{ matrix.target }}
+          address() { nm "${{ matrix.out }}/${{ matrix.exe }}" | awk -v name="$1" '$3 == name { print $1 }'; }
+          for pair in memcpy:memmove memmove:memmove memset:memset memcmp:memcmp bcmp:memcmp; do
+            ours=$(address "closure_${pair#*:}")
+            if [ -z "$ours" ] || [ "$(address "${pair%:*}")" != "$ours" ]; then
+              echo "::error::${pair%:*} is not the one of crates/memory"
+              exit 1
+            fi
+          done
 
       # The release profile keeps debug info for the D2 runs; the shipped binary is stripped. On
       # macOS stripping invalidates the linker's ad-hoc code signature, which Apple silicon

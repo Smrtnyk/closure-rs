@@ -1,0 +1,15 @@
+{
+ "argv": [
+  "--js",
+  "a.js",
+  "--externs",
+  "e.js",
+  "--js_output_file",
+  "out/out.js"
+ ],
+ "origin": "review of the performance work of 20261216.1.0: MaybeReachingVariableUse#computeMayUse looks at the first variable of a declaration only",
+ "exit_code": 0,
+ "outputs": [
+  "out/out.js"
+ ]
+}

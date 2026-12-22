@@ -1,0 +1,5 @@
+a.js:3:9: WARNING - [JSC_UNREACHABLE_CODE] unreachable code
+  3|   if (0) window.r(m);
+              ^^^^^^^^^^^^
+
+0 error(s), 1 warning(s)

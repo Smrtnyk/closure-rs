@@ -90,6 +90,9 @@ pub const OBJECT_ELEMENT_TEMPLATE: &str = "IOBJECT_VALUE";
 
 /// Rust-only: the `Set<String> forwardDeclaredTypes` Java's registry shares with its creator; the
 /// registry only asks `contains`.
+pub mod extern_changes;
+pub mod extern_inference;
+pub mod resolution;
 pub mod snapshot;
 
 pub trait ForwardDeclaredTypeSet: Send + Sync {
@@ -173,6 +176,24 @@ pub struct JSTypeRegistry {
     property_mutation_epoch: u64,
     /// Rust-only: the lookups of compile inputs recorded for a snapshot (see `snapshot`).
     snapshot_lookups: Option<Box<Mutex<snapshot::LookupLog>>>,
+    /// Rust-only (performance divergence): whether a type or property restored for the bundled
+    /// externs changed before they resolve (see `resolution`).
+    extern_watch: resolution::ExternWatch,
+    /// Rust-only (performance divergence): `data_mut` and `property_mut` note a possible change of
+    /// the types and properties with smaller ids (see `resolution` and `extern_changes`).
+    noted_types: u32,
+    noted_properties: u32,
+    extern_changes: Option<Box<extern_changes::ExternChanges>>,
+    /// Rust-only (performance divergence): the ids of the bundled externs' types while they are the
+    /// recorded ones (see `extern_inference`).
+    extern_ids: Option<Box<extern_inference::ExternIds>>,
+    /// Rust-only (performance divergence): how many names `scoped_name_table` had when the bundled
+    /// externs were typed, and whether one of them got another type since (see
+    /// `extern_inference`).
+    extern_type_names: (usize, bool),
+    /// Rust-only: for a test, the types compared with structural interfaces.
+    #[cfg(debug_assertions)]
+    structural_comparisons: Option<IndexSet<(TypeId, TypeId)>>,
     i_object_index_template_key: Option<TypeId>,
     i_object_element_template_key: Option<TypeId>,
     iterable_value_template: Option<TypeId>,
@@ -1101,6 +1122,10 @@ impl JSTypeRegistry {
         crate::js_type::object_data_mut(id, self)
     }
     #[inline]
+    pub(crate) fn object_data_mut_memo(&mut self, id: TypeId) -> &mut ObjectTypeData {
+        crate::js_type::object_data_mut_memo(id, self)
+    }
+    #[inline]
     pub(crate) fn prototype_data(
         &self,
         id: TypeId,
@@ -1113,6 +1138,16 @@ impl JSTypeRegistry {
         id: TypeId,
     ) -> &mut crate::prototype_object_type::PrototypeObjectTypeData {
         crate::js_type::prototype_data_mut(id, self)
+    }
+    /// Rust-only (performance divergence): `prototype_data_mut` for a change noted otherwise (see
+    /// `resolution`).
+    #[inline]
+    pub(crate) fn prototype_data_mut_memo(
+        &mut self,
+        id: TypeId,
+    ) -> &mut crate::prototype_object_type::PrototypeObjectTypeData {
+        crate::js_type::prototype_data_of_mut(&mut self.data_mut_memo(id).kind)
+            .expect("ClassCastException")
     }
     #[inline]
     pub(crate) fn function_data(&self, id: TypeId) -> &crate::function_type::FunctionTypeData {
@@ -1199,6 +1234,14 @@ impl JSTypeRegistry {
             prototype_mutation_epoch: 0,
             property_mutation_epoch: 0,
             snapshot_lookups: None,
+            extern_watch: resolution::ExternWatch::default(),
+            noted_types: 0,
+            noted_properties: 0,
+            extern_changes: None,
+            extern_ids: None,
+            extern_type_names: (0, false),
+            #[cfg(debug_assertions)]
+            structural_comparisons: None,
             i_object_index_template_key: None,
             i_object_element_template_key: None,
             iterable_value_template: None,
@@ -1233,6 +1276,20 @@ impl JSTypeRegistry {
         registry.builtin_interner = Some(BuiltinTypeInterner::create(&mut registry, ast));
         registry
     }
+    /// Rust-only: for a test, notes the comparisons from now on and returns those noted so far.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub fn take_structural_comparisons(&mut self) -> IndexSet<(TypeId, TypeId)> {
+        self.structural_comparisons
+            .replace(IndexSet::default())
+            .unwrap_or_default()
+    }
+    #[cfg(debug_assertions)]
+    pub(crate) fn note_structural_comparison(&mut self, subtype: TypeId, supertype: TypeId) {
+        if let Some(comparisons) = &mut self.structural_comparisons {
+            comparisons.insert((subtype, supertype));
+        }
+    }
     #[inline]
     pub fn type_count(&self) -> usize {
         self.types.len()
@@ -1243,6 +1300,15 @@ impl JSTypeRegistry {
     }
     #[inline]
     pub(crate) fn data_mut(&mut self, id: TypeId) -> &mut JSTypeData {
+        if id.0 < self.noted_types {
+            self.note_watched_type(id);
+        }
+        &mut self.types[id.0 as usize]
+    }
+    /// Rust-only (performance divergence): `data_mut` to change a memo that resolving the
+    /// externs does not depend on (see `resolution`).
+    #[inline]
+    pub(crate) fn data_mut_memo(&mut self, id: TypeId) -> &mut JSTypeData {
         &mut self.types[id.0 as usize]
     }
     #[inline]
@@ -1272,6 +1338,9 @@ impl JSTypeRegistry {
         &self.properties[id.0 as usize]
     }
     pub(crate) fn property_mut(&mut self, id: PropertyId) -> &mut PropertyData {
+        if id.0 < self.noted_properties {
+            self.note_watched_property(id);
+        }
         &mut self.properties[id.0 as usize]
     }
     pub(crate) fn alloc_property(&mut self, data: PropertyData) -> PropertyId {
@@ -1419,8 +1488,11 @@ impl JSTypeRegistry {
             }
             self.qualified_type_roots.insert(root);
         }
-        self.scoped_name_table
-            .insert((self.get_root_node_for_scope(ast, scope), name), type_);
+        let key = (self.get_root_node_for_scope(ast, scope), name);
+        let (index, replaced) = self.scoped_name_table.insert_full(key, type_);
+        if replaced.is_some() && index < self.extern_type_names.0 {
+            self.extern_type_names.1 = true;
+        }
     }
 
     /// Rust-only (performance divergence): whether any dotted type name in `scoped_name_table`
@@ -1605,8 +1677,15 @@ impl JSTypeRegistry {
         }
         let declaration_scope = self.get_lookup_scope(ast, scope, name);
         if let Some(type_) = self.get_type_for_scope_internal(ast, declaration_scope, name) {
+            self.note_lookup(|log| {
+                let root = self.get_root_node_for_scope(ast, declaration_scope);
+                log.types.registered.insert((root, name.clone()), type_);
+            });
             return Some(type_);
         }
+        self.note_lookup(|log| {
+            log.types.through_vars.insert(name.clone());
+        });
         self.resolve_via_components(ast, declaration_scope.or(scope), name)
     }
     // port: JSTypeRegistry#resolveViaComponents

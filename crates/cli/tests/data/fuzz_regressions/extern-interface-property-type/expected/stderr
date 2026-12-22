@@ -1,0 +1,121 @@
+e.js:1:49: WARNING - [JSC_HIDDEN_INTERFACE_PROPERTY_MISMATCH] mismatch of the next property on type IteratorIterable and the type of the property it overrides from interface IteratorLike
+original: function(this:IteratorLike, ?=): IIterableResult<T>
+override: number
+  1| /** @type {number} */ IteratorIterable.prototype.next;
+                                                      ^^^^
+
+externs.zip//es3.js:631:0: WARNING - [JSC_HIDDEN_INTERFACE_PROPERTY_MISMATCH] mismatch of the Symbol.iterator property on type ReadonlyArray and the type of the property it overrides from interface Iterable
+original: function(this:Iterable): IteratorLike<T,?,*>
+override: function(this:ReadonlyArray): IteratorIterable<T,?,?>
+  631| ReadonlyArray.prototype[Symbol.iterator] = function() {};
+       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+externs.zip//es3.js:808:0: WARNING - [JSC_HIDDEN_INTERFACE_PROPERTY_MISMATCH] mismatch of the Symbol.iterator property on type Array and the type of the property it overrides from interface Iterable
+original: function(this:Iterable): IteratorLike<T,?,*>
+override: function(this:Array): IteratorIterable<T,?,?>
+  808| Array.prototype[Symbol.iterator] = function() {};
+       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+externs.zip//es3.js:808:0: WARNING - [JSC_HIDDEN_INTERFACE_PROPERTY_MISMATCH] mismatch of the Symbol.iterator property on type ITemplateArray and the type of the property it overrides from interface Iterable
+original: function(this:Iterable): IteratorLike<string,?,*>
+override: function(this:Array): IteratorIterable<T,?,?>
+  808| Array.prototype[Symbol.iterator] = function() {};
+       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+externs.zip//es3.js:808:0: WARNING - [JSC_HIDDEN_INTERFACE_PROPERTY_MISMATCH] mismatch of the Symbol.iterator property on type RegExpResult and the type of the property it overrides from interface Iterable
+original: function(this:Iterable): IteratorLike<string,?,*>
+override: function(this:Array): IteratorIterable<T,?,?>
+  808| Array.prototype[Symbol.iterator] = function() {};
+       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+externs.zip//es3.js:808:0: WARNING - [JSC_HIDDEN_INTERFACE_PROPERTY_MISMATCH] mismatch of the Symbol.iterator property on type RegExpResultIndices and the type of the property it overrides from interface Iterable
+original: function(this:Iterable): IteratorLike<(Array<number>|undefined),?,*>
+override: function(this:Array): IteratorIterable<T,?,?>
+  808| Array.prototype[Symbol.iterator] = function() {};
+       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+externs.zip//es3.js:808:0: WARNING - [JSC_HIDDEN_INTERFACE_PROPERTY_MISMATCH] mismatch of the Symbol.iterator property on type SpeechSynthesisVoiceList and the type of the property it overrides from interface Iterable
+original: function(this:Iterable): IteratorLike<SpeechSynthesisVoice,?,*>
+override: function(this:Array): IteratorIterable<T,?,?>
+  808| Array.prototype[Symbol.iterator] = function() {};
+       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+externs.zip//es6.js:64:19: WARNING - [JSC_HIDDEN_INTERFACE_PROPERTY_MISMATCH] mismatch of the next property on type Iterator and the type of the property it overrides from interface IteratorIterable
+original: number
+override: function(this:Iterator, ?=): IIterableResult<T>
+  64| Iterator.prototype.next = function(opt_value) {};
+                         ^^^^
+
+externs.zip//es6.js:227:20: WARNING - [JSC_HIDDEN_INTERFACE_PROPERTY_MISMATCH] mismatch of the next property on type Generator and the type of the property it overrides from interface IteratorIterable
+original: number
+override: function(this:Generator, ?=): IIterableResult<T>
+  227| Generator.prototype.next = function(opt_value) {};
+                           ^^^^
+
+externs.zip//fetchapi.js:112:0: WARNING - [JSC_HIDDEN_INTERFACE_PROPERTY_MISMATCH] mismatch of the Symbol.iterator property on type Headers and the type of the property it overrides from interface Iterable
+original: function(this:Iterable): IteratorLike<Array<string>,?,*>
+override: function(this:Headers): IteratorIterable<Array<string>,?,?>
+  112| Headers.prototype[Symbol.iterator] = function() {};
+       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+externs.zip//html5.js:4571:0: WARNING - [JSC_HIDDEN_INTERFACE_PROPERTY_MISMATCH] mismatch of the Symbol.iterator property on type DOMTokenList and the type of the property it overrides from interface Iterable
+original: function(this:Iterable): IteratorLike<string,?,*>
+override: function(this:DOMTokenList): IteratorIterable<string,?,?>
+  4571| DOMTokenList.prototype[Symbol.iterator] = function() {};
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+externs.zip//intl.js:87:0: WARNING - [JSC_HIDDEN_INTERFACE_PROPERTY_MISMATCH] mismatch of the Symbol.iterator property on type Intl.Segments and the type of the property it overrides from interface Iterable
+original: function(this:Iterable): IteratorLike<T,?,*>
+override: function(this:Intl.Segments): Intl.SegmentIterator<Intl.SegmentData>
+  87| Intl.Segments.prototype[Symbol.iterator] = function() {};
+      ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+externs.zip//url.js:81:0: WARNING - [JSC_HIDDEN_INTERFACE_PROPERTY_MISMATCH] mismatch of the Symbol.iterator property on type URLSearchParams and the type of the property it overrides from interface Iterable
+original: function(this:Iterable): IteratorLike<Array<string>,?,*>
+override: function(this:URLSearchParams): IteratorIterable<Array<string>,?,?>
+  81| URLSearchParams.prototype[Symbol.iterator] = function() {};
+      ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+externs.zip//w3c_dom1.js:1014:0: WARNING - [JSC_HIDDEN_INTERFACE_PROPERTY_MISMATCH] mismatch of the Symbol.iterator property on type CSSTransformValue and the type of the property it overrides from interface Iterable
+original: function(this:Iterable): IteratorLike<CSSTransformComponent,?,*>
+override: function(this:CSSTransformValue): IteratorIterable<CSSTransformComponent,?,?>
+  1014| CSSTransformValue.prototype[Symbol.iterator] = function() {};
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+externs.zip//w3c_dom1.js:1087:0: WARNING - [JSC_HIDDEN_INTERFACE_PROPERTY_MISMATCH] mismatch of the Symbol.iterator property on type CSSUnparsedValue and the type of the property it overrides from interface Iterable
+original: function(this:Iterable): IteratorLike<(CSSVariableReferenceValue|string),?,*>
+override: function(this:CSSUnparsedValue): IteratorIterable<(CSSVariableReferenceValue|string),?,?>
+  1087| CSSUnparsedValue.prototype[Symbol.iterator] = function() {};
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+externs.zip//w3c_dom1.js:1129:0: WARNING - [JSC_HIDDEN_INTERFACE_PROPERTY_MISMATCH] mismatch of the Symbol.iterator property on type CSSNumericArray and the type of the property it overrides from interface Iterable
+original: function(this:Iterable): IteratorLike<CSSNumericValue,?,*>
+override: function(this:CSSNumericArray): IteratorIterable<CSSNumericValue,?,?>
+  1129| CSSNumericArray.prototype[Symbol.iterator] = function() {};
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+externs.zip//w3c_dom2.js:828:0: WARNING - [JSC_HIDDEN_INTERFACE_PROPERTY_MISMATCH] mismatch of the Symbol.iterator property on type HTMLFormElement and the type of the property it overrides from interface Iterable
+original: function(this:Iterable): IteratorLike<Element,?,*>
+override: function(this:HTMLFormElement): IteratorIterable<Element,?,?>
+  828| HTMLFormElement.prototype[Symbol.iterator] = function() {};
+       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+externs.zip//w3c_dom2.js:904:0: WARNING - [JSC_HIDDEN_INTERFACE_PROPERTY_MISMATCH] mismatch of the Symbol.iterator property on type HTMLSelectElement and the type of the property it overrides from interface Iterable
+original: function(this:Iterable): IteratorLike<HTMLOptionElement,?,*>
+override: function(this:HTMLSelectElement): IteratorIterable<HTMLOptionElement,?,?>
+  904| HTMLSelectElement.prototype[Symbol.iterator] = function() {};
+       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+externs.zip//w3c_geometry1.js:282:0: WARNING - [JSC_HIDDEN_INTERFACE_PROPERTY_MISMATCH] mismatch of the Symbol.iterator property on type DOMRectList and the type of the property it overrides from interface Iterable
+original: function(this:Iterable): IteratorLike<DOMRect,?,*>
+override: function(this:DOMRectList): IteratorIterable<DOMRect,?,?>
+  282| DOMRectList.prototype[Symbol.iterator] = function() {};
+       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+externs.zip//w3c_webcodecs.js:1512:0: WARNING - [JSC_HIDDEN_INTERFACE_PROPERTY_MISMATCH] mismatch of the Symbol.iterator property on type ImageTrackList and the type of the property it overrides from interface Iterable
+original: function(this:Iterable): IteratorLike<ImageTrack,?,*>
+override: function(this:ImageTrackList): IteratorIterable<ImageTrack,?,?>
+  1512| ImageTrackList.prototype[Symbol.iterator] = function() {};
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+0 error(s), 20 warning(s), 100.0% typed

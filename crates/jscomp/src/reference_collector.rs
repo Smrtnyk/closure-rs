@@ -21,6 +21,7 @@
 mod clean_subtree;
 mod function_body;
 mod leaf_screen;
+mod tree_screen;
 
 pub use leaf_screen::LeafScreen;
 
@@ -241,7 +242,7 @@ pub struct CollectorCallback<'a, B: Behavior> {
     /// `should_traverse` does not probe `CleanSubtreeCache` and `leaf_screen` a second time.
     skip_clean_subtree_once: Option<NodeId>,
     /// Rust-only (performance divergence): worker-precomputed `leaf_screen` outcomes for this run.
-    prescreened_leaves: LookupMap<NodeId, Option<leaf_screen::PreScreenedLeaf>>,
+    prescreened: LookupMap<NodeId, Option<tree_screen::Screened>>,
     /// Rust-only (performance divergence): worker-precomputed `InferConsts` leaf outcomes.
     precomputed_infer_leaves: LookupMap<NodeId, PrecomputedInferConstLeaf>,
     /// Rust-only (performance divergence): true when `PrecomputePlan::InferConstsLeaf` already
@@ -491,7 +492,7 @@ impl<'a, B: Behavior> ReferenceCollector<'a, B> {
                 screened_vars_scratch: Vec::new(),
                 kept_var_meta: Vec::new(),
                 skip_clean_subtree_once: None,
-                prescreened_leaves: LookupMap::default(),
+                prescreened: LookupMap::default(),
                 precomputed_infer_leaves: LookupMap::default(),
                 infer_leaves_precomputed: false,
                 precomputed_vrc_leaves: LookupMap::default(),
@@ -530,12 +531,13 @@ impl<'a, B: Behavior> ReferenceCollector<'a, B> {
                 kind: cb.behavior.leaf_screen(),
                 cache,
                 seed_all,
+                jumps: cb.collect_hoisted_functions_in_reference_order,
             }
         } else {
             PrecomputePlan::SitesOnly
         };
         let out = function_body::FunctionReferenceCache::precompute_parallel(compiler, root, plan);
-        cb.prescreened_leaves = out.screened;
+        cb.prescreened = out.screened;
         cb.precomputed_infer_leaves = out.infer_leaves;
         cb.infer_leaves_precomputed = out.infer_leaves_precomputed;
         cb.precomputed_vrc_leaves = out.vrc_leaves;
@@ -872,7 +874,7 @@ fn scan_extern_scripts_refer_only_to_externs(
     };
     struct CandidateScript {
         script: NodeId,
-        bundled_names: Option<&'static [&'static str]>,
+        bundled_names: Vec<JsString>,
         extra_nodes: Vec<NodeId>,
     }
     let mut candidates: Vec<CandidateScript> = Vec::new();
@@ -887,13 +889,16 @@ fn scan_extern_scripts_refer_only_to_externs(
             continue;
         }
         let mut extra_nodes = Vec::new();
-        if let Some((facts, suffix)) =
-            compiler.parsed_script_record::<BundledScript>(s, SnapshotUse::SyntaxAndNonParamNames)
-            && let Some(names) = facts.extern_referenced_names
+        if let Some(record) = compiler.parsed_script_record_with_generated::<BundledScript>(
+            s,
+            SnapshotUse::SyntaxAndNonParamNames,
+        ) && let Some(names) = record.data.referenced_names()
         {
             saw_bundled = true;
+            // The generated statements name `window` and names that the script itself uses.
+            let window = record.generated.map(|_| JsString::from("window"));
             let mut ok = true;
-            let mut stmt = suffix;
+            let mut stmt = record.rest;
             while let Some(st) = stmt {
                 if !collect_global_only_names(compiler, st, &mut extra_nodes) {
                     ok = false;
@@ -904,7 +909,7 @@ fn scan_extern_scripts_refer_only_to_externs(
             if ok {
                 candidates.push(CandidateScript {
                     script: s,
-                    bundled_names: (!names.is_empty()).then_some(names),
+                    bundled_names: names.chain(window).collect(),
                     extra_nodes,
                 });
             } else {
@@ -923,7 +928,7 @@ fn scan_extern_scripts_refer_only_to_externs(
             if ok {
                 candidates.push(CandidateScript {
                     script: s,
-                    bundled_names: None,
+                    bundled_names: Vec::new(),
                     extra_nodes,
                 });
             } else {
@@ -938,28 +943,25 @@ fn scan_extern_scripts_refer_only_to_externs(
     }
 
     let global_scope = scope_creator.create_scope(compiler, global_root, None);
-    let mut checked: LookupMap<&'static str, bool> = LookupMap::default();
+    let mut checked: LookupMap<JsString, bool> = LookupMap::default();
     let mut skippable_scripts = IndexSet::default();
     let mut all_skippable = all_candidates;
     for cand in candidates {
         let mut ok = true;
-        if let Some(slice) = cand.bundled_names {
-            for &name in slice {
-                let is_ext = match checked.get(name) {
-                    Some(&cached) => cached,
-                    None => {
-                        let v = global_scope
-                            .get_var(compiler, closure_rhino::js_string::JsString::from(name));
-                        let res =
-                            v.is_some_and(|v| v.get_input(compiler).is_some_and(|i| i.is_extern()));
-                        checked.insert(name, res);
-                        res
-                    }
-                };
-                if !is_ext {
-                    ok = false;
-                    break;
+        for name in cand.bundled_names {
+            let is_ext = match checked.get(&name) {
+                Some(&cached) => cached,
+                None => {
+                    let v = global_scope.get_var(compiler, name.clone());
+                    let res =
+                        v.is_some_and(|v| v.input_ref(compiler).is_some_and(|i| i.is_extern()));
+                    checked.insert(name, res);
+                    res
                 }
+            };
+            if !is_ext {
+                ok = false;
+                break;
             }
         }
         if ok {
@@ -2046,8 +2048,12 @@ impl<B: Behavior> CollectorCallback<'_, B> {
                 &mut pushed_block,
             );
         }
-        self.behavior
-            .replay_vrc_leaf(t.get_compiler(), &leaf.diags, &leaf.infer_consts_decisions);
+        self.behavior.replay_vrc_leaf(
+            t.get_compiler(),
+            body,
+            &leaf.diags,
+            &leaf.infer_consts_decisions,
+        );
         if pushed_block {
             self.pop_last_block(t, fn_node);
         }
@@ -2895,21 +2901,64 @@ impl<B: Behavior> CollectorCallback<'_, B> {
             return true;
         }
         let enclosing_scope = t.get_scope();
-        let hoisted_names = self.hoisted_global_fn_names.get_or_insert_with(|| {
+        if self.hoisted_global_fn_names.is_none() {
             let compiler = t.get_compiler();
             let mut global = enclosing_scope;
             while let Some(parent) = global.get_parent(compiler) {
                 global = parent;
             }
-            global.collect_hoisted_function_names(compiler)
-        });
+            let names = global.collect_hoisted_function_names(compiler);
+            self.behavior.hoisted_names_collected(compiler, &names);
+            self.hoisted_global_fn_names = Some(names);
+        }
+        let hoisted_names = self.hoisted_global_fn_names.as_ref().expect("just made");
         if hoisted_names.is_empty() {
             return true;
         }
         let is_fn_decl = parent.is_some() && NodeUtil::is_function_declaration(t, fn_node);
-        let hits = self.hoisted_name_hits(t, fn_node, is_fn_decl);
+        // The name of a function expression or arrow function (a declaration's name is none of its
+        // own names).
+        let fn_name = fn_node.get_first_child(t).unwrap();
+        let own_name = (!is_fn_decl
+            && fn_name
+                .string_payload(t)
+                .is_some_and(|s| hoisted_names.contains(s)))
+        .then_some(fn_name);
+        let verify = self.behavior.verify_hoisted_hits();
+        let kept = self.behavior.kept_hoisted_hits(t.get_compiler(), fn_node);
+        let hits = match kept {
+            Some(hits) if !verify => hits,
+            _ => {
+                // The free references of a function kept as clean are all its references to
+                // variables declared outside it.
+                let free = self.subtree_cache.and_then(|cache| {
+                    match CleanSubtreeCache::lookup(t.get_compiler(), cache, fn_node) {
+                        clean_subtree::CacheLookup::Clean(free, _) => Some(free),
+                        _ => None,
+                    }
+                });
+                let hits = match &free {
+                    Some(free) if !verify => {
+                        let ast: &Ast = &t.get_compiler().ast;
+                        let hoisted_names = self.hoisted_global_fn_names.as_ref().expect("made");
+                        free.first_names
+                            .iter()
+                            .copied()
+                            .filter(|name| hoisted_names.contains(name.get_string_ref(ast)))
+                            .collect()
+                    }
+                    _ => self.hoisted_name_hits(t, fn_node),
+                };
+                if verify && let Some(free) = &free {
+                    self.verify_free_hoisted_hits(t, fn_node, enclosing_scope, free, &hits);
+                }
+                self.behavior
+                    .keep_hoisted_hits(t.get_compiler(), fn_node, &hits);
+                hits.into_boxed_slice()
+            }
+        };
         let mut visited = Vec::new();
-        for name in hits {
+        for name in own_name.into_iter().chain(hits) {
             if let Some(v) = enclosing_scope.get_var_of_node(t.get_compiler(), name)
                 && let Some((function, scope)) = self.pending_hoisted_function(t.get_compiler(), v)
             {
@@ -2937,72 +2986,52 @@ impl<B: Behavior> CollectorCallback<'_, B> {
         }
     }
 
-    /// Rust-only (performance divergence): the NAME nodes in `fn_node` (its name unless it is a
-    /// declaration, its parameters and its body) whose spelling is that of a hoisted global
-    /// function (`hoisted_global_fn_names`, which the caller has computed).
-    fn hoisted_name_hits(
+    /// Rust-only: `CLOSURE_RS_HOISTED_HITS=verify`: the free references kept for a clean function
+    /// hold every name in it that resolves to a hoisted function not yet collected.
+    fn verify_free_hoisted_hits(
         &self,
         t: &mut NodeTraversal<'_>,
         fn_node: NodeId,
-        is_fn_decl: bool,
-    ) -> Vec<NodeId> {
-        let fn_name = fn_node.get_first_child(t).unwrap();
-        let args = fn_name.get_next(t).unwrap();
-        let body = args.get_next(t).unwrap();
+        enclosing_scope: ScopeId,
+        free: &FreeSites,
+        hits: &[NodeId],
+    ) {
+        for &name in hits {
+            let pending = enclosing_scope
+                .get_var_of_node(t.get_compiler(), name)
+                .and_then(|v| self.pending_hoisted_function(t.get_compiler(), v));
+            let ast: &Ast = &t.get_compiler().ast;
+            assert!(
+                pending.is_none()
+                    || free
+                        .first_names
+                        .iter()
+                        .any(|f| f.get_string_ref(ast) == name.get_string_ref(ast)),
+                "CLOSURE_RS_HOISTED_HITS=verify: {} in {} is no kept free reference",
+                name.get_string_ref(ast).to_string_lossy(),
+                fn_node.get_location(ast)
+            );
+        }
+    }
 
-        // Collect candidate NAME nodes in `fn_node` whose spelling is a hoisted global function.
-        // We borrow `hoisted_global_fn_names` immutably during the AST scan, then resolve matches.
-        let cached_body_sites = if body.is_block(t)
-            && t.get_compiler()
-                .function_reference_sites
-                .has_cached_sites(body)
-        {
-            let stamp = SyntacticScopeCache::subtree_stamp(t.get_compiler(), body);
-            t.get_compiler()
-                .function_reference_sites
-                .cached_sites_with_stamp(body, stamp)
-        } else {
-            None
-        };
+    /// Rust-only (performance divergence): the NAME nodes in the parameters and the body of
+    /// `fn_node` whose spelling is that of a hoisted global function (`hoisted_global_fn_names`,
+    /// which the caller has computed).
+    fn hoisted_name_hits(&self, t: &mut NodeTraversal<'_>, fn_node: NodeId) -> Vec<NodeId> {
+        SyntacticScopeCache::drain_changes(t.get_compiler());
+        let compiler: &AbstractCompiler = t.get_compiler();
+        let hoisted = self.hoisted_global_fn_names.as_ref().unwrap();
         let mut hits: Vec<NodeId> = Vec::new();
-        let ast: &Ast = &t.get_compiler().ast;
-        let hoisted_ref = self.hoisted_global_fn_names.as_ref().unwrap();
-        fn scan_hoisted_hits(
-            ast: &Ast,
-            n: NodeId,
-            hoisted: &IndexSet<JsString>,
-            out: &mut Vec<NodeId>,
-        ) {
-            if n.is_name(ast)
-                && let Some(s) = n.string_payload(ast)
-                && hoisted.contains(s)
-            {
-                out.push(n);
-            }
-            let mut child = n.get_first_child(ast);
-            while let Some(c) = child {
-                scan_hoisted_hits(ast, c, hoisted, out);
-                child = c.get_next(ast);
-            }
-        }
-        if !is_fn_decl
-            && let Some(s) = fn_name.string_payload(ast)
-            && hoisted_ref.contains(s)
-        {
-            hits.push(fn_name);
-        }
-        scan_hoisted_hits(ast, args, hoisted_ref, &mut hits);
-        // If `body` already has cached `FunctionBodySites`, check only its deduplicated names.
-        if let Some(cached) = &cached_body_sites {
-            for &name in &cached.first_names {
-                if let Some(s) = name.string_payload(ast)
-                    && hoisted_ref.contains(s)
+        let args = fn_node.get_second_child(compiler).unwrap();
+        for n in [args, args.get_next(compiler).unwrap()] {
+            FunctionReferenceCache::for_each_spelling(compiler, n, &mut |name| {
+                if name
+                    .string_payload(compiler)
+                    .is_some_and(|s| hoisted.contains(s))
                 {
                     hits.push(name);
                 }
-            }
-        } else {
-            scan_hoisted_hits(ast, body, hoisted_ref, &mut hits);
+            });
         }
         hits
     }
@@ -3042,7 +3071,7 @@ impl<B: Behavior> CollectorCallback<'_, B> {
         {
             return false;
         }
-        let hits = self.hoisted_name_hits(t, function, true);
+        let hits = self.hoisted_name_hits(t, function);
         for name in hits {
             if let Some(v) = scope.get_var_of_node(t.get_compiler(), name)
                 && let Some((next, next_scope)) = self.pending_hoisted_function(t.get_compiler(), v)
@@ -3385,7 +3414,7 @@ impl<B: Behavior> CollectorCallback<'_, B> {
     }
 
     /// Rust-only (performance divergence): builds `bindings` from `resolved_vars` already
-    /// resolved during `leaf_screen::keep_precomputed` / `screen_and_keep`, avoiding a second
+    /// resolved during `leaf_screen::keep_prescreened` / `screen_and_keep`, avoiding a second
     /// pass of `ScopeId::resolve_name` over `free.first_names` and `free.absent_names`.
     fn fill_kept_bindings_from_vars(
         &mut self,
@@ -3469,8 +3498,8 @@ impl<B: Behavior> CollectorCallback<'_, B> {
         let mut kept = kept;
         if !resolved_ok && !screened_negative && kind != LeafScreen::None {
             let mut resolved_vars = std::mem::take(&mut self.screened_vars_scratch);
-            let screened = match self.prescreened_leaves.remove(&fn_node) {
-                Some(Some(pre)) => leaf_screen::keep_precomputed(
+            let screened = match self.prescreened.remove(&fn_node) {
+                Some(Some(pre)) => leaf_screen::keep_prescreened(
                     t.get_compiler(),
                     cache,
                     fn_node,
@@ -3529,6 +3558,12 @@ impl<B: Behavior> CollectorCallback<'_, B> {
         // or checked declarations into any visible clean outer frames so outer non-leaf functions
         // also survive flag-only passes cleanly.
         if max_note_depth.is_some() {
+            if self.collect_hoisted_functions_in_reference_order
+                && !cache(t.get_compiler()).is_jump_free(fn_node)
+            {
+                // A jump in this function is one in the functions around it.
+                clean_subtree::note_jump(&mut self.frames, i32::MAX);
+            }
             if entry_kind == 0 {
                 clean_subtree::note_flag_sensitive(&mut self.frames);
             } else if entry_kind == 2 {
@@ -3924,20 +3959,23 @@ fn skippable_bundled_prefixes(
     }
     let root = externs.get_next(compiler)?;
     let mut scripts = IndexSet::default();
-    let mut names: Vec<&'static [&'static str]> = Vec::new();
+    let mut names: IndexSet<JsString> = IndexSet::default();
     let mut others: Vec<NodeId> = Vec::new();
     let mut other_script = false;
     let mut child = Some(first);
     while let Some(script) = child {
         child = script.get_next(t);
         if !other_script
-            && let Some((facts, suffix)) =
-                t.bundled_script_prefix(script, SnapshotUse::SyntaxAndNames)
-            && let Some(referenced) = facts.extern_referenced_names
+            && let Some(record) = t.bundled_script(script, SnapshotUse::SyntaxAndNames)
+            && let Some(referenced) = record.data.referenced_names()
         {
             scripts.insert(script);
-            names.push(referenced);
-            let mut statement = suffix;
+            names.extend(referenced);
+            if record.generated.is_some() {
+                // The only name in the generated statements that the script may not use itself.
+                names.insert(JsString::from("window"));
+            }
+            let mut statement = record.rest;
             while let Some(s) = statement {
                 others.push(s);
                 statement = s.get_next(t);
@@ -3963,11 +4001,8 @@ fn skippable_bundled_prefixes(
             .and_then(|n| NodeUtil::get_enclosing_script(compiler, n))
             .is_some_and(|script| scripts.contains(&script))
     };
-    let mut checked: IndexSet<&'static str> = IndexSet::default();
-    for &name in names.iter().flat_map(|names| names.iter()) {
-        if checked.insert(name) && !declared_in_scripts(&JsString::from(name)) {
-            return None;
-        }
+    if !names.iter().all(declared_in_scripts) {
+        return None;
     }
     others.extend(root.children(compiler));
     for n in others {
@@ -4064,10 +4099,10 @@ impl<B: Behavior> Callback for CollectorCallback<'_, B> {
         if let BundledPrefixes::Skip(scripts) = &self.bundled_prefixes
             && scripts.contains(&script)
         {
-            let (_, first) = t
-                .bundled_script_prefix(script, closure_rhino::node::SnapshotUse::SyntaxAndNames)
+            let record = t
+                .bundled_script(script, closure_rhino::node::SnapshotUse::SyntaxAndNames)
                 .expect("checked bundled script");
-            t.traverse_script_suffix(script, parent, first, self);
+            t.traverse_script_suffix(script, parent, record.rest, self);
             return false;
         }
         true
@@ -4597,10 +4632,11 @@ pub trait Behavior {
     }
 
     /// Rust-only (performance divergence): replays diagnostics and `InferConstsHandoff` decisions
-    /// from a precomputed `VariableReferenceCheck` leaf function.
+    /// from a precomputed `VariableReferenceCheck` leaf function with the block `body`.
     fn replay_vrc_leaf(
         &mut self,
         _compiler: &mut AbstractCompiler,
+        _body: NodeId,
         _diags: &[VrcLeafDiag],
         _infer_consts_decisions: &[(NodeId, bool, bool)],
     ) {
@@ -4664,6 +4700,42 @@ pub trait Behavior {
         _compiler: &mut AbstractCompiler,
         _fn_node: NodeId,
     ) -> bool {
+        false
+    }
+
+    /// Rust-only (performance divergence): the names of the hoisted global functions the collector
+    /// checks a function with before it skips it (`can_skip_global_function_if_no_pending_hoist`),
+    /// told once per traversal before the calls below.
+    fn hoisted_names_collected(
+        &self,
+        _compiler: &mut AbstractCompiler,
+        _names: &IndexSet<JsString>,
+    ) {
+    }
+
+    /// Rust-only (performance divergence): what `keep_hoisted_hits` kept for the function
+    /// `fn_node`, which `can_skip_global_function_if_no_pending_hoist` just found unchanged: a
+    /// NAME of each spelling in its parameters and body that is the name of a hoisted global
+    /// function (maybe also of one that is there no more).
+    fn kept_hoisted_hits(
+        &self,
+        _compiler: &AbstractCompiler,
+        _fn_node: NodeId,
+    ) -> Option<Box<[NodeId]>> {
+        None
+    }
+
+    /// Rust-only (performance divergence): offers the names `kept_hoisted_hits` would return.
+    fn keep_hoisted_hits(
+        &self,
+        _compiler: &mut AbstractCompiler,
+        _fn_node: NodeId,
+        _hits: &[NodeId],
+    ) {
+    }
+
+    /// Rust-only: whether the collector looks for the names again although they are kept.
+    fn verify_hoisted_hits(&self) -> bool {
         false
     }
 
@@ -4803,6 +4875,22 @@ impl<T: Behavior + ?Sized> Behavior for &mut T {
     ) -> bool {
         (**self).can_skip_global_function_if_no_pending_hoist(compiler, fn_node)
     }
+    fn hoisted_names_collected(&self, compiler: &mut AbstractCompiler, names: &IndexSet<JsString>) {
+        (**self).hoisted_names_collected(compiler, names)
+    }
+    fn kept_hoisted_hits(
+        &self,
+        compiler: &AbstractCompiler,
+        fn_node: NodeId,
+    ) -> Option<Box<[NodeId]>> {
+        (**self).kept_hoisted_hits(compiler, fn_node)
+    }
+    fn keep_hoisted_hits(&self, compiler: &mut AbstractCompiler, fn_node: NodeId, hits: &[NodeId]) {
+        (**self).keep_hoisted_hits(compiler, fn_node, hits)
+    }
+    fn verify_hoisted_hits(&self) -> bool {
+        (**self).verify_hoisted_hits()
+    }
     fn skips_global_class_members(&self) -> bool {
         (**self).skips_global_class_members()
     }
@@ -4847,10 +4935,11 @@ impl<T: Behavior + ?Sized> Behavior for &mut T {
     fn replay_vrc_leaf(
         &mut self,
         compiler: &mut AbstractCompiler,
+        body: NodeId,
         diags: &[VrcLeafDiag],
         infer_consts_decisions: &[(NodeId, bool, bool)],
     ) {
-        (**self).replay_vrc_leaf(compiler, diags, infer_consts_decisions);
+        (**self).replay_vrc_leaf(compiler, body, diags, infer_consts_decisions);
     }
     fn vrc_verify_handoff_count(&self) -> usize {
         (**self).vrc_verify_handoff_count()

@@ -42,6 +42,7 @@ use crate::{
     node_traversal::{Callback, NodeTraversal, ScopedCallback},
     node_util::NodeUtil,
     parallel_parse::ParallelAnalysisMode,
+    structured_liveness::may_have_dead_assignment,
     syntactic_scope_creator::{SyntacticScopeCreator, ensure_ancestor_scope},
     var::VarId,
 };
@@ -74,6 +75,10 @@ static DAE_PARALLEL_MODE: LazyLock<DaeParallelMode> =
             _ => DaeParallelMode::On,
         },
     );
+
+/// `CLOSURE_RS_DAE_STRUCTURED=off` does not use `may_have_dead_assignment`.
+static USE_STRUCTURED_LIVENESS: LazyLock<bool> =
+    LazyLock::new(|| std::env::var("CLOSURE_RS_DAE_STRUCTURED").as_deref() != Ok("off"));
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DeadRemovalKind {
@@ -760,6 +765,12 @@ impl DeadAssignmentsElimination {
         can_continue_after_errors: bool,
         fn_node: NodeId,
     ) -> DaePlan {
+        // Rust-only (performance divergence): Java analyzes every such function. Most have simple
+        // control flow and no dead assignment, which takes no graph and no scopes to find out.
+        // `CLOSURE_RS_DAE_PARALLEL=verify` checks that nothing is removed from these.
+        if *USE_STRUCTURED_LIVENESS && !may_have_dead_assignment(ast, fn_node) {
+            return DaePlan::Clean;
+        }
         let vars = match FunctionVars::collect_for_dae(ast, fn_node) {
             Some(CollectedVars::Vars(vars)) => vars,
             Some(CollectedVars::TooManyVars) => return DaePlan::TooManyVars,
@@ -1696,7 +1707,7 @@ impl CompilerPass for DeadAssignmentsElimination {
                     < block_scope.get_var_count(compiler) + fn_scope.get_var_count(compiler);
                 if too_many {
                     check_state!(
-                        matches!(plan, DaePlan::TooManyVars | DaePlan::NeedsSerial),
+                        !matches!(plan, DaePlan::Apply(_)),
                         "CLOSURE_RS_DAE_PARALLEL=verify: expected TooManyVars for %s",
                         fn_node.to_string(&compiler.ast)
                     );

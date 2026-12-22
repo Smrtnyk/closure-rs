@@ -39,6 +39,7 @@ use crate::{
 use closure_parsing::{config::Config, parser_runner::ParseResult, parser_runner::ParserRunner};
 use closure_rhino::{
     fast_hash::IndexMap,
+    helper_threads::{available_cpus, run_on_threads},
     js_string::JsString,
     node::{Ast, NodeId},
     static_source_file::{SourceKind, StaticSourceFile},
@@ -66,6 +67,11 @@ const THREAD_NAME: &str = "closure-preparse";
 static PARALLEL_ENABLED: std::sync::LazyLock<bool> =
     std::sync::LazyLock::new(|| std::env::var("CLOSURE_RS_PARALLEL").as_deref() != Ok("off"));
 
+/// Rust-only (performance divergence): `CLOSURE_RS_PARALLEL=force` starts worker threads on a busy
+/// machine too, so that tests of the parallel paths do not depend on what else runs.
+static PARALLEL_FORCED: std::sync::LazyLock<bool> =
+    std::sync::LazyLock::new(|| std::env::var("CLOSURE_RS_PARALLEL").as_deref() == Ok("force"));
+
 /// Rust-only (performance divergence): `CLOSURE_RS_PARALLEL_ANALYSIS` for the read-only analyses
 /// that passes run on worker threads before they do their work serially (`off`: never; `verify`:
 /// also do the work the analysis lets them skip, and check that it changes nothing).
@@ -85,14 +91,9 @@ pub(crate) static PARALLEL_ANALYSIS: std::sync::LazyLock<ParallelAnalysisMode> =
         },
     );
 
-/// Rust-only (performance divergence): `std::thread::available_parallelism`, asked once per
-/// process (on Linux it reads the process's affinity and cgroup quota files each time, and the
-/// parallel sections ask before each pass).
-fn available_cpus() -> usize {
-    static CPUS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *CPUS
-        .get_or_init(|| std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get))
-}
+/// Rust-only (performance divergence): the source length, in UTF-16 units, from which
+/// `parallel_thread_count_for_long_pass` starts a thread.
+pub(crate) const LONG_PASS_MIN_CHARS: usize = 500_000;
 
 /// Rust-only (performance divergence): controls unified preparse (shared `JsString` / dependency
 /// info between `start_early` and `parse_inputs`, O(1) `ptr_eq`, and `start_early` on `PRUNE`).
@@ -130,6 +131,41 @@ impl Drop for ActivePreparseGuard {
     fn drop(&mut self) {
         ACTIVE_PREPARSE_WORKERS.fetch_sub(1, Ordering::Relaxed);
     }
+}
+
+/// Rust-only (performance divergence): threads of `head_start` that may be running; the
+/// busy-machine check of the compiler thread does not take them for other programs.
+static HEAD_START_THREADS: AtomicUsize = AtomicUsize::new(0);
+
+/// Counts the threads of `head_start` while it exists.
+pub(crate) struct OwnHelpers(usize);
+impl OwnHelpers {
+    pub(crate) fn enter(threads: usize) -> Self {
+        HEAD_START_THREADS.fetch_add(threads, Ordering::Relaxed);
+        Self(threads)
+    }
+}
+impl Drop for OwnHelpers {
+    fn drop(&mut self) {
+        HEAD_START_THREADS.fetch_sub(self.0, Ordering::Relaxed);
+    }
+}
+
+/// Rust-only (performance divergence): how many CPUs `head_start` and the compiler thread, which is
+/// running already, may use together.
+pub(crate) fn head_start_cpus() -> usize {
+    let cpus = available_cpus();
+    if !*PARALLEL_ENABLED || cpus < 2 || machine_is_busy_excluding(cpus, 1) {
+        0
+    } else {
+        cpus
+    }
+}
+
+/// Rust-only (performance divergence): whether the thread that waits for the compiler thread can
+/// work beside it.
+pub(crate) fn has_cpu_for_waiting_thread() -> bool {
+    *PARALLEL_ENABLED && available_cpus() >= 2
 }
 
 /// Rust-only (performance divergence): whether spawning one background helper thread is permitted
@@ -247,10 +283,40 @@ pub(crate) fn parallel_thread_count_for_chars(
     }
 }
 
+/// Rust-only (performance divergence): `parallel_thread_count_for_chars` for the analyses that take
+/// longest for their input. They save a millisecond or more with one more thread for a program of
+/// `LONG_PASS_MIN_CHARS` (a library bundled in one file, say), while starting the thread costs 0.1 to
+/// 0.3 ms and the memory of a new allocator heap; other analyses save less than that there. A
+/// third thread waits for the volume that any analysis asks for.
+pub(crate) fn parallel_thread_count_for_long_pass(
+    work_items: usize,
+    min_items_per_thread: usize,
+    work_chars: usize,
+) -> usize {
+    let (min_chars_per_thread, max_threads) = long_pass_budget(work_chars);
+    parallel_thread_count_for_chars(
+        work_items,
+        min_items_per_thread,
+        work_chars,
+        min_chars_per_thread,
+        max_threads,
+    )
+}
+
+/// The source length per thread and the most threads for a long pass over `work_chars`.
+fn long_pass_budget(work_chars: usize) -> (usize, usize) {
+    if work_chars < 2 * LONG_PASS_MIN_CHARS {
+        (LONG_PASS_MIN_CHARS / 2, 2)
+    } else {
+        (LONG_PASS_MIN_CHARS, 8)
+    }
+}
+
 /// Rust-only (performance divergence): executes `work(index, item)` across up to `threads` scoped
 /// worker threads with atomic work stealing and `COMPILER_STACK_SIZE` stacks, collecting `Some`
 /// results per worker. The calling thread participates as one worker so `threads` spawns only
-/// `threads - 1` OS threads. Falls back to inline execution when `threads < 2` or `items.len() < 2`.
+/// `threads - 1` OS threads, and does the work of those that cannot be started. Falls back to
+/// inline execution when `threads < 2` or `items.len() < 2`.
 pub(crate) fn run_scoped_indexed<T: Sync, R: Send>(
     thread_name: &str,
     threads: usize,
@@ -271,48 +337,30 @@ pub(crate) fn run_scoped_indexed<T: Sync, R: Send>(
         return vec![local];
     }
     let next = AtomicUsize::new(0);
-    let work_ref = &work;
-    std::thread::scope(|scope| {
-        let spawn_count = worker_count - 1;
-        let mut handles = Vec::with_capacity(spawn_count);
-        for _ in 0..spawn_count {
-            let next = &next;
-            let handle = std::thread::Builder::new()
-                .name(thread_name.into())
-                .stack_size(crate::compiler_executor::COMPILER_STACK_SIZE)
-                .spawn_scoped(scope, move || {
-                    let mut local = Vec::new();
-                    loop {
-                        let idx = next.fetch_add(1, Ordering::Relaxed);
-                        let Some(item) = items.get(idx) else {
-                            break;
-                        };
-                        if let Some(res) = work_ref(idx, item) {
-                            local.push((idx, res));
-                        }
-                    }
-                    local
-                })
-                .expect("spawn scoped worker");
-            handles.push(handle);
-        }
-        let mut caller_local = Vec::new();
-        loop {
-            let idx = next.fetch_add(1, Ordering::Relaxed);
-            let Some(item) = items.get(idx) else {
-                break;
-            };
-            if let Some(res) = work_ref(idx, item) {
-                caller_local.push((idx, res));
+    run_on_threads(
+        worker_count,
+        || worker_thread(thread_name),
+        || {
+            let mut local = Vec::new();
+            loop {
+                let idx = next.fetch_add(1, Ordering::Relaxed);
+                let Some(item) = items.get(idx) else {
+                    break;
+                };
+                if let Some(res) = work(idx, item) {
+                    local.push((idx, res));
+                }
             }
-        }
-        let mut out = Vec::with_capacity(worker_count);
-        out.push(caller_local);
-        for h in handles {
-            out.push(h.join().expect("scoped worker panicked"));
-        }
-        out
-    })
+            local
+        },
+    )
+}
+
+/// A helper thread for work that recurses like the compiler thread's.
+pub(crate) fn worker_thread(name: &str) -> std::thread::Builder {
+    std::thread::Builder::new()
+        .name(name.into())
+        .stack_size(crate::compiler_executor::COMPILER_STACK_SIZE)
 }
 
 /// Rust-only (performance divergence): executes `work(index, item)` across up to `threads` scoped
@@ -407,38 +455,19 @@ pub(crate) fn run_scoped_for_each<T: Sync>(
         return;
     }
     let next = AtomicUsize::new(0);
-    let work_ref = &work;
-    std::thread::scope(|scope| {
-        let spawn_count = worker_count - 1;
-        let mut handles = Vec::with_capacity(spawn_count);
-        for _ in 0..spawn_count {
-            let next = &next;
-            let handle = std::thread::Builder::new()
-                .name(thread_name.into())
-                .stack_size(crate::compiler_executor::COMPILER_STACK_SIZE)
-                .spawn_scoped(scope, move || {
-                    loop {
-                        let idx = next.fetch_add(1, Ordering::Relaxed);
-                        let Some(item) = items.get(idx) else {
-                            break;
-                        };
-                        work_ref(idx, item);
-                    }
-                })
-                .expect("spawn scoped worker");
-            handles.push(handle);
-        }
-        loop {
-            let idx = next.fetch_add(1, Ordering::Relaxed);
-            let Some(item) = items.get(idx) else {
-                break;
-            };
-            work_ref(idx, item);
-        }
-        for h in handles {
-            h.join().expect("scoped worker panicked");
-        }
-    });
+    run_on_threads(
+        worker_count,
+        || worker_thread(thread_name),
+        || {
+            loop {
+                let idx = next.fetch_add(1, Ordering::Relaxed);
+                let Some(item) = items.get(idx) else {
+                    break;
+                };
+                work(idx, item);
+            }
+        },
+    );
 }
 
 /// The parsing of a compilation's inputs on worker threads (`start` ... `finish`).
@@ -842,6 +871,10 @@ fn start_jobs(
         if early && unified && source_file.get_name().ends_with(".json") {
             continue;
         }
+        // The compiler reads the text of a pipe itself, once and where Java does.
+        if !source_file.can_be_read_again() {
+            continue;
+        }
         let (context, slot) = if source_file.is_extern() {
             (ConfigContext::EXTERNS, 1)
         } else {
@@ -858,13 +891,11 @@ fn start_jobs(
         let Some(config) = config else {
             continue;
         };
-        if source_file.is_extern() {
-            let Ok(code) = source_file.read_source_uncached() else {
-                continue;
-            };
-            if source_file.extern_snapshot(&config, &code).is_some() {
-                continue;
-            }
+        if source_file.is_bundled_browser_extern()
+            && let Ok(code) = source_file.read_source_uncached()
+            && source_file.extern_snapshot(&config, &code).is_some()
+        {
+            continue;
         }
         let kind = StaticSourceFile::get_kind(source_file);
         job_of.insert(input.clone(), jobs.len());
@@ -972,11 +1003,7 @@ fn start_jobs(
     let workers = (0..threads.min(shared.jobs.len()))
         .filter_map(|_| {
             let shared = Arc::clone(&shared);
-            std::thread::Builder::new()
-                .name(THREAD_NAME.into())
-                .stack_size(crate::compiler_executor::COMPILER_STACK_SIZE)
-                .spawn(move || work(&shared))
-                .ok()
+            worker_thread(THREAD_NAME).spawn(move || work(&shared)).ok()
         })
         .collect();
     compiler.preparser = Some(Preparser {
@@ -996,7 +1023,10 @@ fn machine_is_busy(cpus: usize) -> bool {
 }
 
 fn machine_is_busy_excluding(cpus: usize, own_active: usize) -> bool {
-    runnable_threads().is_some_and(|running| running.saturating_sub(1 + own_active) * 2 >= cpus)
+    let own_active = own_active + HEAD_START_THREADS.load(Ordering::Relaxed);
+    !*PARALLEL_FORCED
+        && runnable_threads()
+            .is_some_and(|running| running.saturating_sub(1 + own_active) * 2 >= cpus)
 }
 
 // Rust-only (performance divergence): Linux reports the runnable count before
@@ -1345,6 +1375,26 @@ mod tests {
     use crate::dependency_options::DependencyOptions;
     use crate::module_identifier::ModuleIdentifier;
     use crate::source_file::SourceFile;
+
+    #[test]
+    fn a_long_pass_starts_one_thread_below_the_volume_that_any_analysis_asks_for() {
+        let threads = |chars: usize| {
+            let (per_thread, most) = long_pass_budget(chars);
+            // As `parallel_thread_count_for_chars` divides on a machine with many processors.
+            if chars < 2 * per_thread {
+                1
+            } else {
+                (chars / per_thread).min(most)
+            }
+        };
+        assert_eq!(threads(0), 1);
+        assert_eq!(threads(LONG_PASS_MIN_CHARS - 1), 1);
+        assert_eq!(threads(LONG_PASS_MIN_CHARS), 2);
+        assert_eq!(threads(999_999), 2);
+        assert_eq!(threads(1_000_000), 2);
+        assert_eq!(threads(1_500_000), 3);
+        assert_eq!(threads(10_000_000), 8);
+    }
 
     fn job(config: &Config, name: &str, text: &str) -> Job {
         let input = CompilerInput::new(SourceFile::from_code(name, text));

@@ -30,7 +30,7 @@ use crate::{
     node_traversal::NodeTraversal,
     node_util::NodeUtil,
     parallel_parse::{
-        parallel_thread_count, parallel_thread_count_for_chars, root_source_chars,
+        parallel_thread_count, parallel_thread_count_for_long_pass, root_source_chars,
         run_scoped_indexed,
     },
     platform::Platform,
@@ -41,7 +41,7 @@ use closure_rhino::{
     fast_hash::LookupMap,
     js_string::JsString,
     jscomp_base::Tri,
-    node::{Ast, NodeId, SideEffectFlags},
+    node::{Ast, NodeId, SideEffectFlags, TokenSet},
     token::Token,
 };
 use std::{
@@ -58,6 +58,7 @@ pub struct PeepholeOptimizationsPass {
     candidates: Option<Box<CandidateRules>>,
     fixpoint_rules: Option<Box<FixpointRules>>,
     prescreen_rules: Option<PrescreenRules>,
+    listed_tokens: Option<Box<TokenSet>>,
 }
 
 impl PeepholeOptimizationsPass {
@@ -74,10 +75,12 @@ impl PeepholeOptimizationsPass {
         let candidates = CandidateRules::new(&optimizations);
         let fixpoint_rules = FixpointRules::new(&pass_name, &optimizations);
         let prescreen_rules = PrescreenRules::new(&pass_name, &optimizations);
+        let listed_tokens = listed_tokens(&optimizations);
         Self {
             candidates,
             fixpoint_rules,
             prescreen_rules,
+            listed_tokens,
             pass_name,
             peephole_optimizations: optimizations,
             retraverse_on_change: true,
@@ -141,9 +144,16 @@ impl CompilerPass for PeepholeOptimizationsPass {
             // filter high-frequency tokens inline before virtual dispatch, and pre-screen
             // provably-clean statements in parallel across `&Ast` workers into `PeepholeFixpoint`
             // on Round 1 and large Round 2 batches (`>= 256` changed scopes, gated on source size).
+            // A pass that acts on the nodes of a few tokens looks for those instead.
+            let listed_tokens = self
+                .listed_tokens
+                .as_deref()
+                .filter(|_| changed_scope_nodes.is_some() || has_only_scripts(compiler, root));
             let mut fixpoint = match self.fixpoint_rules.as_deref() {
-                Some(rules) => FixpointRun::start(compiler, rules, local_records.as_mut()),
-                None => FixpointRun::default(),
+                Some(rules) if listed_tokens.is_none() => {
+                    FixpointRun::start(compiler, rules, local_records.as_mut())
+                }
+                _ => FixpointRun::default(),
             };
             let min_revisit = if *PRESCREEN_MODE == PrescreenMode::Verify {
                 1
@@ -191,6 +201,9 @@ impl CompilerPass for PeepholeOptimizationsPass {
                 fixpoint,
             };
             let result = catch_unwind(AssertUnwindSafe(|| match &changed_scope_nodes {
+                _ if let Some(tokens) = listed_tokens => {
+                    walker.visit_listed(compiler, tokens, root, changed_scope_nodes.as_deref());
+                }
                 None => {
                     if walker.fixpoint.active {
                         walker.traverse_full::<true>(compiler, root, None, false, false, false);
@@ -241,6 +254,108 @@ impl CompilerPass for PeepholeOptimizationsPass {
         }
 
         self.end_traversal();
+    }
+}
+
+/// Rust-only (performance divergence): `CLOSURE_RS_PEEPHOLE_LISTED=off` traverses every node in the
+/// passes of `listed_tokens` too; `=verify` checks after each script or function that its
+/// traversal would have visited no other node.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ListedMode {
+    Off,
+    On,
+    Verify,
+}
+
+static LISTED_MODE: LazyLock<ListedMode> =
+    LazyLock::new(
+        || match std::env::var("CLOSURE_RS_PEEPHOLE_LISTED").as_deref() {
+            Ok("off") => ListedMode::Off,
+            Ok("verify") => ListedMode::Verify,
+            _ => ListedMode::On,
+        },
+    );
+
+/// Rust-only (performance divergence): the tokens a pass acts on when it runs nothing but
+/// ExploitAssigns and OptimizeLetAndConstPeephole (`postNormalizePeephole`), statement lists and
+/// LET and CONST. Java traverses every node. `PeepWalker::visit_listed` finds the nodes with these
+/// tokens in a walk over the tree links and visits them in the order of the traversal. The visits
+/// do not change which nodes these are: ExploitAssigns moves an expression statement of a list into
+/// a later statement of the same list, whose nodes were all visited before the list, and
+/// OptimizeLetAndConstPeephole only changes the token of the node it visits.
+fn listed_tokens(optimizations: &[Box<dyn AbstractPeepholeOptimization>]) -> Option<Box<TokenSet>> {
+    let mut tokens = Vec::new();
+    for optimization in optimizations {
+        if !matches!(
+            optimization.get_class_name(),
+            CLASS_EXPLOIT_ASSIGNS | CLASS_OPTIMIZE_LET_AND_CONST
+        ) {
+            return None;
+        }
+        tokens.extend_from_slice(optimization.candidate_tokens()?);
+    }
+    (*LISTED_MODE != ListedMode::Off).then(|| Box::new(TokenSet::of(&tokens)))
+}
+
+/// Whether `root` is a ROOT of scripts.
+fn has_only_scripts(ast: &Ast, root: NodeId) -> bool {
+    root.is_root(ast) && root.children(ast).all(|child| child.is_script(ast))
+}
+
+/// Adds the nodes with a token of `tokens` that a traversal of the change scope rooted at `root`
+/// visits, in its order: children before their parent, in a class the computed names of all
+/// members before the members, and nothing of a nested change scope but its root.
+fn list_nodes_of_scope(ast: &Ast, root: NodeId, tokens: &TokenSet, nodes: &mut Vec<NodeId>) {
+    list_nodes(ast, root, true, tokens, nodes);
+}
+
+/// `list_nodes_of_scope` for a subtree of the scope; `enter`: whether `root` is the scope's root.
+fn list_nodes(ast: &Ast, root: NodeId, enter: bool, tokens: &TokenSet, nodes: &mut Vec<NodeId>) {
+    let is_computed =
+        |member: NodeId| member.is_computed_prop(ast) || member.is_computed_field_def(ast);
+    let mut n = root;
+    let mut token = n.get_token(ast);
+    loop {
+        if token == Token::CLASS_MEMBERS && n.children(ast).any(is_computed) {
+            for member in n.children(ast).filter(|&member| is_computed(member)) {
+                if let Some(name) = member.get_first_child(ast) {
+                    list_nodes(ast, name, false, tokens, nodes);
+                }
+            }
+            for member in n.children(ast) {
+                if !is_computed(member) {
+                    list_nodes(ast, member, false, tokens, nodes);
+                    continue;
+                }
+                for child in member.children(ast).skip(1) {
+                    list_nodes(ast, child, false, tokens, nodes);
+                }
+                if tokens.contains(member.get_token(ast)) {
+                    nodes.push(member);
+                }
+            }
+        } else if (!matches!(token, Token::FUNCTION | Token::SCRIPT) || (enter && n == root))
+            && let Some(first) = n.get_first_child(ast)
+        {
+            n = first;
+            token = n.get_token(ast);
+            continue;
+        }
+        loop {
+            if tokens.contains(token) {
+                nodes.push(n);
+            }
+            if n == root {
+                return;
+            }
+            if let Some(next) = n.get_next(ast) {
+                n = next;
+                token = n.get_token(ast);
+                break;
+            }
+            n = n.get_parent(ast).expect("a node below the scope root");
+            token = n.get_token(ast);
+        }
     }
 }
 
@@ -1773,12 +1888,10 @@ impl FixpointRun {
             self.records.deep_stamps.get(&n).is_some_and(|&saved| {
                 compiler.syntactic_scope_cache.recorded_deep_stamp(n) == saved
             })
-        } else if clock.flag_round == cur_flag_round {
-            compiler.syntactic_scope_cache.recorded_subtree_stamp(n) <= clock.round
         } else {
-            let (round, flag_round) =
-                SyntacticScopeCache::cached_subtree_stamp_with_flags(compiler, n);
-            round <= clock.round && flag_round <= clock.flag_round
+            compiler
+                .syntactic_scope_cache
+                .recorded_unchanged_since(n, (clock.round, clock.flag_round, cur_resets))
         };
         unchanged.then_some(mark)
     }
@@ -2063,6 +2176,68 @@ struct PeepWalker<'a> {
 }
 
 impl PeepWalker<'_> {
+    /// The traversal of a pass with `listed_tokens`: of the scripts of `root`, or of
+    /// `changed_scopes`.
+    fn visit_listed(
+        &mut self,
+        compiler: &mut AbstractCompiler,
+        tokens: &TokenSet,
+        root: NodeId,
+        changed_scopes: Option<&[NodeId]>,
+    ) {
+        let mut nodes = Vec::new();
+        let Some(scopes) = changed_scopes else {
+            let mut next = root.get_first_child(compiler);
+            while let Some(script) = next {
+                next = script.get_next(compiler);
+                if Platform::is_thread_interrupted() {
+                    self.last_script = Some(script);
+                    self.last_node = Some(script);
+                    panic!("java.lang.InterruptedException");
+                }
+                nodes.clear();
+                script.skim_visits(compiler, tokens, &mut |n, _| nodes.push(n));
+                self.visit_nodes(compiler, &nodes, Some(script));
+                if *LISTED_MODE == ListedMode::Verify {
+                    script.skim_visits(compiler, tokens, &mut |n, _| {
+                        assert!(
+                            nodes.contains(&n),
+                            "CLOSURE_RS_PEEPHOLE_LISTED=verify: a visit made {n:?}"
+                        );
+                    });
+                }
+            }
+            return;
+        };
+        for &scope in scopes {
+            let script = find_enclosing_script(compiler, scope);
+            nodes.clear();
+            list_nodes_of_scope(compiler, scope, tokens, &mut nodes);
+            self.visit_nodes(compiler, &nodes, script);
+            if *LISTED_MODE == ListedMode::Verify {
+                let mut now = Vec::new();
+                list_nodes_of_scope(compiler, scope, tokens, &mut now);
+                assert!(
+                    now.iter().all(|n| nodes.contains(n)),
+                    "CLOSURE_RS_PEEPHOLE_LISTED=verify: a visit made a node"
+                );
+            }
+        }
+    }
+
+    fn visit_nodes(
+        &mut self,
+        compiler: &mut AbstractCompiler,
+        nodes: &[NodeId],
+        script: Option<NodeId>,
+    ) {
+        for &n in nodes {
+            let token = n.get_token(compiler);
+            self.visit_node(compiler, n, token, script);
+        }
+        self.flush_features(compiler, script);
+    }
+
     /// `FIX`: whether the traversal keeps `PeepholeFixpoint` records (`self.fixpoint.active`);
     /// `in_block` then says whether `n` is a statement (parent is a BLOCK, SCRIPT or MODULE_BODY),
     /// a `FUNCTION` body `BLOCK` (`is_fn_body == true`), or a control-flow child `BLOCK`
@@ -3240,10 +3415,8 @@ struct PrescreenCtx<'a> {
     token_flags: [u8; 256],
     has_script_features: bool,
     script_features: &'a LookupMap<NodeId, u32>,
-    /// Current `SyntacticScopeCache` `flag_round` after draining changes: any non-deep mark whose
-    /// `clock.flag_round == cur_flag_round` can be validated in parallel using only
-    /// `scope_cache.recorded_subtree_stamp(n) <= clock.round`.
-    cur_flag_round: u32,
+    /// The `SyntacticScopeCache` resets every clock is from (`FixpointContext::resets`).
+    resets: u32,
     /// Existing `PeepholeFixpoint` state (when `!force_verify` and marks may already hold from
     /// an earlier round or donor context) so workers skip re-scanning unchanged statements and
     /// function bodies that `FixpointRun::holds()` will already accept.
@@ -3290,8 +3463,8 @@ impl PrescreenCtx<'_> {
                 .get(&n)
                 .is_some_and(|&saved| self.scope_cache.recorded_deep_stamp(n) == saved)
         } else {
-            clock.flag_round == self.cur_flag_round
-                && self.scope_cache.recorded_subtree_stamp(n) <= clock.round
+            self.scope_cache
+                .recorded_unchanged_since(n, (clock.round, clock.flag_round, self.resets))
         };
         unchanged.then_some((
             (mark & MARK_REVISIT) != 0,
@@ -3353,7 +3526,7 @@ impl FixpointRun {
             parallel_thread_count(1024, 2, 8).max(1)
         } else {
             let est_items = changed_scope_nodes.map_or(1024, |n| n.len());
-            let t = parallel_thread_count_for_chars(est_items, 2, root_chars, 500_000, 8);
+            let t = parallel_thread_count_for_long_pass(est_items, 2, root_chars);
             if t < 2 {
                 // On 1 thread, a separate pre-screen pass would double-scan the AST.
                 return;
@@ -3462,7 +3635,7 @@ impl FixpointRun {
             token_flags,
             has_script_features,
             script_features: &script_features_map,
-            cur_flag_round: flag_round,
+            resets: self.resets,
             existing_marks: can_reuse_marks.then_some(&self.records.marks),
             check_existing_stmts,
             deep_stamps: &self.records.deep_stamps,
@@ -7522,5 +7695,94 @@ fn node_may_change(ctx: &PrescreenCtx<'_>, n: NodeId, token: Token) -> bool {
                 .is_some_and(|left| is_opaque_expr(ast, left))
         }
         _ => true,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::compiler::Compiler;
+
+    /// The nodes with a token of `tokens` that are in the change scope `scope`, in the order in
+    /// which `script.skim_visits` found them.
+    fn of_scope(ast: &Ast, scope: NodeId, skimmed: &[NodeId]) -> Vec<NodeId> {
+        let is_scope_root = |n: NodeId| matches!(n.get_token(ast), Token::SCRIPT | Token::FUNCTION);
+        let is_in_scope = |n: NodeId| {
+            let mut parent = n.get_parent(ast);
+            while let Some(p) = parent
+                && !is_scope_root(p)
+            {
+                parent = p.get_parent(ast);
+            }
+            n == scope || parent == Some(scope)
+        };
+        skimmed
+            .iter()
+            .copied()
+            .filter(|&n| is_in_scope(n))
+            .collect()
+    }
+
+    #[test]
+    fn listed_nodes_of_scopes_are_in_the_order_of_a_traversal() {
+        let mut compiler = Compiler::new();
+        let script = compiler.parse_test_code(
+            "let a = function() { const b = 1; { let c; } }; if (a) { let d = () => { let e; } } \
+             class C { static { let f; } m() { for (const g of a) { g(); } } } \
+             switch (a) { case 1: let h; } l: { const i = 0, j = class { x = 1 }; } \
+             class D { static { let k; } [class { static { let l; } }]() {} \
+               [function() {}] = class { static { let m; } }; n() {} } \
+             class E { [a]() {} static { let o; } }",
+        );
+        let tokens = TokenSet::of(&[
+            Token::SCRIPT,
+            Token::BLOCK,
+            Token::LET,
+            Token::CONST,
+            Token::FUNCTION,
+            Token::COMPUTED_PROP,
+        ]);
+        let mut skimmed = Vec::new();
+        script.skim_visits(&compiler, &tokens, &mut |n, _| skimmed.push(n));
+        let mut scopes = 0;
+        for &scope in &skimmed {
+            if matches!(scope.get_token(&compiler), Token::SCRIPT | Token::FUNCTION) {
+                let mut listed = Vec::new();
+                list_nodes_of_scope(&compiler, scope, &tokens, &mut listed);
+                assert_eq!(listed, of_scope(&compiler, scope, &skimmed));
+                scopes += 1;
+            }
+        }
+        assert!(scopes > 6, "{scopes}");
+    }
+
+    #[test]
+    fn only_passes_of_the_two_optimizations_have_listed_tokens() {
+        let exploit_assigns = || -> Box<dyn AbstractPeepholeOptimization> {
+            Box::new(crate::exploit_assigns::ExploitAssigns::new())
+        };
+        let tokens = listed_tokens(&[exploit_assigns()]).unwrap();
+        assert!(tokens.contains(Token::BLOCK) && !tokens.contains(Token::CALL));
+        assert!(
+            listed_tokens(&[
+                exploit_assigns(),
+                Box::new(crate::peephole_fold_constants::PeepholeFoldConstants::new(
+                    false, false
+                )),
+            ])
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn only_a_root_of_scripts_is_listed() {
+        let mut compiler = Compiler::new();
+        let script = compiler.parse_test_code("f()");
+        assert!(!has_only_scripts(&compiler, script));
+        let root = compiler.new_node_with_child(Token::ROOT, script);
+        assert!(has_only_scripts(&compiler, root));
+        let other = closure_rhino::ir::IR::block(&mut compiler);
+        root.add_child_to_back(&mut compiler, other);
+        assert!(!has_only_scripts(&compiler, root));
     }
 }

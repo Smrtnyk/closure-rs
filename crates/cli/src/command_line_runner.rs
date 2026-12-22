@@ -3508,6 +3508,22 @@ impl CommandLineRunner {
             let _ = self.base.default_js_output.flush();
             return Ok(0);
         }
+        // Rust-only (performance divergence): see `closure_jscomp::head_start`.
+        if self.flags.environment == Environment::BROWSER
+            && let Some(
+                level @ (CompilationLevel::SIMPLE_OPTIMIZATIONS
+                | CompilationLevel::ADVANCED_OPTIMIZATIONS),
+            ) = self.flags.compilation_level_parsed
+        {
+            closure_jscomp::head_start::start(
+                level == CompilationLevel::ADVANCED_OPTIMIZATIONS,
+                self.base
+                    .config
+                    .mixed_js_sources
+                    .iter()
+                    .map(|source| source.value.as_str()),
+            );
+        }
         Compiler::set_logging_level(crate::java_util_logging_level::parse(
             &self.base.config.logging_level,
         )?);
@@ -3633,6 +3649,15 @@ impl CommandLineRunner {
             .map(Arc::new)
             .collect();
         let externs: Vec<_> = externs.into_iter().map(Arc::new).collect();
+        // Rust-only (performance divergence): see `Compiler::set_sources_stay_unchanged`. The names
+        // of the outputs of `--chunk=auto` are not known yet.
+        let unchanged = !create_common_js_modules
+            && self.base.sources_stay_unchanged(&options, &sources, &specs);
+        self.base
+            .compiler
+            .as_mut()
+            .unwrap()
+            .set_sources_stay_unchanged(unchanged);
         let mut chunks = None;
         if !specs.is_empty() {
             if !self.base.is_in_test_mode()

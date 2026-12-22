@@ -48,48 +48,31 @@ use crate::{
     static_source_file::SourceKind,
     token::Token,
 };
-use std::{fmt, sync::Arc};
+use std::sync::Arc;
 
 pub const IMPLICIT_TEMPLATE_BOUND_SOURCE: &str = "<IMPLICIT_TEMPLATE_BOUND>";
 #[derive(Debug)]
 pub struct JSTypeExpression {
     root: NodeId,
-    source_name: SourceName,
+    /// Rust-only (performance divergence): one word, and one name for all the expressions of a
+    /// bundled extern (there are thousands).
+    source_name: Arc<String>,
 }
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(size_of::<JSTypeExpression>() == 16);
 
-#[derive(Clone)]
-enum SourceName {
-    Owned(String),
-    Shared(Arc<str>),
-}
-impl SourceName {
-    fn as_str(&self) -> &str {
-        match self {
-            Self::Owned(s) => s,
-            Self::Shared(s) => s,
-        }
-    }
-}
-impl fmt::Debug for SourceName {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.as_str().fmt(f)
-    }
-}
 impl JSTypeExpression {
     /// Java's constructor for a `root` without a parent (which Java keeps as is); every caller
     /// in the port passes a new or detached root. [`Self::new_in`] is the full constructor.
     pub fn new(root: NodeId, source_name: impl Into<String>) -> Self {
         Self {
             root,
-            source_name: SourceName::Owned(source_name.into()),
+            source_name: Arc::new(source_name.into()),
         }
     }
     /// All captured expressions in an extern use the same immutable source name.
-    pub(crate) fn with_shared_source(root: NodeId, name: Arc<str>) -> Self {
-        Self {
-            root,
-            source_name: SourceName::Shared(name),
-        }
+    pub(crate) fn with_shared_source(root: NodeId, source_name: Arc<String>) -> Self {
+        Self { root, source_name }
     }
     /// A root that has a parent is cloned, so that the expression owns a detached tree.
     // port: JSTypeExpression#JSTypeExpression
@@ -246,7 +229,7 @@ impl JSTypeExpression {
     }
     // port: JSTypeExpression#getSourceName
     pub fn get_source_name(&self) -> &str {
-        self.source_name.as_str()
+        &self.source_name
     }
     // port: JSTypeExpression#toString
     pub fn to_string(&self, ast: &Ast) -> String {

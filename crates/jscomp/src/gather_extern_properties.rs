@@ -22,6 +22,7 @@ use crate::abstract_compiler::AbstractCompiler;
 use crate::compiler_pass::CompilerPass;
 use crate::node_traversal::{Callback, NodeTraversal};
 use crate::node_util::NodeUtil;
+use crate::source_file::bundled_externs::DefinitionFinder;
 use crate::source_file::bundled_script::{gather_type_fields, property};
 use closure_rhino::fast_hash::IndexSet;
 use closure_rhino::node::{NodeId, SnapshotUse};
@@ -146,9 +147,15 @@ impl Callback for GatherExternProperties {
             // This mode interleaves type and syntax fields in the same set.
             Mode::CHECK_AND_OPTIMIZE => return true,
         };
-        let Some((facts, first)) = t.bundled_script_prefix(script, usage) else {
+        let Some(record) = t.bundled_script(script, usage) else {
             return true;
         };
+        let facts = record.data;
+        if self.mode == Mode::OPTIMIZE && self.extern_properties.is_empty() {
+            // Only capacity: most compilations have all browser externs.
+            self.extern_properties
+                .reserve(DefinitionFinder::property_count());
+        }
         if self.mode == Mode::CHECK {
             self.extern_properties.extend(
                 facts
@@ -157,10 +164,25 @@ impl Callback for GatherExternProperties {
                     .copied()
                     .map(RhinoStringPool::add_or_get),
             );
+            // The JSDoc of a generated statement holds types of the declaration it is made from.
         } else {
             self.extern_properties.extend(facts.property_names());
+            // The value of a generated `window.X = Y.Z;` is the one of the script's `var X`.
+            let mut statement = record.generated;
+            while statement != record.rest
+                && let Some(s) = statement
+            {
+                let expression = s.get_first_child(t).unwrap();
+                let target = if expression.is_assign(t) {
+                    expression.get_first_child(t).unwrap()
+                } else {
+                    expression
+                };
+                self.record(target.get_string_ref(t));
+                statement = s.get_next(t);
+            }
         }
-        t.traverse_script_suffix(script, parent, first, self);
+        t.traverse_script_suffix(script, parent, record.rest, self);
         false
     }
 

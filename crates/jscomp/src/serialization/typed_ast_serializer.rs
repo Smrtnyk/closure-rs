@@ -1008,7 +1008,10 @@ impl TypeSerializer for ColorTypeSerializer {
         let mismatch_locations_for_debugging =
             color_registry.get_mismatch_locations_for_debugging();
         self.color_serializer.generate_type_pool(
-            &|c: &Color| color_registry.get_disambiguation_supertypes(c).clone(),
+            &|c: &Color| {
+                let supertypes = color_registry.get_disambiguation_supertypes(c);
+                supertypes.iter().cloned().collect()
+            },
             Some(&|color: &Color| {
                 mismatch_locations_for_debugging
                     .get(&color.get_id())

@@ -48,7 +48,7 @@ use crate::{
     graph::{adjacency_graph::AdjacencyGraph, di_graph::DiGraphNode, graph_node::GraphNode},
     live_variables_analysis::{
         BorrowedLiveness, LiveVariableLattice, LiveVariablesAnalysis, MAX_VARIABLES_TO_ANALYZE,
-        PreparedLiveness,
+        NodeGenKill, PreparedLiveness,
     },
     memoized_scope_creator::MemoizedScopeCreator,
     node_traversal::{Callback, NodeTraversal, ScopedCallback},
@@ -56,6 +56,7 @@ use crate::{
     parallel_parse::ParallelAnalysisMode,
     scope::ScopeId,
     scope_creator::ScopeCreator,
+    structured_liveness::{NodeReader, visit_live_variables},
     syntactic_scope_creator::{SyntacticScopeCreator, ensure_ancestor_scope},
     var::VarId,
 };
@@ -419,6 +420,7 @@ struct PreparedCoalesceJob {
 /// Rust-only (performance divergence): compact fixed-size coloring result returned by worker
 /// threads without heap allocations (zero cross-thread frees). `color_by_var[i]` holds the color
 /// index of `ordered_vars[i]` or `u8::MAX` if ineligible.
+#[derive(PartialEq, Eq)]
 struct CompactColoringOutput {
     color_by_var: [u8; MAX_VARIABLES_TO_ANALYZE as usize],
     num_colors: u8,
@@ -441,7 +443,6 @@ fn run_coalesce_coloring(
     if eligible.count_ones() < 2 {
         return None;
     }
-    let parameters = parameters & eligible;
     let cfg_ref = borrowed.cfg();
     let implicit_return = cfg_ref.get_implicit_return();
     let mut neighbors = [0u128; MAX_VARIABLES_TO_ANALYZE as usize];
@@ -451,20 +452,59 @@ fn run_coalesce_coloring(
         if cfg_node == implicit_return {
             continue;
         }
-        let live_in = borrowed.in_bits_u128(cfg_node);
-        let live_out = borrowed.out_bits_u128(cfg_node);
-        mark_conflicts(neighbors, live_in, live_in);
-        mark_conflicts(neighbors, live_out, live_out);
-        let root = cfg_node.get_value(cfg_ref).unwrap();
-        let mut live_range_checker = LiveRangeChecker {
-            vars: var_lookup,
+        mark_conflicts_of_node(
+            ast,
+            neighbors,
+            cfg_node.get_value(cfg_ref).unwrap(),
+            borrowed.in_bits_u128(cfg_node),
+            borrowed.out_bits_u128(cfg_node),
+            var_lookup,
             name_bits,
-            writes: 0,
-            reads: 0,
-        };
-        live_range_checker.check(ast, root, root.get_parent(ast));
-        live_range_checker.set_crossing_variables(neighbors, live_out);
+        );
     }
+    let mut out = color_conflicts(neighbors, eligible, parameters, var_indices)?;
+    for &(var_ord_idx, let_node, var_index) in uninit_loop_lets {
+        if var_index >= 0
+            && let Some(cfg_node) = cfg_ref.get_node(&Some(let_node))
+            && borrowed.is_live_out(cfg_node, var_index)
+        {
+            out.live_uninit_mask |= 1u128 << var_ord_idx;
+        }
+    }
+    Some(out)
+}
+
+/// Marks what the graph node `root` makes conflict.
+fn mark_conflicts_of_node(
+    ast: &Ast,
+    neighbors: &mut [u128],
+    root: NodeId,
+    live_in: u128,
+    live_out: u128,
+    var_lookup: VarBitLookup<'_>,
+    name_bits: u64,
+) {
+    mark_conflicts(neighbors, live_in, live_in);
+    mark_conflicts(neighbors, live_out, live_out);
+    let mut live_range_checker = LiveRangeChecker {
+        vars: var_lookup,
+        name_bits,
+        writes: 0,
+        reads: 0,
+    };
+    live_range_checker.check(ast, root, root.get_parent(ast));
+    live_range_checker.set_crossing_variables(neighbors, live_out);
+}
+
+/// Colors the `eligible` variables, or returns None when no two of them get the same color.
+fn color_conflicts(
+    neighbors: &mut [u128],
+    eligible: u128,
+    parameters: u128,
+    var_indices: &[i32],
+) -> Option<CompactColoringOutput> {
+    let num_vars = neighbors.len();
+    let parameters = parameters & eligible;
     for (index, row) in neighbors.iter_mut().enumerate() {
         *row &= eligible;
         if parameters & (1u128 << index) != 0 {
@@ -503,20 +543,121 @@ fn run_coalesce_coloring(
     if usize::from(num_colors) == order_len {
         return None;
     }
-    let mut live_uninit_mask = 0u128;
-    for &(var_ord_idx, let_node, var_index) in uninit_loop_lets {
-        if var_index >= 0
-            && let Some(cfg_node) = cfg_ref.get_node(&Some(let_node))
-            && borrowed.is_live_out(cfg_node, var_index)
-        {
-            live_uninit_mask |= 1u128 << var_ord_idx;
-        }
-    }
     Some(CompactColoringOutput {
         color_by_var,
         num_colors,
-        live_uninit_mask,
+        live_uninit_mask: 0,
     })
+}
+
+/// Rust-only (performance divergence): `run_coalesce_coloring` for `structured_liveness`, which
+/// finds the same live variables in functions with simple control flow without building the graph.
+/// `CLOSURE_RS_COALESCE_STRUCTURED=off` always builds it; `=verify` also builds it and compares.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StructuredMode {
+    Off,
+    On,
+    Verify,
+}
+
+static STRUCTURED_MODE: LazyLock<StructuredMode> =
+    LazyLock::new(
+        || match std::env::var("CLOSURE_RS_COALESCE_STRUCTURED").as_deref() {
+            Ok("off") => StructuredMode::Off,
+            Ok("verify") => StructuredMode::Verify,
+            _ => StructuredMode::On,
+        },
+    );
+
+struct ConflictReader<'a> {
+    gen_kill: NodeGenKill<'a>,
+    neighbors: &'a mut [u128],
+    uninit_loop_lets: &'a [(usize, NodeId, i32)],
+    live_uninit_mask: u128,
+    var_lookup: VarBitLookup<'a>,
+    name_bits: u64,
+}
+
+#[derive(Clone, Copy)]
+struct ConflictNode {
+    root: NodeId,
+    r#gen: u128,
+    kill: u128,
+}
+
+impl NodeReader for ConflictReader<'_> {
+    type Node = ConflictNode;
+    const NESTED_FUNCTIONS: bool = true;
+
+    fn read(&mut self, ast: &Ast, root: NodeId, _in_loop_head: bool) -> Option<ConflictNode> {
+        let (r#gen, kill) = self.gen_kill.of(ast, root)?;
+        Some(ConflictNode { root, r#gen, kill })
+    }
+
+    #[inline]
+    fn live_before(node: ConflictNode, after: u128) -> u128 {
+        (after & !node.kill) | node.r#gen
+    }
+
+    fn visit(&mut self, ast: &Ast, node: ConflictNode, before: u128, after: u128) {
+        mark_conflicts_of_node(
+            ast,
+            self.neighbors,
+            node.root,
+            before,
+            after,
+            self.var_lookup,
+            self.name_bits,
+        );
+        for &(var_ord_idx, let_node, var_index) in self.uninit_loop_lets {
+            if let_node == node.root && var_index >= 0 && after & (1u128 << var_index) != 0 {
+                self.live_uninit_mask |= 1u128 << var_ord_idx;
+            }
+        }
+    }
+}
+
+/// None when the function needs its graph.
+#[allow(clippy::too_many_arguments)]
+fn run_structured_coloring(
+    ast: &Ast,
+    fn_node: NodeId,
+    gen_kill: NodeGenKill<'_>,
+    num_vars: usize,
+    base_eligible: u128,
+    parameters: u128,
+    var_indices: &[i32],
+    uninit_loop_lets: &[(usize, NodeId, i32)],
+    var_lookup: VarBitLookup<'_>,
+    name_bits: u64,
+) -> Option<Option<CompactColoringOutput>> {
+    let eligible = base_eligible & !gen_kill.ordered_escaped_mask();
+    if eligible.count_ones() < 2 {
+        return Some(None);
+    }
+    let mut neighbors = [0u128; MAX_VARIABLES_TO_ANALYZE as usize];
+    let mut reader = ConflictReader {
+        gen_kill,
+        neighbors: &mut neighbors[..num_vars],
+        uninit_loop_lets,
+        live_uninit_mask: 0,
+        var_lookup,
+        name_bits,
+    };
+    visit_live_variables(ast, fn_node, &mut reader)?;
+    let live_uninit_mask = reader.live_uninit_mask;
+    Some(
+        color_conflicts(
+            &mut neighbors[..num_vars],
+            eligible,
+            parameters,
+            var_indices,
+        )
+        .map(|out| CompactColoringOutput {
+            live_uninit_mask,
+            ..out
+        }),
+    )
 }
 
 impl PreparedCoalesceJob {
@@ -1306,36 +1447,73 @@ impl CoalesceVariableNames {
         }
         let es3_escape_2_params =
             is_es3 && NodeUtil::get_function_parameters(ast, fn_node).has_two_children(ast);
-        let cfg = ControlFlowAnalysis::compute_cfg_readonly(
-            ast,
-            can_continue_after_errors,
-            fn_node,
-            false,
-            true,
-        );
-        let borrowed = PreparedLiveness::run_for_function_vars(
-            ast,
-            fn_node,
-            &vars,
-            &escaped,
-            cfg,
-            es3_escape_2_params,
-        )?;
         let var_lookup = match &dup_variables_by_name {
             Some(map) => VarBitLookup::MaskMap(map),
             None => VarBitLookup::UniqueVars(&vars.all),
         };
-        match run_coalesce_coloring(
-            ast,
-            &borrowed,
-            vars.ordered.len(),
-            base_eligible,
-            parameters,
-            &var_indices[..vars.ordered.len()],
-            &uninit_loop_lets,
-            var_lookup,
-            name_bits,
-        ) {
+        let structured = if *STRUCTURED_MODE == StructuredMode::Off {
+            None
+        } else {
+            NodeGenKill::new(ast, fn_node, &vars, &escaped, es3_escape_2_params).and_then(
+                |gen_kill| {
+                    run_structured_coloring(
+                        ast,
+                        fn_node,
+                        gen_kill,
+                        vars.ordered.len(),
+                        base_eligible,
+                        parameters,
+                        &var_indices[..vars.ordered.len()],
+                        &uninit_loop_lets,
+                        var_lookup,
+                        name_bits,
+                    )
+                },
+            )
+        };
+        let coloring = match structured {
+            Some(coloring) if *STRUCTURED_MODE == StructuredMode::On => coloring,
+            structured => {
+                let cfg = ControlFlowAnalysis::compute_cfg_readonly(
+                    ast,
+                    can_continue_after_errors,
+                    fn_node,
+                    false,
+                    true,
+                );
+                let borrowed = PreparedLiveness::run_for_function_vars(
+                    ast,
+                    fn_node,
+                    &vars,
+                    &escaped,
+                    cfg,
+                    es3_escape_2_params,
+                )?;
+                let coloring = run_coalesce_coloring(
+                    ast,
+                    &borrowed,
+                    vars.ordered.len(),
+                    base_eligible,
+                    parameters,
+                    &var_indices[..vars.ordered.len()],
+                    &uninit_loop_lets,
+                    var_lookup,
+                    name_bits,
+                );
+                if let Some(structured) = structured
+                    && structured != coloring
+                {
+                    // Not a panic, which would only leave the function to the serial path.
+                    eprintln!(
+                        "CLOSURE_RS_COALESCE_STRUCTURED=verify: another coloring for {}",
+                        fn_node.to_string(ast)
+                    );
+                    std::process::abort();
+                }
+                coloring
+            }
+        };
+        match coloring {
             None => Some(Screened::NoMerge),
             Some(out) => {
                 if vars.has_unique_names() {
@@ -1794,24 +1972,17 @@ impl CoalesceVariableNames {
     fn collect_functions_parallel(ast: &Ast, root: NodeId) -> Vec<NodeId> {
         let root_chars = crate::parallel_parse::root_source_chars(ast, root);
         if *crate::parallel_parse::PARALLEL_ANALYSIS != ParallelAnalysisMode::Off
-            && crate::parallel_parse::parallel_thread_count_for_chars(
-                usize::MAX,
-                2,
-                root_chars,
-                500_000,
-                8,
-            ) > 1
+            && crate::parallel_parse::parallel_thread_count_for_long_pass(usize::MAX, 2, root_chars)
+                > 1
         {
             let mut units = Vec::new();
             for stmt in crate::parallel_parse::statement_units(ast, root) {
                 Self::push_fn_split_units(ast, stmt, 0, &mut units);
             }
-            let threads = crate::parallel_parse::parallel_thread_count_for_chars(
+            let threads = crate::parallel_parse::parallel_thread_count_for_long_pass(
                 units.len(),
                 2,
                 root_chars,
-                500_000,
-                8,
             );
             if threads > 1 {
                 let runs: Vec<&[CoalesceWalkUnit]> = units

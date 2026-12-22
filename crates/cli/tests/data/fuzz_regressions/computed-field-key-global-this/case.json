@@ -1,0 +1,15 @@
+{
+ "argv": [
+  "-W",
+  "VERBOSE",
+  "--js",
+  "in.js",
+  "--js_output_file",
+  "out/out.js"
+ ],
+ "origin": "review of the focused traversals: `this` in the computed key of a class field",
+ "exit_code": 0,
+ "outputs": [
+  "out/out.js"
+ ]
+}

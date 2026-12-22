@@ -1,0 +1,21 @@
+a.js:1:24: WARNING - [JSC_VAR] Using `var` (prefer `const` or `let`).
+  1| /** @define {number} */ var X = (self.lane = 1);
+                             ^^^^^^^^^^^^^^^^^^^^^^^^
+
+a.js:1:33: WARNING - [JSC_DEFINE_WITHOUT_GOOG_DEFINE] The const declaration for @define 'X' must be initialized with a call to goog.define().
+  1| /** @define {number} */ var X = (self.lane = 1);
+                                      ^^^^^^^^^^^^^
+
+a.js:1:38: WARNING - [JSC_STRICT_INEXISTENT_PROPERTY] Property lane never defined on Window
+  1| /** @define {number} */ var X = (self.lane = 1);
+                                           ^^^^
+
+a.js:1:45: WARNING - [JSC_DEFINE_WITHOUT_GOOG_DEFINE] The const declaration for @define 'self.lane' must be initialized with a call to goog.define().
+  1| /** @define {number} */ var X = (self.lane = 1);
+                                                  ^
+
+a.js:1:33: ERROR - [JSC_INVALID_DEFINE_VALUE] invalid initialization value for @define X
+  1| /** @define {number} */ var X = (self.lane = 1);
+                                      ^^^^^^^^^^^^^
+
+1 error(s), 4 warning(s), 100.0% typed

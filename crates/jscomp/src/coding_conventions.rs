@@ -93,6 +93,9 @@ impl CodingConvention for Proxy {
     fn is_constant(&self, name: &JsString) -> bool {
         self.next_convention.is_constant(name)
     }
+    fn numbered_names_are_not_constant(&self) -> bool {
+        self.next_convention.numbered_names_are_not_constant()
+    }
     // port: CodingConventions.Proxy#isConstantKey
     fn is_constant_key(&self, name: &JsString) -> bool {
         self.next_convention.is_constant_key(name)
@@ -273,6 +276,9 @@ impl CodingConvention for DefaultCodingConvention {
     // port: CodingConventions.DefaultCodingConvention#isConstant
     fn is_constant(&self, _name: &JsString) -> bool {
         false
+    }
+    fn numbered_names_are_not_constant(&self) -> bool {
+        true
     }
     // port: CodingConventions.DefaultCodingConvention#isConstantKey
     fn is_constant_key(&self, _name: &JsString) -> bool {

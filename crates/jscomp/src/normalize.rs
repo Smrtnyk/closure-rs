@@ -48,8 +48,7 @@ use crate::{
     compiler_input::CompilerInput,
     compiler_pass::CompilerPass,
     make_declared_names_unique::{
-        ContextualRenamer, FlatContextualRenamer, MakeDeclaredNamesUnique,
-        contains_jscomp_separator,
+        ContextualRenamer, FlatContextualRenamer, MakeDeclaredNamesUnique, is_numbered_name,
     },
     node_traversal::{Callback, NodeTraversal, ScopedCallback},
     node_util::NodeUtil,
@@ -59,8 +58,10 @@ use crate::{
     },
     rewrite_logical_assignment_operators_helper::RewriteLogicalAssignmentOperatorsHelper,
     scope::ScopeId,
+    source_file::bundled_externs::ScriptNames,
     source_file::bundled_script::BundledScript,
     source_file::declarations,
+    syntactic_scope_cache::SyntacticScopeCache,
     syntactic_scope_creator::{RedeclarationHandler, SyntacticScopeCreator},
 };
 use closure_parsing::parser::feature_set::Feature;
@@ -232,6 +233,7 @@ impl CompilerPass for Normalize {
                 root,
                 pass1_mode == Pass1FastMode::Verify,
             );
+            SyntacticScopeCache::drain_changes_coarsely(compiler);
         } else {
             let renamer = MakeDeclaredNamesUnique::builder()
                 .with_assert_on_change(self.assert_on_change)
@@ -431,11 +433,41 @@ impl Callback for PropagateConstantPropertyOverVars {
         if !t.in_global_scope() {
             return true;
         }
-        let Some((facts, suffix)) =
-            t.bundled_script_prefix(script, SnapshotUse::SyntaxAndNonParamNames)
-        else {
+        let Some(record) = t.bundled_script(script, SnapshotUse::SyntaxAndNonParamNames) else {
             return true;
         };
+        // All NAMEs of a script with a table are in the global scope except the parameters, which
+        // are not constant unless pass 1 marked them. `visit` decides by the name alone, for the
+        // generated statements as well (`Pass1DirectWalker::walk_script_with_table`).
+        if let Some(names) = ScriptNames::of(t, script, record.data) {
+            let mut constants = false;
+            for (_, nodes) in names.references() {
+                for n in nodes {
+                    self.visit(t, n, None);
+                    if !n.get_boolean_prop(t, Prop::IS_CONSTANT_NAME) {
+                        break;
+                    }
+                    constants = true;
+                }
+            }
+            if !constants && let Some(first) = record.generated {
+                let mut window = first;
+                while let Some(child) = window.get_first_child(t) {
+                    window = child;
+                }
+                self.visit(t, window, None);
+                constants = window.get_boolean_prop(t, Prop::IS_CONSTANT_NAME);
+            }
+            let first = if constants {
+                record.generated.or(record.rest)
+            } else {
+                record.rest
+            };
+            t.traverse_script_suffix(script, parent, first, self);
+            return false;
+        }
+        let facts = record.data;
+        let suffix = record.generated.or(record.rest);
         if !facts.normalize_clean {
             return true;
         }
@@ -2400,13 +2432,7 @@ impl<'a> Pass2LocalWalker<'a> {
                 }
                 return Ok(());
             }
-            Token::WITH
-            | Token::DESTRUCTURING_LHS
-            | Token::ARRAY_PATTERN
-            | Token::OBJECT_PATTERN
-            | Token::IMPORT
-            | Token::EXPORT
-            | Token::MODULE_BODY => return Err(()),
+            Token::WITH | Token::IMPORT | Token::EXPORT | Token::MODULE_BODY => return Err(()),
             Token::CLASS => return self.walk_class(n),
             Token::CLASS_MEMBERS => return self.walk_class_members(n),
             Token::CALL => {
@@ -2458,13 +2484,13 @@ impl<'a> Pass2LocalWalker<'a> {
         let body = args.get_next(self.ast).unwrap();
         let mut slots: LookupMap<JsString, LocalDeclSlot> = LookupMap::default();
         let mut mask = self.current_const_mask();
-        let mut param = args.get_first_child(self.ast);
-        while let Some(p) = param {
-            if !p.is_name(self.ast) {
-                return Err(());
-            }
+        let mut supported = true;
+        NodeUtil::visit_lhs_nodes_in_node_readonly(self.ast, args, &mut |p| {
+            let decl_parent = p.get_parent(self.ast).unwrap();
             let name = p.get_string_ref(self.ast);
-            if *name != "arguments" && !slots.contains_key(name) {
+            if !p.is_name(self.ast) || (*name == "arguments" && decl_parent != args) {
+                supported = false;
+            } else if *name != "arguments" && !slots.contains_key(name) {
                 let is_const = compute_decl_is_const(self.ast, p, args);
                 if is_const {
                     mask |= 1u64 << (name.hash_code() & 63);
@@ -2473,13 +2499,15 @@ impl<'a> Pass2LocalWalker<'a> {
                     name.clone(),
                     LocalDeclSlot {
                         name_node: p,
-                        decl_parent: args,
+                        decl_parent,
                         is_param: true,
                         is_const,
                     },
                 );
             }
-            param = p.get_next(self.ast);
+        });
+        if !supported {
+            return Err(());
         }
         if !fn_name.get_string_ref(self.ast).is_empty()
             && NodeUtil::is_function_expression(self.ast, n)
@@ -2725,13 +2753,7 @@ impl<'a> Pass2LocalWalker<'a> {
                 }
                 return Ok(());
             }
-            Token::WITH
-            | Token::DESTRUCTURING_LHS
-            | Token::ARRAY_PATTERN
-            | Token::OBJECT_PATTERN
-            | Token::IMPORT
-            | Token::EXPORT
-            | Token::MODULE_BODY => return Err(()),
+            Token::WITH | Token::IMPORT | Token::EXPORT | Token::MODULE_BODY => return Err(()),
             Token::CLASS => return self.walk_class(n),
             Token::CLASS_MEMBERS => return self.walk_class_members(n),
             Token::CALL => {
@@ -2797,7 +2819,18 @@ fn scan_pass2_scope_decls(
                 let mut child = n.get_first_child(ast);
                 while let Some(c) = child {
                     if !c.is_name(ast) {
-                        return Err(());
+                        declare_pass2_pattern_vars(
+                            ast,
+                            c,
+                            n,
+                            is_function_block,
+                            parent_fn_slots,
+                            slots,
+                            outer_vars.as_deref_mut(),
+                            const_mask,
+                        )?;
+                        child = c.get_next(ast);
+                        continue;
                     }
                     declare_pass2_var(
                         ast,
@@ -2821,7 +2854,18 @@ fn scan_pass2_scope_decls(
                 let mut child = n.get_first_child(ast);
                 while let Some(c) = child {
                     if !c.is_name(ast) {
-                        return Err(());
+                        declare_pass2_pattern_vars(
+                            ast,
+                            c,
+                            n,
+                            is_function_block,
+                            parent_fn_slots,
+                            slots,
+                            outer_vars.as_deref_mut(),
+                            const_mask,
+                        )?;
+                        child = c.get_next(ast);
+                        continue;
                     }
                     declare_pass2_var(
                         ast,
@@ -2900,7 +2944,16 @@ fn scan_pass2_scope_decls(
                         detached_vars,
                     )?;
                 } else if !catch_var.is_empty(ast) {
-                    return Err(());
+                    declare_pass2_pattern_vars(
+                        ast,
+                        n,
+                        n,
+                        is_function_block,
+                        parent_fn_slots,
+                        slots,
+                        outer_vars.as_deref_mut(),
+                        const_mask,
+                    )?;
                 }
             }
             let block = n.get_second_child(ast).unwrap();
@@ -2952,6 +3005,54 @@ fn scan_pass2_scope_decls(
         }
     }
     Ok(())
+}
+
+/// Declares the names of a destructuring pattern: those that `lhs`, a DESTRUCTURING_LHS or CATCH of
+/// the declaration `declaration`, assigns. A name that is declared already keeps its declaration, as
+/// `DuplicateDeclarationHandler` does nothing for a name in a pattern.
+#[allow(clippy::too_many_arguments)]
+fn declare_pass2_pattern_vars(
+    ast: &Ast,
+    lhs: NodeId,
+    declaration: NodeId,
+    is_function_block: bool,
+    parent_fn_slots: Option<&LookupMap<JsString, LocalDeclSlot>>,
+    slots: &mut LookupMap<JsString, LocalDeclSlot>,
+    mut outer_vars: Option<&mut LookupMap<JsString, bool>>,
+    const_mask: &mut u64,
+) -> Result<(), ()> {
+    let mut result = Ok(());
+    NodeUtil::visit_lhs_nodes_in_node_readonly(ast, lhs, &mut |name_node| {
+        if !name_node.is_name(ast) || name_node.get_string_ref(ast) == "arguments" {
+            result = Err(());
+            return;
+        }
+        let name = name_node.get_string_ref(ast);
+        let is_shadowed_param = is_function_block
+            && parent_fn_slots
+                .and_then(|slots| slots.get(name))
+                .is_some_and(|slot| slot.is_param);
+        if is_shadowed_param || slots.contains_key(name) {
+            return;
+        }
+        let is_const = compute_decl_is_const(ast, name_node, declaration);
+        if is_const {
+            *const_mask |= 1u64 << (name.hash_code() & 63);
+        }
+        if let Some(outer_vars) = outer_vars.as_deref_mut() {
+            outer_vars.insert(name.clone(), is_const);
+        }
+        slots.insert(
+            name.clone(),
+            LocalDeclSlot {
+                name_node,
+                decl_parent: name_node.get_parent(ast).unwrap(),
+                is_param: false,
+                is_const,
+            },
+        );
+    });
+    result
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3101,7 +3202,7 @@ struct Pass1UnitPlan {
     const_marks: Vec<NodeId>,
     structural_ops: Vec<Pass1StructuralOp>,
     had_direct_walk: bool,
-    has_separator_name: bool,
+    has_numbered_name: bool,
 }
 
 struct IifePass1Header {
@@ -3112,7 +3213,7 @@ struct IifePass1Header {
     needs_move_named_fns: bool,
     fn_decls: Vec<JsString>,
     body_decls: Vec<JsString>,
-    has_separator_name: bool,
+    has_numbered_name: bool,
     /// Visible local names inside `iife_body`: `0..fn_decls.len()` are `fn_scope`,
     /// `fn_decls.len()..` are `body_scope` (which shadows non-param `fn_name`).
     name_to_iife_slot: LookupMap<JsString, u32>,
@@ -3506,6 +3607,20 @@ impl<'a> Pass1DirectWalker<'a> {
         self.current_script = Some(script);
         self.current_change_scope = Some(script);
 
+        if !self.may_contain_synthetic_blocks
+            && self.renamer.can_fast_path_plain_extern_stub_params()
+            && let Some(record) = compiler.parsed_script_record_with_generated::<BundledScript>(
+                script,
+                SnapshotUse::SyntaxAndNames,
+            )
+            && let Some(names) = ScriptNames::of(compiler, script, record.data)
+        {
+            self.walk_script_with_table(compiler, script, names, record.generated, record.rest);
+            self.current_script = prev_script;
+            self.current_change_scope = prev_change;
+            return;
+        }
+
         // Fast-path unchanged `normalize_clean` bundled extern prefixes, matching
         // `NormalizeStatements::should_traverse_script`.
         if !self.may_contain_synthetic_blocks
@@ -3532,13 +3647,73 @@ impl<'a> Pass1DirectWalker<'a> {
         self.current_change_scope = prev_change;
     }
 
-    fn walk_bundled_extern_script(
+    /// Rust-only (performance divergence): Java walks the bundled externs. Of an unchanged script
+    /// with a `NodeTable`, this pass only marks the NAMEs that are constant by convention, which
+    /// depends on the name alone, and renames the parameters, each declared once by its own
+    /// function and referenced by nothing. The table lists both. The statements that
+    /// DeclaredGlobalExternsOnWindow appended are assignments and property reads of `window` and
+    /// of names that the script uses too, so they need a walk only if one of these is constant.
+    fn walk_script_with_table(
         &mut self,
         compiler: &mut AbstractCompiler,
         script: NodeId,
-        facts: &'static BundledScript,
-        suffix: Option<NodeId>,
+        names: ScriptNames,
+        generated: Option<NodeId>,
+        rest: Option<NodeId>,
     ) {
+        let rest = self.normalize_new_statements(compiler, script, rest);
+        let mut generated_constants = false;
+        if self.annotate_by_convention {
+            for (name, nodes) in names.references() {
+                if compiler.get_coding_convention().is_constant(name) {
+                    generated_constants = true;
+                    for n in nodes {
+                        self.norm.annotate_constants_by_convention(compiler, n);
+                    }
+                }
+            }
+            generated_constants |= generated.is_some()
+                && compiler
+                    .get_coding_convention()
+                    .is_constant(&JsString::from("window"));
+        }
+        let renamed_may_be_constant = !compiler
+            .get_coding_convention()
+            .numbered_names_are_not_constant();
+        let mut renamed = 0;
+        for (param, index) in names.params() {
+            let new_name = self
+                .renamer
+                .allocate_extern_param_name(param.get_string_ref(compiler), index);
+            let is_new = new_name.is_some();
+            if let Some(new_name) = new_name {
+                param.set_string(compiler, new_name);
+                renamed += 1;
+            }
+            if self.annotate_by_convention && (!is_new || renamed_may_be_constant) {
+                self.norm.annotate_constants_by_convention(compiler, param);
+            }
+        }
+        compiler.report_changes_to_change_scope(script, renamed);
+        let mut next = if generated_constants {
+            generated.or(rest)
+        } else {
+            rest
+        };
+        while let Some(statement) = next {
+            next = statement.get_next(compiler);
+            self.walk_node(compiler, statement, Some(script));
+        }
+    }
+
+    /// Does the statement normalizations of a script whose statements before `suffix` need none,
+    /// and returns the first statement after those.
+    fn normalize_new_statements(
+        &mut self,
+        compiler: &mut AbstractCompiler,
+        script: NodeId,
+        suffix: Option<NodeId>,
+    ) -> Option<NodeId> {
         let mut suffix_after = suffix;
         if let Some(first_suffix) = suffix {
             let mut needs_script_norm = false;
@@ -3569,6 +3744,17 @@ impl<'a> Pass1DirectWalker<'a> {
                 };
             }
         }
+        suffix_after
+    }
+
+    fn walk_bundled_extern_script(
+        &mut self,
+        compiler: &mut AbstractCompiler,
+        script: NodeId,
+        facts: &'static BundledScript,
+        suffix: Option<NodeId>,
+    ) {
+        let suffix_after = self.normalize_new_statements(compiler, script, suffix);
 
         let mut child = script.get_first_child(compiler);
         for &record in facts.declarations {
@@ -4331,18 +4517,18 @@ fn build_iife_pass1_header(
         None,
     );
 
-    let mut has_separator_name = false;
+    let mut has_numbered_name = false;
     let mut name_to_iife_slot = LookupMap::with_capacity(fn_decls.len() + body_decls.len());
     for (idx, name) in fn_decls.iter().enumerate() {
-        if contains_jscomp_separator(name) {
-            has_separator_name = true;
+        if is_numbered_name(name) {
+            has_numbered_name = true;
         }
         name_to_iife_slot.insert(name.clone(), idx as u32);
     }
     let fn_len = fn_decls.len();
     for (idx, name) in body_decls.iter().enumerate() {
-        if contains_jscomp_separator(name) {
-            has_separator_name = true;
+        if is_numbered_name(name) {
+            has_numbered_name = true;
         }
         name_to_iife_slot.insert(name.clone(), (fn_len + idx) as u32);
     }
@@ -4381,7 +4567,7 @@ fn build_iife_pass1_header(
             needs_move_named_fns,
             fn_decls,
             body_decls,
-            has_separator_name,
+            has_numbered_name,
             name_to_iife_slot,
             last_unit_idx: 0,
         },
@@ -4456,8 +4642,8 @@ impl<'a> Pass1PreScanner<'a> {
             decl_len,
         });
         for name in decls {
-            if contains_jscomp_separator(name) {
-                self.plan.has_separator_name = true;
+            if is_numbered_name(name) {
+                self.plan.has_numbered_name = true;
             }
             let slot_id = self.plan.decls.len() as u32;
             self.plan.decls.push(name.clone());
@@ -4495,8 +4681,8 @@ impl<'a> Pass1PreScanner<'a> {
                 .events
                 .push(Pass1PlanEvent::DirectWalkStmt { stmt, parent });
             self.plan.had_direct_walk = true;
-            if !self.plan.has_separator_name && subtree_contains_jscomp_separator(self.ast, stmt) {
-                self.plan.has_separator_name = true;
+            if !self.plan.has_numbered_name && subtree_has_numbered_name(self.ast, stmt) {
+                self.plan.has_numbered_name = true;
             }
         }
     }
@@ -5143,7 +5329,7 @@ impl Normalize {
         // 3. Gate parallel pre-scan strictly on user-code size so small jobs stay serial on the
         // scope-free direct walker with zero thread spawns or intermediate plan allocations.
         let work_chars = root_source_chars(&compiler.ast, root);
-        if work_chars < 1_000_000 {
+        if work_chars < crate::parallel_parse::LONG_PASS_MIN_CHARS {
             let mut walker = Pass1DirectWalker::new(
                 &norm,
                 &mut renamer,
@@ -5223,7 +5409,8 @@ impl Normalize {
             }
         }
 
-        let threads = parallel_thread_count_for_chars(units.len(), 2, work_chars, 500_000, 8);
+        let threads =
+            crate::parallel_parse::parallel_thread_count_for_long_pass(units.len(), 2, work_chars);
         if threads < 2 || units.len() < 2 {
             let mut walker = Pass1DirectWalker::new(
                 &norm,
@@ -5434,15 +5621,15 @@ impl Normalize {
                         &units,
                         threads,
                     );
-                    let can_fast_alloc = !sim_renamer.has_separator_name()
-                        && !headers.iter().any(|h| h.has_separator_name)
+                    let can_fast_alloc = !sim_renamer.has_numbered_name()
+                        && !headers.iter().any(|h| h.has_numbered_name)
                         && !units
                             .iter()
                             .any(|u| matches!(u, Pass1WorkUnit::DirectScript { .. }))
                         && !plans
                             .iter()
                             .flatten()
-                            .any(|p| p.had_direct_walk || p.has_separator_name);
+                            .any(|p| p.had_direct_walk || p.has_numbered_name);
                     if can_fast_alloc {
                         let (iife_allocs, unit_slot_offsets, all_local_slots, gen_strings) =
                             allocate_pass1_names_no_sep(
@@ -5838,8 +6025,8 @@ fn run_pass1_prescan_workers(
                         .events
                         .push(Pass1PlanEvent::DirectWalkStmt { stmt: node, parent });
                     scanner.plan.had_direct_walk = true;
-                    if subtree_contains_jscomp_separator(ast, node) {
-                        scanner.plan.has_separator_name = true;
+                    if subtree_has_numbered_name(ast, node) {
+                        scanner.plan.has_numbered_name = true;
                     }
                 }
                 Some(scanner.plan)
@@ -6076,15 +6263,15 @@ fn apply_pass1_structural_ops(
     }
 }
 
-fn subtree_contains_jscomp_separator(ast: &Ast, n: NodeId) -> bool {
+fn subtree_has_numbered_name(ast: &Ast, n: NodeId) -> bool {
     if matches!(n.get_token(ast), Token::NAME | Token::IMPORT_STAR)
-        && contains_jscomp_separator(n.get_string_ref(ast))
+        && is_numbered_name(n.get_string_ref(ast))
     {
         return true;
     }
     let mut child = n.get_first_child(ast);
     while let Some(c) = child {
-        if subtree_contains_jscomp_separator(ast, c) {
+        if subtree_has_numbered_name(ast, c) {
             return true;
         }
         child = c.get_next(ast);
@@ -6093,7 +6280,8 @@ fn subtree_contains_jscomp_separator(ast: &Ast, n: NodeId) -> bool {
 }
 
 /// Rust-only (performance divergence): two-phase counter assignment + parallel `<name>$jscomp$<id>`
-/// formatting/interning when NO reserved or declared name in the compilation contains `"$jscomp$"`.
+/// formatting/interning when NO reserved or declared name in the compilation is an
+/// `is_numbered_name`.
 /// Phase 1 assigns exact pre-order counters without bloating `FlatContextualRenamer::name_usage`
 /// with generated strings (interleaving any rare non-IIFE `DirectWalkStmt` at its exact position);
 /// Phase 2 formats and interns the unique strings across worker threads.
@@ -6376,12 +6564,12 @@ fn replay_pass1_plans(
     mut plans: Vec<Option<Pass1UnitPlan>>,
     threads: usize,
 ) {
-    let can_fast_alloc = !renamer.has_separator_name()
-        && !headers.iter().any(|h| h.has_separator_name)
+    let can_fast_alloc = !renamer.has_numbered_name()
+        && !headers.iter().any(|h| h.has_numbered_name)
         && !units
             .iter()
             .any(|u| matches!(u, Pass1WorkUnit::DirectScript { .. }))
-        && !plans.iter().flatten().any(|p| p.has_separator_name)
+        && !plans.iter().flatten().any(|p| p.has_numbered_name)
         && !units.iter().enumerate().any(|(u_idx, u)| {
             matches!(u, Pass1WorkUnit::IifeBodySlice { .. })
                 && plans[u_idx].as_ref().is_some_and(|p| p.had_direct_walk)

@@ -22,11 +22,42 @@ use crate::{check_state, js_string::JsString};
 use std::{
     fmt,
     hash::{Hash, Hasher},
+    panic::RefUnwindSafe,
     sync::{Arc, OnceLock, atomic::Ordering},
 };
 
 #[derive(Clone)]
 pub struct Color(Arc<ColorValue>);
+
+/// Rust-only (performance divergence): where the own property names of a color come from when they
+/// are not collected yet (`Color::single_with_lazy_own_properties`). Java collects them for every
+/// color; most colors, those of the externs above all, are never asked for them. `index` tells the
+/// colors of one source apart. The answers may not change while the source lives.
+pub trait OwnPropertySource: Send + Sync + RefUnwindSafe {
+    /// The names, in Java's order.
+    fn own_properties(&self, index: (u32, u32)) -> IndexSet<JsString>;
+    /// Whether `own_properties(index)` contains `name`.
+    fn has_own_property(&self, index: (u32, u32), name: &JsString) -> bool;
+    /// Calls `visit` for the names of `own_properties(index)` that `wanted` accepts, in any order
+    /// and maybe more than once. `wanted` may see names that are not among them.
+    fn visit_own_properties(
+        &self,
+        index: (u32, u32),
+        wanted: &dyn Fn(&JsString) -> bool,
+        visit: &mut dyn FnMut(&JsString),
+    );
+}
+
+enum OwnProperties {
+    Known(IndexSet<JsString>),
+    Lazy {
+        names: OnceLock<IndexSet<JsString>>,
+        source: Arc<dyn OwnPropertySource>,
+        index: (u32, u32),
+    },
+    /// Those of the union's elements, in their order.
+    OfElements(OnceLock<IndexSet<JsString>>),
+}
 
 struct ColorValue {
     id: ColorId,
@@ -35,7 +66,7 @@ struct ColorValue {
     invalidating: bool,
     properties_keep_original_name: bool,
     constructor: bool,
-    own_properties: IndexSet<JsString>,
+    own_properties: OwnProperties,
     box_id: Option<ColorId>,
     closure_assert: bool,
     union_elements: IndexSet<Color>,
@@ -43,6 +74,15 @@ struct ColorValue {
     // Not in Java (AutoValue recomputes hashCode, but String caches its own hash): the value is
     // immutable, so its hash is computed once.
     hash_code: OnceLock<i32>,
+}
+
+/// Rust-only: the flags of `Color::single_with_lazy_own_properties`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SingleColorFlags {
+    pub invalidating: bool,
+    pub properties_keep_original_name: bool,
+    pub constructor: bool,
+    pub closure_assert: bool,
 }
 
 impl Color {
@@ -72,7 +112,66 @@ impl Color {
     }
     // port: Color#getOwnProperties
     pub fn get_own_properties(&self) -> &IndexSet<JsString> {
-        &self.0.own_properties
+        match &self.0.own_properties {
+            OwnProperties::Known(names) => names,
+            OwnProperties::Lazy {
+                names,
+                source,
+                index,
+            } => names.get_or_init(|| source.own_properties(*index)),
+            OwnProperties::OfElements(names) => names.get_or_init(|| {
+                let mut names = IndexSet::default();
+                for element in &self.0.union_elements {
+                    names.extend(element.get_own_properties().iter().cloned());
+                }
+                names
+            }),
+        }
+    }
+    /// Rust-only (performance divergence): `get_own_properties().contains(name)` without
+    /// collecting the names.
+    pub fn has_own_property(&self, name: &JsString) -> bool {
+        match &self.0.own_properties {
+            OwnProperties::Known(names) => names.contains(name),
+            OwnProperties::Lazy {
+                names,
+                source,
+                index,
+            } => match names.get() {
+                Some(names) => names.contains(name),
+                None => source.has_own_property(*index, name),
+            },
+            OwnProperties::OfElements(names) => match names.get() {
+                Some(names) => names.contains(name),
+                None => self
+                    .0
+                    .union_elements
+                    .iter()
+                    .any(|element| element.has_own_property(name)),
+            },
+        }
+    }
+    /// Rust-only (performance divergence): calls `visit` for the own properties that `wanted`
+    /// accepts, in any order and maybe more than once, without collecting the names.
+    pub fn visit_own_properties(
+        &self,
+        wanted: &dyn Fn(&JsString) -> bool,
+        visit: &mut dyn FnMut(&JsString),
+    ) {
+        match &self.0.own_properties {
+            OwnProperties::Lazy {
+                names,
+                source,
+                index,
+            } if names.get().is_none() => source.visit_own_properties(*index, wanted, visit),
+            _ => {
+                for name in self.get_own_properties() {
+                    if wanted(name) {
+                        visit(name);
+                    }
+                }
+            }
+        }
     }
     // port: Color#getBoxId
     pub fn get_box_id(&self) -> Option<ColorId> {
@@ -116,15 +215,8 @@ impl Color {
             1 => return elements.first().unwrap().clone(),
             _ => {}
         }
-        let mut instance_colors = IndexSet::<_>::default();
-        let mut prototypes = IndexSet::<_>::default();
         let mut new_elements =
             IndexSet::with_capacity_and_hasher(elements.len(), Default::default());
-        let mut own_properties = IndexSet::<_>::default();
-        let mut is_closure_assert = true;
-        let mut is_constructor = true;
-        let mut is_invalidating = false;
-        let mut properties_keep_original_name = false;
         for element in elements {
             if element.is_union() {
                 for nested_element in element.get_union_elements() {
@@ -133,26 +225,10 @@ impl Color {
             } else {
                 new_elements.insert(element.clone());
             }
-            instance_colors.extend(element.get_instance_colors().iter().cloned());
-            is_closure_assert &= element.is_closure_assert();
-            is_constructor &= element.is_constructor();
-            is_invalidating |= element.is_invalidating();
-            own_properties.extend(element.get_own_properties().iter().cloned());
-            properties_keep_original_name |= element.get_properties_keep_original_name();
-            prototypes.extend(element.get_prototypes().iter().cloned());
         }
-        let union_id = ColorId::union_from_iter(new_elements.iter().map(Color::get_id));
-        Builder::new()
-            .set_closure_assert(is_closure_assert)
-            .set_constructor(is_constructor)
-            .set_id(union_id)
-            .set_instance_colors(instance_colors)
-            .set_invalidating(is_invalidating)
-            .set_own_properties(own_properties)
-            .set_properties_keep_original_name(properties_keep_original_name)
-            .set_prototypes(prototypes)
-            .set_union_elements(new_elements)
-            .build_union()
+        // The rest of a union (its properties, prototypes, instance colors and flags) is that of
+        // its elements together, so a nested union and its elements contribute the same.
+        Self::create_union_owned_flat(new_elements)
     }
 
     /// Rust-only (performance divergence): `create_union` when the caller already built an owned
@@ -167,7 +243,6 @@ impl Color {
         }
         let mut instance_colors = IndexSet::<_>::default();
         let mut prototypes = IndexSet::<_>::default();
-        let mut own_properties = IndexSet::<_>::default();
         let mut is_closure_assert = true;
         let mut is_constructor = true;
         let mut is_invalidating = false;
@@ -178,22 +253,55 @@ impl Color {
             is_closure_assert &= element.is_closure_assert();
             is_constructor &= element.is_constructor();
             is_invalidating |= element.is_invalidating();
-            own_properties.extend(element.get_own_properties().iter().cloned());
             properties_keep_original_name |= element.get_properties_keep_original_name();
             prototypes.extend(element.get_prototypes().iter().cloned());
         }
         let union_id = ColorId::union_from_iter(elements.iter().map(Color::get_id));
-        Builder::new()
-            .set_closure_assert(is_closure_assert)
-            .set_constructor(is_constructor)
-            .set_id(union_id)
-            .set_instance_colors(instance_colors)
-            .set_invalidating(is_invalidating)
-            .set_own_properties(own_properties)
-            .set_properties_keep_original_name(properties_keep_original_name)
-            .set_prototypes(prototypes)
-            .set_union_elements(elements)
-            .build_union()
+        Color(Arc::new(ColorValue {
+            id: union_id,
+            prototypes,
+            instance_colors,
+            invalidating: is_invalidating,
+            properties_keep_original_name,
+            constructor: is_constructor,
+            own_properties: OwnProperties::OfElements(OnceLock::new()),
+            box_id: None,
+            closure_assert: is_closure_assert,
+            union_elements: elements,
+            subtract_null_or_void: OnceLock::new(),
+            hash_code: OnceLock::new(),
+        }))
+    }
+
+    /// Rust-only (performance divergence): `singleBuilder()...build()` for a color that is not
+    /// axiomatic, whose own properties `source` tells when something asks for them.
+    pub fn single_with_lazy_own_properties(
+        id: ColorId,
+        prototypes: IndexSet<Color>,
+        instance_colors: IndexSet<Color>,
+        flags: SingleColorFlags,
+        source: Arc<dyn OwnPropertySource>,
+        index: (u32, u32),
+    ) -> Color {
+        debug_assert!(!standard_colors::AXIOMATIC_COLORS.contains_key(&id));
+        Color(Arc::new(ColorValue {
+            id,
+            prototypes,
+            instance_colors,
+            invalidating: flags.invalidating,
+            properties_keep_original_name: flags.properties_keep_original_name,
+            constructor: flags.constructor,
+            own_properties: OwnProperties::Lazy {
+                names: OnceLock::new(),
+                source,
+                index,
+            },
+            box_id: None,
+            closure_assert: flags.closure_assert,
+            union_elements: IndexSet::default(),
+            subtract_null_or_void: OnceLock::new(),
+            hash_code: OnceLock::new(),
+        }))
     }
 
     // port: Color#isPrimitive
@@ -285,17 +393,19 @@ impl PartialEq for Color {
                 && self.0.invalidating == other.0.invalidating
                 && self.0.properties_keep_original_name == other.0.properties_keep_original_name
                 && self.0.constructor == other.0.constructor
-                && self.0.own_properties == other.0.own_properties
                 && self.0.box_id == other.0.box_id
                 && self.0.closure_assert == other.0.closure_assert
-                && self.0.union_elements == other.0.union_elements)
+                && self.0.union_elements == other.0.union_elements
+                && self.get_own_properties() == other.get_own_properties())
     }
 }
 impl Eq for Color {}
 impl Hash for Color {
-    // port: AutoValue_Color#hashCode
+    /// Rust-only (performance divergence): Java hashes every field, recursively (`hash_code`).
+    /// Equal colors have equal ids, and the order of the sets and maps keyed by colors is their
+    /// insertion order, so the id will do.
     fn hash<H: Hasher>(&self, state: &mut H) {
-        self.hash_code().hash(state);
+        self.0.id.hash(state);
     }
 }
 
@@ -414,7 +524,7 @@ impl Builder {
         self
     }
     // port: AutoValue_Color.Builder#setUnionElements
-    pub(crate) fn set_union_elements(mut self, x: IndexSet<Color>) -> Self {
+    fn set_union_elements(mut self, x: IndexSet<Color>) -> Self {
         self.union_elements = Some(x);
         self
     }
@@ -468,7 +578,7 @@ impl Builder {
             invalidating: self.invalidating.unwrap(),
             properties_keep_original_name: self.properties_keep_original_name.unwrap(),
             constructor: self.constructor.unwrap(),
-            own_properties: self.own_properties.unwrap(),
+            own_properties: OwnProperties::Known(self.own_properties.unwrap()),
             box_id: self.box_id,
             closure_assert: self.closure_assert.unwrap(),
             union_elements: self.union_elements.unwrap(),
@@ -486,13 +596,6 @@ impl Builder {
             "%s",
             result
         );
-        result
-    }
-    // port: Color.Builder#buildUnion
-    fn build_union(self) -> Color {
-        let result = self.build_internal();
-        check_state!(result.get_union_elements().len() > 1, "%s", result);
-        check_state!(result.get_box_id().is_none(), "%s", result);
         result
     }
     // port: Color.Builder#buildAxiomatic

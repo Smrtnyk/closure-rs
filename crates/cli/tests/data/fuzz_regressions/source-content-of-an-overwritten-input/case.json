@@ -1,0 +1,18 @@
+{
+ "argv": [
+  "--js",
+  "a.js",
+  "-O",
+  "SIMPLE",
+  "--js_output_file",
+  "./a.js",
+  "--create_source_map",
+  "out/a.js.map",
+  "--source_map_include_content"
+ ],
+ "origin": "The output file is the input under another name; sourcesContent is the text read before the output is written (review of the performance work of 20261216.1.0, wrong in earlier releases)",
+ "exit_code": 0,
+ "outputs": [
+  "out/a.js.map"
+ ]
+}

@@ -128,6 +128,11 @@ pub struct Writer {
     /// out property was referred to elsewhere.
     synthetic: Option<SyntheticNorm>,
     bad_reference: bool,
+    /// The first left out type and their number (`resolution`): later types are numbered as if
+    /// they were not there, and a reference to one is a bad reference.
+    left_out_types: (u32, u32),
+    /// Whether memos of pure computations are written.
+    memos: bool,
 }
 
 /// What `Writer` leaves out and renumbers for `SyntheticEntries`.
@@ -170,7 +175,53 @@ impl Writer {
             type_hashes: IndexMap::default(),
             synthetic: None,
             bad_reference: false,
+            left_out_types: (u32::MAX, 0),
+            memos: true,
         }
+    }
+
+    /// A writer that leaves out memos of pure computations.
+    pub(super) fn without_memos() -> Self {
+        Self {
+            memos: false,
+            ..Self::new()
+        }
+    }
+
+    /// Leaves out the `count` types from `start`.
+    pub fn set_type_norm(&mut self, start: u32, count: u32) {
+        self.left_out_types = (start, count);
+    }
+
+    /// Numbers the properties as if the synthetic externs' were not there.
+    pub(super) fn set_synthetic_props(&mut self, (start, count): (u32, u32)) {
+        self.synthetic = Some(SyntheticNorm {
+            props_start: start,
+            props_count: count,
+            names: IndexSet::default(),
+            global_this: TypeId(u32::MAX),
+        });
+    }
+
+    /// Whether something left out was referred to.
+    pub fn bad_reference(&self) -> bool {
+        self.bad_reference
+    }
+
+    /// Makes a template map both sides have a shared value seen before.
+    pub(super) fn prime_template_map(&mut self, map: &Arc<TemplateTypeMap>) {
+        self.shared_end(Shared::TemplateMap, ptr(map));
+    }
+
+    fn type_number(&mut self, t: TypeId) -> u32 {
+        let (start, count) = self.left_out_types;
+        if t.0 < start {
+            return t.0;
+        }
+        if t.0 < start + count {
+            self.bad_reference = true;
+        }
+        t.0 - count
     }
 
     /// A writer that also remembers where each labelled part starts (for reports of a difference).
@@ -276,8 +327,9 @@ impl Writer {
 
     #[inline]
     pub fn ty(&mut self, t: TypeId) {
-        self.i(i64::from(t.0) - i64::from(self.last_type));
-        self.last_type = t.0;
+        let id = self.type_number(t);
+        self.i(i64::from(id) - i64::from(self.last_type));
+        self.last_type = id;
     }
 
     #[inline]
@@ -285,9 +337,10 @@ impl Writer {
         match t {
             None => self.u(0),
             Some(t) => {
-                let delta = i64::from(t.0) - i64::from(self.last_type);
+                let id = self.type_number(t);
+                let delta = i64::from(id) - i64::from(self.last_type);
                 self.u((((delta << 1) ^ (delta >> 63)) as u64) + 1);
-                self.last_type = t.0;
+                self.last_type = id;
             }
         }
     }
@@ -443,6 +496,8 @@ pub struct Reader<'a> {
     type_hashes: Vec<i32>,
     /// Restoring with synthetic externs: property ids from here on are moved up by this much.
     prop_shift: Option<(u32, u32)>,
+    /// Type ids from here on are moved up by this much (see `Writer::set_type_norm`).
+    type_shift: (u32, u32),
 }
 
 impl<'a> Reader<'a> {
@@ -474,6 +529,7 @@ impl<'a> Reader<'a> {
             last_prop: 0,
             type_hashes: Vec::new(),
             prop_shift: None,
+            type_shift: (u32::MAX, 0),
         };
         let count = r.u() as usize;
         r.strings.reserve(count);
@@ -525,6 +581,27 @@ impl<'a> Reader<'a> {
 
     pub fn at_end(&self) -> bool {
         self.pos == self.bytes.len()
+    }
+
+    /// Moves the types from `start` up by `count`.
+    pub fn set_type_shift(&mut self, start: u32, count: u32) {
+        self.type_shift = (start, count);
+    }
+
+    /// Moves the properties from `start` up by `count`.
+    pub(super) fn set_prop_shift(&mut self, shift: (u32, u32)) {
+        self.prop_shift = Some(shift);
+    }
+
+    /// See `Writer::prime_template_map`.
+    pub(super) fn prime_template_map(&mut self, map: &Arc<TemplateTypeMap>) {
+        self.template_maps.push(map.clone());
+    }
+
+    #[inline]
+    fn shifted_type(&self, t: u32) -> TypeId {
+        let (start, count) = self.type_shift;
+        TypeId(if t < start { t } else { t + count })
     }
 
     #[inline]
@@ -605,7 +682,7 @@ impl<'a> Reader<'a> {
     pub fn ty(&mut self) -> TypeId {
         let t = (i64::from(self.last_type) + self.i()) as u32;
         self.last_type = t;
-        TypeId(t)
+        self.shifted_type(t)
     }
 
     #[inline]
@@ -617,7 +694,7 @@ impl<'a> Reader<'a> {
                 let delta = ((v >> 1) as i64) ^ -((v & 1) as i64);
                 let t = (i64::from(self.last_type) + delta) as u32;
                 self.last_type = t;
-                Some(TypeId(t))
+                Some(self.shifted_type(t))
             }
         }
     }
@@ -679,6 +756,66 @@ pub trait SnapshotEnv {
     fn read_validator(&mut self, r: &mut Reader<'_>) -> TypeValidator;
 }
 
+/// The environment of types that refer to none of the compiler's objects.
+pub(super) struct NoEnv;
+
+impl SnapshotEnv for NoEnv {
+    fn write_node(&mut self, _: &mut Writer, _: NodeId) -> SnapshotResult<()> {
+        unsupported("a node")
+    }
+    fn read_node(&mut self, _: &mut Reader<'_>) -> NodeId {
+        unreachable!("a node")
+    }
+    fn write_jsdoc(&mut self, _: &mut Writer, _: &Arc<JSDocInfo>) -> SnapshotResult<()> {
+        unsupported("a JSDoc")
+    }
+    fn read_jsdoc(&mut self, _: &mut Reader<'_>, _: &Ast) -> Arc<JSDocInfo> {
+        unreachable!("a JSDoc")
+    }
+    fn write_scope(&mut self, _: &mut Writer, _: &Arc<dyn StaticTypedScope>) -> SnapshotResult<()> {
+        unsupported("a scope")
+    }
+    fn read_scope(&mut self, _: &mut Reader<'_>) -> Arc<dyn StaticTypedScope> {
+        unreachable!("a scope")
+    }
+    fn write_validator(&mut self, _: &mut Writer, _: &TypeValidator) -> SnapshotResult<()> {
+        unsupported("a validator")
+    }
+    fn read_validator(&mut self, _: &mut Reader<'_>) -> TypeValidator {
+        unreachable!("a validator")
+    }
+}
+
+/// Writes types without the compiler's objects they refer to.
+pub(super) struct BlindEnv;
+
+impl SnapshotEnv for BlindEnv {
+    fn write_node(&mut self, _: &mut Writer, _: NodeId) -> SnapshotResult<()> {
+        Ok(())
+    }
+    fn read_node(&mut self, _: &mut Reader<'_>) -> NodeId {
+        unreachable!("a node")
+    }
+    fn write_jsdoc(&mut self, _: &mut Writer, _: &Arc<JSDocInfo>) -> SnapshotResult<()> {
+        Ok(())
+    }
+    fn read_jsdoc(&mut self, _: &mut Reader<'_>, _: &Ast) -> Arc<JSDocInfo> {
+        unreachable!("a JSDoc")
+    }
+    fn write_scope(&mut self, _: &mut Writer, _: &Arc<dyn StaticTypedScope>) -> SnapshotResult<()> {
+        Ok(())
+    }
+    fn read_scope(&mut self, _: &mut Reader<'_>) -> Arc<dyn StaticTypedScope> {
+        unreachable!("a scope")
+    }
+    fn write_validator(&mut self, _: &mut Writer, _: &TypeValidator) -> SnapshotResult<()> {
+        Ok(())
+    }
+    fn read_validator(&mut self, _: &mut Reader<'_>) -> TypeValidator {
+        unreachable!("a validator")
+    }
+}
+
 fn write_opt_node(
     w: &mut Writer,
     env: &mut dyn SnapshotEnv,
@@ -704,7 +841,7 @@ fn ptr<T: ?Sized>(arc: &Arc<T>) -> usize {
     Arc::as_ptr(arc) as *const () as usize
 }
 
-fn write_template_map(w: &mut Writer, map: &Arc<TemplateTypeMap>) {
+pub(super) fn write_template_map(w: &mut Writer, map: &Arc<TemplateTypeMap>) {
     if w.shared_begin(Shared::TemplateMap, ptr(map)) {
         let TemplateTypeMap {
             template_keys,
@@ -822,7 +959,7 @@ fn write_object(
         doc_info,
         unknown,
     } = o;
-    w.flags(&[*visited, doc_info.is_some(), *unknown]);
+    w.flags(&[*visited, doc_info.is_some(), *unknown && w.memos]);
     if let Some(doc) = doc_info {
         env.write_jsdoc(w, doc)?;
     }
@@ -900,7 +1037,7 @@ fn write_property_map(
         }
         w.shared_end(Shared::KnownSymbols, ptr(symbols));
     }
-    if !static_cache {
+    if !static_cache && w.memos {
         if let Some(cache) = cache.get() {
             if w.shared_begin(Shared::KeyCache, ptr(cache)) {
                 let guard = cache.lock().unwrap();
@@ -1674,7 +1811,9 @@ fn write_kind(w: &mut Writer, env: &mut dyn SnapshotEnv, kind: &JSTypeKind) -> S
                 w.shared_end(Shared::Alternates, ptr(alternates));
             }
             w.b(*alternates_resolved_before_build);
-            w.i(i64::from(*resolved_alternates_at_last_build));
+            if w.memos {
+                w.i(i64::from(*resolved_alternates_at_last_build));
+            }
         }
         JSTypeKind::Unknown(d) => {
             let UnknownTypeData { object, is_checked } = d;
@@ -1859,7 +1998,11 @@ fn read_kind(r: &mut Reader<'_>, env: &mut dyn SnapshotEnv, ast: &Ast, code: u64
     }
 }
 
-fn write_type(w: &mut Writer, env: &mut dyn SnapshotEnv, d: &JSTypeData) -> SnapshotResult<()> {
+pub(super) fn write_type(
+    w: &mut Writer,
+    env: &mut dyn SnapshotEnv,
+    d: &JSTypeData,
+) -> SnapshotResult<()> {
     let JSTypeData {
         resolve_result,
         template_type_map,
@@ -1870,7 +2013,7 @@ fn write_type(w: &mut Writer, env: &mut dyn SnapshotEnv, d: &JSTypeData) -> Snap
         unknown_state: _,
         kind,
     } = d;
-    let check: u64 = match template_check_result.get() {
+    let check: u64 = match template_check_result.get().filter(|_| w.memos) {
         None => 0,
         Some(false) => 1,
         Some(true) => 2,
@@ -1886,7 +2029,7 @@ fn write_type(w: &mut Writer, env: &mut dyn SnapshotEnv, d: &JSTypeData) -> Snap
     write_kind(w, env, kind)
 }
 
-fn read_type(r: &mut Reader<'_>, env: &mut dyn SnapshotEnv, ast: &Ast) -> JSTypeData {
+pub(super) fn read_type(r: &mut Reader<'_>, env: &mut dyn SnapshotEnv, ast: &Ast) -> JSTypeData {
     let packed = r.u();
     let loosen_typechecking_due_to_forward_referenced_supertype = packed & (1 << 5) != 0;
     let hash_code_in_progress = Cell::new(packed & (1 << 6) != 0);
@@ -2171,6 +2314,11 @@ pub struct SyntheticEntries {
 }
 
 impl SyntheticEntries {
+    /// The id of the first synthetic property and their number.
+    pub fn properties(&self) -> (u32, u32) {
+        (self.props_start, self.properties.len() as u32)
+    }
+
     fn norm(&self) -> SyntheticNorm {
         SyntheticNorm {
             props_start: self.props_start,
@@ -2310,6 +2458,8 @@ pub struct LookupLog {
     pub forward_declared: IndexSet<JsString>,
     /// `resolveViaClosureNamespace` while a namespace was registered.
     pub closure_namespace: IndexSet<JsString>,
+    /// The type names resolution looks up (see `resolution`).
+    pub types: super::resolution::TypeLookups,
 }
 
 impl JSTypeRegistry {
@@ -2362,6 +2512,14 @@ impl JSTypeRegistry {
             prototype_mutation_epoch: _,
             property_mutation_epoch: _,
             snapshot_lookups: _,
+            extern_watch: _,
+            noted_types: _,
+            noted_properties: _,
+            extern_changes: _,
+            extern_ids: _,
+            extern_type_names: _,
+            #[cfg(debug_assertions)]
+                structural_comparisons: _,
             i_object_index_template_key,
             i_object_element_template_key,
             iterable_value_template,
@@ -3993,6 +4151,14 @@ impl JSTypeRegistry {
             prototype_mutation_epoch: _,
             property_mutation_epoch: _,
             snapshot_lookups: _,
+            extern_watch: _,
+            noted_types: _,
+            noted_properties: _,
+            extern_changes: _,
+            extern_ids: _,
+            extern_type_names: _,
+            #[cfg(debug_assertions)]
+                structural_comparisons: _,
             i_object_index_template_key,
             i_object_element_template_key,
             iterable_value_template,

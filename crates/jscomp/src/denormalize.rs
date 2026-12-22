@@ -53,7 +53,7 @@ use closure_rhino::{
     fast_hash::{IndexSet, LookupMap, LookupSet},
     ir::IR,
     js_string::JsString,
-    node::{Ast, NodeId},
+    node::{Ast, NodeId, TokenSet},
     token::Token,
 };
 use std::sync::{Arc, LazyLock};
@@ -1227,91 +1227,31 @@ fn scan_pass1_node(
     parent: Option<NodeId>,
     out: &mut Vec<Pass1Rewrite>,
 ) {
-    let token = n.get_token(ast);
-    match token {
-        Token::CLASS => {
-            let class_name = n.get_first_child(ast).unwrap();
-            let extends_clause = class_name.get_next(ast).unwrap();
-            let body = extends_clause.get_next(ast).unwrap();
-            scan_pass1_node(
-                ast,
-                allow_logical_assign,
-                script,
-                extends_clause,
-                Some(n),
-                out,
-            );
-            scan_pass1_node(ast, allow_logical_assign, script, class_name, Some(n), out);
-            scan_pass1_node(ast, allow_logical_assign, script, body, Some(n), out);
-            return;
+    static REWRITTEN: TokenSet = TokenSet::of(&[
+        Token::EXPR_RESULT,
+        Token::VAR,
+        Token::OR,
+        Token::AND,
+        Token::COALESCE,
+        Token::ASSIGN,
+    ]);
+    if n.is_root(ast) {
+        for child in n.children(ast) {
+            scan_pass1_node(ast, allow_logical_assign, script, child, Some(n), out);
         }
-        Token::CLASS_MEMBERS => {
-            let mut child = n.get_first_child(ast);
-            while let Some(c) = child {
-                if c.is_computed_prop(ast) || c.is_computed_field_def(ast) {
-                    scan_pass1_node(
-                        ast,
-                        allow_logical_assign,
-                        script,
-                        c.get_first_child(ast).unwrap(),
-                        Some(c),
-                        out,
-                    );
-                }
-                child = c.get_next(ast);
-            }
-            let mut child = n.get_first_child(ast);
-            while let Some(c) = child {
-                match c.get_token(ast) {
-                    Token::COMPUTED_PROP => {
-                        scan_pass1_node(
-                            ast,
-                            allow_logical_assign,
-                            script,
-                            c.get_last_child(ast).unwrap(),
-                            Some(c),
-                            out,
-                        );
-                    }
-                    Token::COMPUTED_FIELD_DEF => {
-                        if c.has_two_children(ast) {
-                            scan_pass1_node(
-                                ast,
-                                allow_logical_assign,
-                                script,
-                                c.get_last_child(ast).unwrap(),
-                                Some(c),
-                                out,
-                            );
-                        }
-                    }
-                    _ => {
-                        scan_pass1_node(ast, allow_logical_assign, script, c, Some(n), out);
-                    }
-                }
-                child = c.get_next(ast);
-            }
-            return;
-        }
-        Token::SCRIPT => {
-            let mut child = n.get_first_child(ast);
-            while let Some(c) = child {
-                scan_pass1_node(ast, allow_logical_assign, Some(n), c, Some(n), out);
-                child = c.get_next(ast);
-            }
-            return;
-        }
-        _ => {}
+        return;
     }
-    let mut child = n.get_first_child(ast);
-    while let Some(c) = child {
-        scan_pass1_node(ast, allow_logical_assign, script, c, Some(n), out);
-        child = c.get_next(ast);
-    }
-    check_pass1_node_post(ast, allow_logical_assign, script, n, parent, out);
+    let script = if n.is_script(ast) { Some(n) } else { script };
+    n.skim_visits(ast, &REWRITTEN, &mut |found, _| {
+        let parent = if found == n {
+            parent
+        } else {
+            found.get_parent(ast)
+        };
+        check_pass1_node_post(ast, allow_logical_assign, script, found, parent, out);
+    });
 }
 
-#[inline]
 fn check_pass1_node_post(
     ast: &Ast,
     allow_logical_assign: bool,

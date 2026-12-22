@@ -24,11 +24,16 @@ use crate::{
     node_util::NodeUtil,
     scope::ScopeId,
     scope_creator::ScopeCreator,
+    source_file::{bundled_externs::ScriptNames, bundled_script::BundledScript},
     syntactic_scope_cache::{ScopeContext, ScriptDeclaration, SyntacticScopeCache},
 };
 use closure_rhino::fast_hash::IndexSet;
 use closure_rhino::{
-    check_not_null, check_state, input_id::InputId, js_string::JsString, node::NodeId, token::Token,
+    check_not_null, check_state,
+    input_id::InputId,
+    js_string::JsString,
+    node::{NodeId, SnapshotUse},
+    token::Token,
 };
 use std::sync::Arc;
 
@@ -324,7 +329,7 @@ impl<'a> ScopeScanner<'a> {
         scanner.input_id = script.get_input_id(compiler);
         scanner.input_resolved = true;
         scanner.recording = Some(Some(Vec::new()));
-        scanner.scan_vars_of_children(compiler, script, Some(global), Some(global));
+        scanner.scan_top_level(compiler, script);
         scanner.recording.take().flatten()
     }
 
@@ -500,6 +505,13 @@ impl<'a> ScopeScanner<'a> {
                     self.scan_script(compiler, n);
                     return;
                 }
+                if self.recording.is_none()
+                    && hoist_scope == Some(self.scope)
+                    && block_scope == Some(self.scope)
+                {
+                    self.scan_top_level(compiler, n);
+                    return;
+                }
             }
             Token::MODULE_BODY => {
                 let hoist_scope = check_not_null!(hoist_scope);
@@ -644,7 +656,7 @@ impl<'a> ScopeScanner<'a> {
         }
         let scanned_at = SyntacticScopeCache::scan_round(compiler);
         self.recording = Some(Some(Vec::new()));
-        self.scan_vars_of_children(compiler, script, Some(self.scope), Some(self.scope));
+        self.scan_top_level(compiler, script);
         if let Some(Some(declarations)) = self.recording.take() {
             let declarations: Arc<[ScriptDeclaration]> = declarations.into();
             self.script_lists.push(Some(Arc::clone(&declarations)));
@@ -656,6 +668,36 @@ impl<'a> ScopeScanner<'a> {
             );
         } else {
             self.script_lists.push(None);
+        }
+    }
+
+    /// Rust-only (performance divergence): scans the children of `script` in a global scope like
+    /// `scan_vars_of_children`. The declarations of an unchanged bundled extern script are found
+    /// by the positions the build recorded: its other statements, and those that
+    /// DeclaredGlobalExternsOnWindow appended, declare nothing.
+    fn scan_top_level(&mut self, compiler: &mut AbstractCompiler, script: NodeId) {
+        let (hoist_scope, block_scope) = (Some(self.scope), Some(self.scope));
+        let bundled = compiler
+            .parsed_script_record_with_generated::<BundledScript>(
+                script,
+                SnapshotUse::SyntaxAndNonParamNames,
+            )
+            .and_then(|record| {
+                Some((ScriptNames::of(compiler, script, record.data)?, record.rest))
+            });
+        let Some((names, mut rest)) = bundled else {
+            self.scan_vars_of_children(compiler, script, hoist_scope, block_scope);
+            return;
+        };
+        for name in names.globals() {
+            let is_fn_name = name
+                .get_parent(compiler)
+                .is_some_and(|parent| parent.is_function(compiler));
+            self.declare_var_inner(compiler, self.scope, name, is_fn_name);
+        }
+        while let Some(current) = rest {
+            rest = current.get_next(compiler);
+            self.scan_vars(compiler, current, hoist_scope, block_scope);
         }
     }
 

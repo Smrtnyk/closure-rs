@@ -705,7 +705,9 @@ impl JSChunkGraph {
         inputs_by_provide: &IndexMap<String, IndexSet<CompilerInput>>,
     ) -> Vec<CompilerInput> {
         let mut ordered_inputs = Vec::new();
-        if !unreached_inputs.shift_remove(root_input) {
+        // Rust-only (performance divergence): the order of the unreached inputs is never looked at,
+        // and keeping it would move all of them at each removal.
+        if !unreached_inputs.swap_remove(root_input) {
             return ordered_inputs;
         }
         for namespace in crate::deps::dependency_info::Require::as_symbol_list(

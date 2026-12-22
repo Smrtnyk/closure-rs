@@ -47,7 +47,7 @@ License: MPL-1.1 OR GPL-2.0-or-later. 136 files.
 - `crates/jstype/src/number_type.rs`: src/com/google/javascript/rhino/jstype/NumberType.java
 - `crates/jstype/src/object_type.rs`: src/com/google/javascript/rhino/jstype/ObjectType.java
 - `crates/jstype/src/property.rs`: src/com/google/javascript/rhino/jstype/Property.java
-- `crates/jstype/src/property_map.rs`: src/com/google/javascript/rhino/jstype/PropertyMap.java
+- `crates/jstype/src/property_map.rs`: src/com/google/javascript/rhino/jstype/ObjectType.java, src/com/google/javascript/rhino/jstype/PropertyMap.java
 - `crates/jstype/src/prototype_object_type.rs`: src/com/google/javascript/rhino/jstype/PrototypeObjectType.java
 - `crates/jstype/src/proxy_object_type.rs`: src/com/google/javascript/rhino/jstype/ProxyObjectType.java
 - `crates/jstype/src/record_type.rs`: src/com/google/javascript/rhino/jstype/RecordType.java

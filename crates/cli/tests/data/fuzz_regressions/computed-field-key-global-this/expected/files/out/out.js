@@ -1,0 +1,2 @@
+var $jscomp$compField$100294322$0=this.x;class A{[$jscomp$compField$100294322$0]=1;}var $jscomp$compField$100294322$1=this.y,$jscomp$compField$100294322$2=this.z,$jscomp$compField$100294322$3=(()=>this.w)();class B{static [$jscomp$compField$100294322$1];[$jscomp$compField$100294322$2];[$jscomp$compField$100294322$3]=this.v;}var $jscomp$compField$100294322$5=this.u,$jscomp$compField$100294322$6=this.t;const $jscomp$classDecl$100294322$4=class{[$jscomp$compField$100294322$5]=1;[$jscomp$compField$100294322$6](){}};
+window.f=$jscomp$classDecl$100294322$4;

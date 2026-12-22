@@ -1,0 +1,15 @@
+{
+ "argv": [
+  "--js",
+  "a.js",
+  "-O",
+  "ADVANCED",
+  "--js_output_file",
+  "out/out.js"
+ ],
+ "origin": "InlineProperties inlines the only read of a property in the function that assigns it; RemoveUnusedCode must run again and remove the assignment (review of the performance work of 20261216.1.0, wrong in earlier releases)",
+ "exit_code": 0,
+ "outputs": [
+  "out/out.js"
+ ]
+}

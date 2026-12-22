@@ -1,0 +1,16 @@
+{
+ "argv": [
+  "--js",
+  "a.js",
+  "-O",
+  "ADVANCED",
+  "--js_output_file",
+  "out/out.js",
+  "--jscomp_off=undefinedVars"
+ ],
+ "origin": "the last call of a method outside the method itself is in a dead branch that is removed late; RemoveUnusedCode must run again and remove the method (review of the performance work of 20261216.1.0, wrong in earlier releases)",
+ "exit_code": 0,
+ "outputs": [
+  "out/out.js"
+ ]
+}

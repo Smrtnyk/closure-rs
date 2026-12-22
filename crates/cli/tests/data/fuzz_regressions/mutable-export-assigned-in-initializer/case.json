@@ -1,0 +1,15 @@
+{
+ "argv": [
+  "--js",
+  "lib.js",
+  "--js",
+  "main.js",
+  "--js_output_file",
+  "out/out.js"
+ ],
+ "origin": "performance work, a wrong shortcut since 20261208.1.0: an export assigned within the initial value of another variable, inside a function, needs a getter on the module object",
+ "exit_code": 0,
+ "outputs": [
+  "out/out.js"
+ ]
+}

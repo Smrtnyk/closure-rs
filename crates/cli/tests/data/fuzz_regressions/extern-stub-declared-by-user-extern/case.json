@@ -1,0 +1,18 @@
+{
+ "argv": [
+  "--js",
+  "a.js",
+  "-O",
+  "ADVANCED",
+  "--js_output_file",
+  "out/out.js",
+  "--jscomp_warning=*",
+  "--externs",
+  "e.js"
+ ],
+ "origin": "A user extern declares the qualified name of an extern statement whose own declaration is deferred (opera.postError) (review of the performance work of 20261216.1.0, right in earlier releases)",
+ "exit_code": 0,
+ "outputs": [
+  "out/out.js"
+ ]
+}

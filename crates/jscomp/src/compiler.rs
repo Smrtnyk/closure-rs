@@ -287,6 +287,8 @@ pub struct Compiler {
     /// `compile_chunks` so input source maps decode on a background thread while parsing and
     /// optimization run.
     defer_input_source_maps: bool,
+    /// Rust-only (performance divergence): see `set_sources_stay_unchanged`.
+    sources_stay_unchanged: bool,
     pending_source_map_files: Vec<Arc<crate::source_map_input::SourceMapInput>>,
 }
 
@@ -424,6 +426,7 @@ impl Compiler {
             defer_json_presence: false,
             deferred_json_presences: IndexMap::<_, _>::default(),
             defer_input_source_maps: false,
+            sources_stay_unchanged: false,
             pending_source_map_files: Vec::new(),
         }
     }
@@ -702,6 +705,12 @@ impl Compiler {
     pub fn report_change_to_change_scope(&mut self, change_scope_root: NodeId) {
         self.change_tracker
             .report_change_to_change_scope(&mut self.ast, change_scope_root);
+    }
+
+    /// Rust-only (performance divergence): see `ChangeTracker::report_changes_to_change_scope`.
+    pub fn report_changes_to_change_scope(&mut self, change_scope_root: NodeId, count: u32) {
+        self.change_tracker
+            .report_changes_to_change_scope(&mut self.ast, change_scope_root, count);
     }
 
     // port: Compiler#reportFunctionDeleted
@@ -1318,11 +1327,14 @@ impl CodeBuilder {
     pub fn append(&mut self, text: impl Into<closure_rhino::js_string::JsString>) -> &mut Self {
         let text = text.into();
         self.sb.extend_from_slice(text.as_units());
+        // Rust-only (performance divergence): counted in blocks, most of which have no line end;
+        // Java looks for each one from the last.
         let mut last_index = None;
-        for (i, c) in text.as_units().iter().enumerate() {
-            if *c == 10 {
-                self.line_count = self.line_count.wrapping_add(1);
-                last_index = Some(i);
+        for (block, units) in text.as_units().chunks(64).enumerate() {
+            let line_ends = units.iter().map(|&c| u8::from(c == 10)).sum::<u8>();
+            if line_ends != 0 {
+                self.line_count = self.line_count.wrapping_add(line_ends.into());
+                last_index = units.iter().rposition(|&c| c == 10).map(|i| block * 64 + i);
             }
         }
         if let Some(index) = last_index {
@@ -1712,6 +1724,7 @@ impl Compiler {
                     && crate::parallel_parse::can_spawn_background_worker()
                 {
                     let bg_maps = maps.clone();
+                    // If it cannot be started, the maps are decoded where they are first used.
                     let _ = std::thread::Builder::new()
                         .name("closure-sourcemap".into())
                         .spawn(move || {
@@ -1728,6 +1741,19 @@ impl Compiler {
             }
         }
     }
+    /// Rust-only (performance divergence): `unchanged` promises that reading the code of any source
+    /// gives the same text until the last source map is written: each is a regular file, or in
+    /// memory, and no output is written to one of them before. The maps then read what they quote
+    /// of it when they are written, and else where Java reads it.
+    pub fn set_sources_stay_unchanged(&mut self, unchanged: bool) {
+        self.sources_stay_unchanged = unchanged;
+    }
+    /// Whether `add_files_to_source_map` reads files, so that when it runs matters.
+    fn source_map_reads_sources(&self) -> bool {
+        !self.sources_stay_unchanged
+            && self.source_map.is_some()
+            && self.get_options().get_source_map_include_sources_content()
+    }
     // port: Compiler#addFilesToSourceMap
     fn add_files_to_source_map(&self, files: &[Arc<SourceFile>]) {
         if self.get_options().get_source_map_include_sources_content()
@@ -1735,6 +1761,13 @@ impl Compiler {
         {
             let mut map = map.lock().unwrap();
             for file in files {
+                // A file that cannot be read is reported when it is parsed.
+                if !self.sources_stay_unchanged
+                    && let Ok(code) = file.get_code()
+                {
+                    map.add_source_file(&file.get_name().into(), Some(&code));
+                    continue;
+                }
                 // Rust-only (performance divergence): Java reads every file's code here; it is
                 // read when a map that names the file is written, without retaining it in
                 // `SourceFile::state.code`. For UTF-8 files on disk without in-memory code, read
@@ -3534,7 +3567,8 @@ enum HeldCode {
 
 impl HeldCode {
     fn new(units: Vec<u16>) -> Self {
-        if units.iter().all(|&unit| unit <= 0xff) {
+        // Not `all`: without an early exit the units are looked at many at a time.
+        if units.iter().fold(0, |any, &unit| any | unit) <= 0xff {
             HeldCode::Narrow(units.iter().map(|&unit| unit as u8).collect())
         } else {
             HeldCode::Wide(JsString::from_units(units))
@@ -4196,7 +4230,9 @@ impl Compiler {
         jobs: &[ChunkOutputJob<'_>],
         tracker: &mut crate::compiler_license_tracker::ChunkGraphAwareLicenseTracker,
     ) -> Option<Vec<PreparedChunkOutput>> {
-        if self.get_options().should_print_input_delimiter() {
+        // Java reads the sources again after it opened the files of the first chunk, one of which may
+        // be a source: the loop does it at that point.
+        if self.get_options().should_print_input_delimiter() || self.source_map_reads_sources() {
             return None;
         }
         let chunk_scripts: Vec<Vec<(i32, NodeId)>> = jobs
@@ -4219,20 +4255,11 @@ impl Compiler {
         let (printed, map_ready) = {
             let this = &*self;
             let (ast, options) = (&this.ast, this.get_options());
-            std::thread::scope(|scope| {
-                let printing = std::thread::Builder::new()
-                    .name("closure-codegen".into())
-                    .stack_size(crate::compiler_executor::COMPILER_STACK_SIZE)
-                    .spawn_scoped(scope, || {
-                        Self::print_scripts_on_workers(ast, options, threads, &scripts, true)
-                    })
-                    .expect("spawn scoped worker");
-                let map_ready = gather_source_map && this.ready_source_map_for_copies();
-                let printed = printing
-                    .join()
-                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
-                (printed, map_ready)
-            })
+            closure_rhino::helper_threads::run_beside(
+                crate::parallel_parse::worker_thread("closure-codegen"),
+                || Self::print_scripts_on_workers(ast, options, threads, &scripts, true),
+                || gather_source_map && this.ready_source_map_for_copies(),
+            )
         };
         let mut printed = printed.into_iter();
         let mut prepared = Vec::with_capacity(jobs.len());
@@ -4894,28 +4921,23 @@ impl Compiler {
                 let (held_code, script_mappings, map_ready) = if print_threads >= 2 {
                     let this = &*compiler;
                     let (ast, options) = (&this.ast, this.get_options());
-                    let (printed, map_ready) = std::thread::scope(|scope| {
-                        let printing = std::thread::Builder::new()
-                            .name("closure-codegen".into())
-                            .stack_size(crate::compiler_executor::COMPILER_STACK_SIZE)
-                            .spawn_scoped(scope, || {
-                                Self::print_scripts_on_workers(
-                                    ast,
-                                    options,
-                                    print_threads,
-                                    &scripts,
-                                    false,
-                                )
-                            })
-                            .expect("spawn scoped worker");
-                        let map_ready = build_parallel_source_map
-                            && gather_source_map
-                            && this.ready_single_binary_source_map_for_copies();
-                        let printed = printing
-                            .join()
-                            .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
-                        (printed, map_ready)
-                    });
+                    let (printed, map_ready) = closure_rhino::helper_threads::run_beside(
+                        crate::parallel_parse::worker_thread("closure-codegen"),
+                        || {
+                            Self::print_scripts_on_workers(
+                                ast,
+                                options,
+                                print_threads,
+                                &scripts,
+                                false,
+                            )
+                        },
+                        || {
+                            build_parallel_source_map
+                                && gather_source_map
+                                && this.ready_single_binary_source_map_for_copies()
+                        },
+                    );
                     let printed: Vec<PrintedScript> = printed
                         .into_iter()
                         .map(|p| p.unwrap_or_else(|panic| std::panic::resume_unwind(panic)))
@@ -5129,6 +5151,8 @@ impl Compiler {
     /// compile of only the bundled externs), so that the arena's columns, about 88 bytes per node,
     /// are not copied each time they double. Takes no decision: only capacity changes.
     fn reserve_node_arena(&mut self) {
+        // Rust-only (performance divergence): the memory for it may be on its way.
+        crate::head_start::wait_for_memory();
         let parsed: usize = self
             .externs
             .iter()
@@ -5503,7 +5527,9 @@ impl Compiler {
         support_common_js_modules: bool,
     ) {
         use crate::compiler_input::ModuleType;
-        if !inputs.shift_remove(input) {
+        // Rust-only (performance divergence): the order of the working set is never looked at, and
+        // keeping it would move all of it at each removal.
+        if !inputs.swap_remove(input) {
             if was_imported_by_module && input.get_js_module_type() == ModuleType::NONE {
                 input.set_js_module_type(ModuleType::IMPORTED_SCRIPT);
             }
@@ -6182,11 +6208,11 @@ impl Compiler {
     // port: Compiler#clearJSTypeRegistry
     pub fn clear_js_type_registry(&mut self) {
         self.js_type_registry_state = crate::abstract_compiler::JsTypeRegistryState::CLEARED;
+        let mut registry = self.type_registry.take();
         // Rust-only: the typed scopes outlive the registry, which held their arena.
-        if let Some(arena) = self
-            .type_registry
-            .take()
-            .and_then(|mut registry| registry.set_scope_storage(None))
+        if let Some(arena) = registry
+            .as_mut()
+            .and_then(|registry| registry.set_scope_storage(None))
         {
             self.typed_scope_arena = *arena
                 .downcast()
@@ -6197,6 +6223,7 @@ impl Compiler {
         self.clear_typed_scope_creator();
         // Rust-only (performance divergence): reclaim typed-scope arena memory once type checking
         // has finished and no live typed scope or creator remains.
+        let mut scopes = crate::typed_scope::TypedScopeArena::default();
         if self.typed_scope_creator.is_none()
             && self.top_scope.is_none()
             && !self
@@ -6204,9 +6231,16 @@ impl Compiler {
                 .as_ref()
                 .is_some_and(|o| o.preserves_detailed_source_info())
         {
-            self.typed_scope_arena = crate::typed_scope::TypedScopeArena::default();
+            scopes = std::mem::take(&mut self.typed_scope_arena);
             self.typed_scope_mirror = Vec::new();
         }
+        // Rust-only (performance divergence): Java leaves these to its garbage collector. To free
+        // them takes 1 to 3% of the time of a small compilation.
+        crate::compiler_executor::CompilerExecutor::drop_on_waiting_thread((
+            registry,
+            scopes,
+            self.ast.take_replaced_props(),
+        ));
     }
     // port: Compiler#getJsTypeRegistryState
     pub fn get_js_type_registry_state(&self) -> crate::abstract_compiler::JsTypeRegistryState {

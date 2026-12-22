@@ -1,0 +1,13 @@
+in.js:1:16: WARNING - [JSC_ILLEGAL_PROPERTY_ACCESS] Cannot do '[]' access on a struct
+  1| class A { [this.x] = 1; }
+                     ^
+
+in.js:1:16: WARNING - [JSC_INEXISTENT_PROPERTY] Property x never defined on global this
+  1| class A { [this.x] = 1; }
+                     ^
+
+in.js:1:11: ERROR - [JSC_USED_GLOBAL_THIS] dangerous use of the global this object
+  1| class A { [this.x] = 1; }
+                ^^^^
+
+1 error(s), 2 warning(s), 80.0% typed

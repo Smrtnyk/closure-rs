@@ -756,7 +756,11 @@ impl AstAnalyzer {
             // elsewhere. Don't do this recursively as the property might
             // be an alias of another object, unlike a literal below.
             let mut current = assign_target.get_first_child(ast).unwrap();
-            if NodeUtil::evaluates_to_local_value(ast, current) {
+            if current.is_import_meta(ast) {
+                // Java finds first that evaluating `import.meta` changes state (the default case
+                // of `checkForStateChangeHelper`): `evaluatesToLocalValue` does not know it.
+                true
+            } else if NodeUtil::evaluates_to_local_value(ast, current) {
                 false
             } else {
                 // A literal value as defined by "isLiteralValue" is guaranteed

@@ -15,7 +15,7 @@
  */
 
 //! Built-in externs and their build-generated parser snapshots.
-use super::*;
+use super::{bundled_script::NodeTable, *};
 use std::sync::OnceLock;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -47,10 +47,34 @@ static FAST_EXTERN_BUNDLE_BYTES: &[u8] =
 static FAST_EXTERN_BUNDLE: OnceLock<closure_parsing::extern_snapshot::FastExternBundle> =
     OnceLock::new();
 
+/// Rust-only (performance divergence): makes the table of the bundled externs' strings, for
+/// `head_start`.
+pub(crate) fn prepare_tables() {
+    fast_extern_bundle();
+}
+
+/// Rust-only (performance divergence): reads the bundled externs' JSDoc infos, for `head_start`.
+pub(crate) fn read_ahead() {
+    if fast_extern_load_mode() != FastExternLoadMode::Off {
+        fast_extern_bundle().read_ahead();
+    }
+}
+
+/// Rust-only (performance divergence): interns the names that Normalize gives the parameters of the
+/// bundled externs, for `head_start`.
+pub(crate) fn prepare_parameter_names() {
+    RENAMED_PARAMS.prepare();
+}
+
 fn fast_extern_bundle() -> &'static closure_parsing::extern_snapshot::FastExternBundle {
-    FAST_EXTERN_BUNDLE.get_or_init(|| {
-        closure_parsing::extern_snapshot::FastExternBundle::parse(FAST_EXTERN_BUNDLE_BYTES)
-    })
+    FAST_EXTERN_BUNDLE.get_or_init(parse_fast_extern_bundle)
+}
+
+fn parse_fast_extern_bundle() -> closure_parsing::extern_snapshot::FastExternBundle {
+    closure_parsing::extern_snapshot::FastExternBundle::parse(
+        FAST_EXTERN_BUNDLE_BYTES,
+        &include!(concat!(env!("OUT_DIR"), "/bundled_extern_fast_names.rs")),
+    )
 }
 
 impl bundled_script::BundledScript {
@@ -64,6 +88,174 @@ impl bundled_script::BundledScript {
             .map(move |(i, &text)| match cached {
                 Some((ids, bundle)) => bundle.interned_string(ids[i]).clone(),
                 None => closure_rhino::rhino_string_pool::RhinoStringPool::add_or_get(text),
+            })
+    }
+
+    /// Rust-only (performance divergence): `extern_referenced_names` as strings of the pool.
+    pub(crate) fn referenced_names(&self) -> Option<impl ExactSizeIterator<Item = JsString>> {
+        let names = self.extern_referenced_names?;
+        let cached = self
+            .nodes
+            .map(|nodes| nodes.reference_ids)
+            .filter(|ids| ids.len() == names.len())
+            .zip(FAST_EXTERN_BUNDLE.get());
+        Some((0..names.len()).map(move |i| match cached {
+            Some((ids, bundle)) => bundle.interned_string(ids[i]).clone(),
+            None => closure_rhino::rhino_string_pool::RhinoStringPool::add_or_get(names[i]),
+        }))
+    }
+}
+
+/// `CLOSURE_RS_EXTERN_NODE_TABLES=off` walks the bundled extern scripts instead of finding their
+/// NAMEs by the positions the build recorded.
+static NODE_TABLES: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+    std::env::var("CLOSURE_RS_EXTERN_NODE_TABLES").as_deref() != Ok("off")
+});
+
+pub(crate) static RENAMED_PARAMS: bundled_script::RenamedParams = {
+    use bundled_script::RenamedParams;
+    include!(concat!(env!("OUT_DIR"), "/bundled_renamed_params.rs"))
+};
+
+static DEFINITIONS: bundled_script::ScriptDefinitions = {
+    use bundled_script::{Definitions, ScriptDefinitions};
+    include!(concat!(env!("OUT_DIR"), "/bundled_definitions.rs"))
+};
+
+/// Rust-only (performance divergence): the NAMEs of a bundled script in this arena, by the
+/// positions the build recorded (`NodeTable`).
+#[derive(Clone, Copy)]
+pub(crate) struct ScriptNames {
+    table: &'static bundled_script::NodeTable,
+    nodes: closure_rhino::node::ParsedNodes,
+    bundle: &'static closure_parsing::extern_snapshot::FastExternBundle,
+}
+
+impl ScriptNames {
+    /// The table of `script`, to be used while the inputs it depends on (the syntax and the names)
+    /// are unchanged: `facts` is the record of such a script. `None` when the build made no table
+    /// or the parse does not correspond to the build's.
+    pub(crate) fn of(
+        ast: &closure_rhino::node::Ast,
+        script: closure_rhino::node::NodeId,
+        facts: &'static bundled_script::BundledScript,
+    ) -> Option<Self> {
+        let table = facts.nodes?;
+        // A snapshot in the older format does not load the bundle with the strings.
+        let bundle = FAST_EXTERN_BUNDLE.get()?;
+        if !*NODE_TABLES {
+            return None;
+        }
+        Some(Self {
+            table,
+            nodes: ast.parsed_script_nodes(script, table.root, table.node_count)?,
+            bundle,
+        })
+    }
+
+    /// The names of the top-level declarations in order; the parent is the declaration.
+    pub(crate) fn globals(self) -> impl ExactSizeIterator<Item = closure_rhino::node::NodeId> {
+        self.table
+            .globals
+            .iter()
+            .map(move |&at| self.nodes.node(at))
+    }
+
+    /// The parameters of all functions in traversal order, with the index of the name in
+    /// `RENAMED_PARAMS`.
+    pub(crate) fn params(
+        self,
+    ) -> impl ExactSizeIterator<Item = (closure_rhino::node::NodeId, u16)> {
+        self.table
+            .params
+            .iter()
+            .map(move |&(at, name)| (self.nodes.node(at), name))
+    }
+
+    /// The distinct names in the global scope, declarations included, with their NAMEs.
+    pub(crate) fn references(
+        self,
+    ) -> impl ExactSizeIterator<
+        Item = (
+            &'static JsString,
+            impl ExactSizeIterator<Item = closure_rhino::node::NodeId>,
+        ),
+    > {
+        self.table
+            .reference_ids
+            .iter()
+            .enumerate()
+            .map(move |(i, &id)| {
+                (
+                    self.bundle.interned_string(id),
+                    self.table
+                        .positions(i)
+                        .iter()
+                        .map(move |&at| self.nodes.node(at)),
+                )
+            })
+    }
+}
+
+/// Rust-only (performance divergence): where a set of bundled scripts defines a name or property
+/// (`ScriptDefinitions`).
+pub(crate) struct DefinitionFinder {
+    scripts: Vec<Option<ScriptNames>>,
+}
+
+impl DefinitionFinder {
+    pub(crate) fn new() -> Self {
+        Self {
+            scripts: vec![None; DEFINITIONS.scripts],
+        }
+    }
+
+    /// How many properties the bundled scripts define.
+    pub(crate) fn property_count() -> usize {
+        DEFINITIONS.properties.ids.len()
+    }
+
+    /// Adds a script; false when the same file was added before.
+    pub(crate) fn add(&mut self, script: ScriptNames) -> bool {
+        let place = &mut self.scripts[usize::from(script.table.script)];
+        let is_new = place.is_none();
+        place.get_or_insert(script);
+        is_new
+    }
+
+    pub(crate) fn scripts(&self) -> impl Iterator<Item = ScriptNames> {
+        self.scripts.iter().copied().flatten()
+    }
+
+    /// The NAMEs that may define `name`, except parameters.
+    pub(crate) fn names(
+        &self,
+        name: &JsString,
+    ) -> impl Iterator<Item = closure_rhino::node::NodeId> {
+        self.nodes(&DEFINITIONS.names, name)
+    }
+
+    /// The GETPROPs and object literal keys, quoted or not, that may define the property `name`.
+    pub(crate) fn properties(
+        &self,
+        name: &JsString,
+    ) -> impl Iterator<Item = closure_rhino::node::NodeId> {
+        self.nodes(&DEFINITIONS.properties, name)
+    }
+
+    fn nodes(
+        &self,
+        definitions: &bundled_script::Definitions,
+        name: &JsString,
+    ) -> impl Iterator<Item = closure_rhino::node::NodeId> {
+        FAST_EXTERN_BUNDLE
+            .get()
+            .map_or(&[][..], |bundle| {
+                definitions.get(name, |id| bundle.interned_string(id))
+            })
+            .iter()
+            .filter_map(|&(script, position)| {
+                Some(self.scripts[usize::from(script)]?.nodes.node(position))
             })
     }
 }
@@ -131,6 +323,12 @@ impl SourceFile {
                 file
             })
             .collect()
+    }
+
+    /// Whether this file was made by `bundled_externs` for the browser environment. Its code is in
+    /// memory from the start.
+    pub(crate) fn is_bundled_browser_extern(&self) -> bool {
+        self.bundled_browser_extern
     }
 
     fn is_original_bundled_extern(&self, code: Option<&SourceCode>) -> bool {
@@ -247,7 +445,10 @@ mod tests {
     use closure_rhino::{
         error_reporter::AlwaysThrowsErrorReporter,
         fast_hash::IndexSet,
-        node::{Ast, JsDocComparison, RecursionMode, SideEffectComparison, TypeComparison},
+        node::{
+            Ast, JsDocComparison, NodeId, RecursionMode, SideEffectComparison, SnapshotUse,
+            TypeComparison,
+        },
         token::Token,
     };
 
@@ -1028,13 +1229,38 @@ mod tests {
 
     #[test]
     fn fast_bundle_matches_legacy_snapshots_across_all_bundled_externs() {
-        for record_loaded_props in [false, true] {
+        use closure_rhino::js_type_expression::JSTypeExpression;
+        // Read ahead or not, how many nodes there are before (a compiler has 3), whether one of
+        // them is the implicit template bound, and how many scripts are left unused.
+        for (ahead, before, with_bound, skipped, unused) in [
+            (false, 1, false, 0, 0),
+            (false, 3, false, 0, 0),
+            (true, 3, false, 0, 0),
+            (true, 2, false, 0, 128),
+            (true, 2, true, 0, 128),
+            (true, 3, false, 1, 128),
+        ] {
+            let record_loaded_props = before != 1;
+            let bundle = parse_fast_extern_bundle();
+            if ahead {
+                bundle.read_ahead();
+                assert_eq!(bundle.externs_read_ahead(), 128);
+            }
             let mut fast = Ast::new();
             let mut legacy = Ast::new();
-            fast.new_node(Token::EMPTY);
-            legacy.new_node(Token::EMPTY);
+            for ast in [&mut fast, &mut legacy] {
+                for _ in 0..before {
+                    ast.new_node(Token::EMPTY);
+                }
+                if with_bound {
+                    JSTypeExpression::implicit_template_bound(ast);
+                }
+            }
             let mut count = 0usize;
-            for file in SourceFile::bundled_externs(Environment::BROWSER) {
+            for file in SourceFile::bundled_externs(Environment::BROWSER)
+                .into_iter()
+                .skip(skipped)
+            {
                 file.set_kind(SourceKind::EXTERN);
                 let file = Arc::new(file);
                 let code = file.read_source().unwrap();
@@ -1049,12 +1275,7 @@ mod tests {
                     .extern_snapshot(&extern_snapshot::CONFIG, &code)
                     .unwrap();
                 let start = fast.node_count();
-                let fast_res = SourceFile::load_fast_extern(
-                    fast_idx,
-                    &mut fast,
-                    file.clone(),
-                    record_loaded_props,
-                );
+                let fast_res = bundle.load(fast_idx, &mut fast, file.clone(), record_loaded_props);
                 let legacy_res = extern_snapshot::load(legacy_bytes, &mut legacy, file.clone());
                 assert_eq!(fast_res.features, legacy_res.features);
                 let fast_root = fast_res.ast.unwrap();
@@ -1075,11 +1296,444 @@ mod tests {
                 count += 1;
             }
             assert!(count >= 120, "{count}");
+            assert_eq!(bundle.externs_read_ahead(), unused);
             if record_loaded_props {
                 assert_eq!(fast.loaded_prop_records(), legacy.loaded_prop_records());
             } else {
                 assert_eq!(fast.loaded_prop_records(), 0);
             }
+        }
+    }
+
+    /// The ids that `read_ahead` counts on are the ones a compiler gives.
+    #[test]
+    fn a_compiler_takes_the_externs_read_ahead() {
+        use crate::{compiler::Compiler, compiler_options::CompilerOptions};
+        super::read_ahead();
+        let externs: Vec<Arc<SourceFile>> = SourceFile::bundled_externs(Environment::BROWSER)
+            .into_iter()
+            .map(Arc::new)
+            .collect();
+        let mut compiler = Compiler::new();
+        let mut options = CompilerOptions::new();
+        options.set_language_in(crate::compiler_options::LanguageMode::ECMASCRIPT_NEXT);
+        compiler.init(&externs, &[], options);
+        compiler.parse_inputs();
+        assert_eq!(fast_extern_bundle().externs_read_ahead(), 0);
+    }
+
+    /// The table made at build time holds what a walk of the loaded script finds, and the script
+    /// has only the shapes the passes that use the table count on.
+    #[test]
+    fn node_tables_match_a_walk_of_each_script() {
+        use crate::{
+            ast_validator::AstValidator, compiler::Compiler, compiler_options::CompilerOptions,
+        };
+        use closure_rhino::fast_hash::IndexMap;
+
+        fn has_name(ast: &Ast, n: NodeId) -> bool {
+            n.is_name(ast) || n.children(ast).any(|child| has_name(ast, child))
+        }
+
+        fn walk(
+            ast: &Ast,
+            n: NodeId,
+            names: &mut IndexMap<JsString, IndexSet<NodeId>>,
+            params: &mut Vec<NodeId>,
+        ) {
+            match n.get_token(ast) {
+                Token::PARAM_LIST => {
+                    let mut seen = IndexSet::<&JsString>::default();
+                    for param in n.children(ast) {
+                        assert!(param.is_name(ast) && !param.has_children(ast));
+                        assert!(param.get_jsdoc_info(ast).is_none());
+                        assert!(seen.insert(param.get_string_ref(ast)));
+                        params.push(param);
+                    }
+                    return;
+                }
+                Token::NAME if !n.get_string_ref(ast).is_empty() => {
+                    names.entry(n.get_string(ast)).or_default().insert(n);
+                }
+                Token::NAME => assert!(n.is_first_child_of(ast, n.get_parent(ast))),
+                Token::BLOCK => {
+                    assert!(n.get_parent(ast).unwrap().is_function(ast));
+                    for statement in n.children(ast) {
+                        assert!(statement.is_return(ast));
+                        assert!(!has_name(ast, statement));
+                    }
+                    return;
+                }
+                Token::ASSIGN => assert!(!n.get_first_child(ast).unwrap().is_name(ast)),
+                Token::VAR => assert!(n.has_one_child(ast)),
+                Token::SCRIPT
+                | Token::EMPTY
+                | Token::EXPR_RESULT
+                | Token::FUNCTION
+                | Token::GETPROP
+                | Token::GETELEM
+                | Token::OBJECTLIT
+                | Token::STRING_KEY
+                | Token::ARRAYLIT
+                | Token::NULL
+                | Token::TRUE
+                | Token::FALSE
+                | Token::NUMBER
+                | Token::NEG
+                | Token::STRINGLIT => {}
+                other => panic!("unexpected {other:?}"),
+            }
+            for child in n.children(ast) {
+                walk(ast, child, names, params);
+            }
+        }
+
+        let files: Vec<Arc<SourceFile>> = SourceFile::bundled_externs(Environment::BROWSER)
+            .into_iter()
+            .map(Arc::new)
+            .collect();
+        let mut compiler = Compiler::new();
+        let mut options = CompilerOptions::new();
+        options.set_language_in(crate::compiler_options::LanguageMode::ECMASCRIPT_NEXT);
+        compiler.init(&files, &[], options);
+        compiler.parse_inputs();
+        let mut used = IndexMap::<u16, (JsString, usize)>::default();
+        let mut without_table = Vec::new();
+        for file in &files {
+            let name = file.get_name();
+            let script = compiler.get_script_node(name).unwrap();
+            let (facts, suffix) = compiler
+                .parsed_script_record::<bundled_script::BundledScript>(
+                    script,
+                    SnapshotUse::SyntaxNamesAndJsDoc,
+                )
+                .unwrap();
+            assert_eq!(suffix, None);
+            let Some(table) = ScriptNames::of(&compiler, script, facts) else {
+                without_table.push(name.rsplit('/').next().unwrap().to_owned());
+                continue;
+            };
+            let ast: &Ast = &compiler;
+
+            let globals: Vec<NodeId> = script
+                .children(ast)
+                .filter(|statement| {
+                    matches!(statement.get_token(ast), Token::VAR | Token::FUNCTION)
+                })
+                .map(|statement| statement.get_first_child(ast).unwrap())
+                .collect();
+            assert_eq!(table.globals().collect::<Vec<_>>(), globals, "{name}");
+
+            let mut names = IndexMap::default();
+            let mut params = Vec::new();
+            walk(ast, script, &mut names, &mut params);
+            let listed: Vec<_> = table.params().collect();
+            assert_eq!(
+                listed.iter().map(|&(param, _)| param).collect::<Vec<_>>(),
+                params,
+                "{name}"
+            );
+            for (param, index) in listed {
+                let entry = used
+                    .entry(index)
+                    .or_insert_with(|| (param.get_string(ast), 0));
+                assert_eq!(entry.0, *param.get_string_ref(ast));
+                entry.1 += 1;
+            }
+            assert_eq!(table.references().len(), names.len(), "{name}");
+            for (reference, nodes) in table.references() {
+                assert_eq!(nodes.collect::<IndexSet<_>>(), names[reference], "{name}");
+            }
+            assert_eq!(
+                facts
+                    .referenced_names()
+                    .unwrap()
+                    .collect::<IndexSet<JsString>>(),
+                facts
+                    .extern_referenced_names
+                    .unwrap()
+                    .iter()
+                    .map(|&name| JsString::from(name))
+                    .collect::<IndexSet<_>>()
+            );
+            assert_eq!(
+                facts.referenced_names().unwrap().len(),
+                names.len(),
+                "{name}"
+            );
+        }
+        // The first declares `arguments`, the others have statements the tables do not describe.
+        assert_eq!(
+            without_table,
+            ["es3.js", "asynccontext.js", "whatwg_encoding.js"]
+        );
+        for (index, (name, count)) in used {
+            for id in 1..=count as i32 {
+                assert_eq!(
+                    RENAMED_PARAMS.get(index, id),
+                    Some(JsString::from(format!("{name}$jscomp${id}")))
+                );
+            }
+            assert_eq!(RENAMED_PARAMS.get(index, count as i32 + 1), None);
+            assert_eq!(RENAMED_PARAMS.get(index, 0), None);
+        }
+
+        // AstValidator leaves these scripts out because they are valid.
+        let mut with_validated_props = Vec::new();
+        for file in &files {
+            let script = compiler.get_script_node(file.get_name()).unwrap();
+            if !compiler.parsed_nodes_have_no_validated_props(script) {
+                with_validated_props.push(file.get_name());
+            }
+            let first = script.get_first_child(&compiler);
+            AstValidator::new(&compiler).validate_statements(&mut compiler, first);
+        }
+        assert!(with_validated_props.len() < 5, "{with_validated_props:?}");
+    }
+
+    /// Everything a compilation shows, and the externs it leaves.
+    fn compile_with(
+        environment: &[&str],
+        extra_externs: &str,
+        code: &str,
+        bundled: bool,
+        configure: &dyn Fn(&mut crate::compiler_options::CompilerOptions),
+    ) -> (String, Vec<String>, String) {
+        use crate::{
+            compilation_level::CompilationLevel, compiler::Compiler,
+            compiler_options::CompilerOptions,
+        };
+        let mut externs: Vec<Arc<SourceFile>> = SourceFile::bundled_externs(Environment::BROWSER)
+            .into_iter()
+            .filter(|file| {
+                environment.is_empty()
+                    || environment
+                        .iter()
+                        .any(|name| file.get_name().ends_with(name))
+            })
+            .map(|file| {
+                Arc::new(if bundled {
+                    file
+                } else {
+                    SourceFile::from_code_with_kind(
+                        file.get_name(),
+                        file.get_code().unwrap(),
+                        SourceKind::EXTERN,
+                    )
+                })
+            })
+            .collect();
+        externs.push(Arc::new(SourceFile::from_code_with_kind(
+            "extra.js",
+            extra_externs,
+            SourceKind::EXTERN,
+        )));
+        let mut options = CompilerOptions::new();
+        CompilationLevel::SIMPLE_OPTIMIZATIONS.set_options_for_compilation_level(&mut options);
+        configure(&mut options);
+        let mut compiler = Compiler::new();
+        compiler.compile(
+            &externs,
+            &[Arc::new(SourceFile::from_code("app.js", code))],
+            options,
+        );
+        let diagnostics = compiler
+            .get_errors()
+            .into_iter()
+            .chain(compiler.get_warnings())
+            .map(|error| error.to_string())
+            .collect();
+        let externs = compiler.get_externs_root().unwrap();
+        (
+            compiler.to_source().to_string(),
+            diagnostics,
+            externs.to_string_tree(&compiler),
+        )
+    }
+
+    fn assert_bundled_like_ordinary_externs(
+        environment: &[&str],
+        extra_externs: &str,
+        code: &str,
+        configure: &dyn Fn(&mut crate::compiler_options::CompilerOptions),
+    ) -> (String, Vec<String>, String) {
+        let [actual, expected] = [true, false]
+            .map(|bundled| compile_with(environment, extra_externs, code, bundled, configure));
+        assert_eq!(actual.0, expected.0, "{extra_externs} {code}");
+        assert_eq!(actual.1, expected.1, "{extra_externs} {code}");
+        // Normalize reports the renamed parameters of a bundled script as a change of the script,
+        // not of the functions, and does not mark the empty name of a function.
+        let comparable = |tree: &str| -> Vec<String> {
+            tree.lines()
+                .map(|line| {
+                    if line.trim_start().starts_with("NAME  ") {
+                        line.replace(" [is_constant_name: 1]", "")
+                    } else {
+                        line.to_owned()
+                    }
+                })
+                .map(|line| match line.split_once(" [change_time: ") {
+                    Some((before, after)) => {
+                        format!("{before}{}", after.split_once(']').unwrap().1)
+                    }
+                    None => line,
+                })
+                .collect()
+        };
+        let trees = [&actual, &expected].map(|result| comparable(&result.2));
+        for (actual, expected) in trees[0].iter().zip(&trees[1]) {
+            assert_eq!(actual, expected, "{extra_externs} {code}");
+        }
+        assert_eq!(trees[0].len(), trees[1].len());
+        actual
+    }
+
+    /// The passes that leave the bundled externs out change and report what they do for the same
+    /// files as ordinary externs.
+    #[test]
+    fn compilations_with_bundled_externs_match_those_with_ordinary_ones() {
+        let (_, _, tree) =
+            assert_bundled_like_ordinary_externs(&[], "", "alert(document.title);", &|_| {});
+        assert!(tree.contains("$jscomp$1"));
+        assert!(tree.contains("[is_constant_name: 1]"));
+    }
+
+    #[test]
+    fn a_few_bundled_externs_match_ordinary_ones_when_code_interferes() {
+        const FILES: &[&str] = &["/es3.js", "/es6.js", "/window.js", "/asynccontext.js"];
+        const NO_WINDOW: &[&str] = &["/es3.js", "/es6.js"];
+        let same = |environment, extra, code| {
+            assert_bundled_like_ordinary_externs(environment, extra, code, &|_| {})
+        };
+        // A `window` declared elsewhere, or not at all.
+        same(NO_WINDOW, "", "Array; window;");
+        same(NO_WINDOW, "var window;", "Array; window.Array;");
+        same(NO_WINDOW, "", "var window; Array;");
+        same(FILES, "/** @const */ var window;", "window.x = 1;");
+        // Names like those that Normalize makes, in the externs, in globals and in functions.
+        let (_, _, tree) = same(FILES, "var value$jscomp$1; var value$jscomp$3;", "");
+        assert!(tree.contains("value$jscomp$2"));
+        for code in [
+            "function f(value$jscomp$1) { return value$jscomp$1; } f(1);",
+            "var value$jscomp$2 = 1; function f(value) { return value; } f(value$jscomp$2);",
+            "(function() { var opt_x$jscomp$1 = 1, x$jscomp$2$jscomp$3 = 2; x$jscomp$2$jscomp$3 })();",
+            "function value(value) { return value } value(1);",
+        ] {
+            same(FILES, "", code);
+        }
+        // Declarations of the same names.
+        for (extra, code) in [
+            ("", "var Array = 1; Array = 2;"),
+            ("", "function Symbol() {} Symbol();"),
+            ("", "let Infinity = 1;"),
+            ("var Array; /** @const */ var Map = {};", "Map = 1;"),
+            ("Array.extra; undeclared.x; undeclared;", "undeclared();"),
+            ("/** @const */ var Set2 = Set; Set2.NAME = 1;", "Set2.NAME;"),
+            ("function f(a, a) {} class C { m(a) {} }", "f(new C)"),
+            ("", "delete Array; eval = 1; arguments = 2; window = 3;"),
+            ("", "const window = 1; window = 2; const Array = 3;"),
+            ("", "import {x as Array} from './other.js'; Array;"),
+        ] {
+            same(FILES, extra, code);
+        }
+    }
+
+    #[test]
+    fn bundled_externs_match_ordinary_ones_under_other_options() {
+        use crate::{check_level::CheckLevel, diagnostic_groups};
+        const FILES: &[&str] = &["/es3.js", "/es6.js", "/window.js"];
+        let code = "var a = Array, b = window; foo: while (a) { b(); break foo; }";
+        let configurations: &[&dyn Fn(&mut crate::compiler_options::CompilerOptions)] = &[
+            &|options| {
+                options.set_synthetic_block_start_marker("start".to_owned());
+                options.set_synthetic_block_end_marker("end".to_owned());
+            },
+            &|options| options.set_checks_only(true),
+            &|options| {
+                for group in [
+                    &diagnostic_groups::EXTERNS_VALIDATION,
+                    &diagnostic_groups::ES5_STRICT,
+                    &diagnostic_groups::CONST,
+                    &diagnostic_groups::CHECK_VARIABLES,
+                ] {
+                    options.set_warning_level((*group).clone(), CheckLevel::WARNING);
+                }
+            },
+            &|options| {
+                crate::compilation_level::CompilationLevel::ADVANCED_OPTIMIZATIONS
+                    .set_options_for_compilation_level(options);
+            },
+        ];
+        for configure in configurations {
+            for extra in ["", "Array.x = Array2; window.Array = 1;"] {
+                assert_bundled_like_ordinary_externs(FILES, extra, code, *configure);
+            }
+        }
+    }
+
+    /// PureFunctionIdentifier leaves out the definitions that make no difference.
+    #[test]
+    fn calls_of_bundled_externs_have_the_side_effects_of_ordinary_ones() {
+        const FILES: &[&str] = &[
+            "/es3.js",
+            "/es5.js",
+            "/es6.js",
+            "/window.js",
+            "/w3c_dom1.js",
+            "/w3c_event.js",
+            "/html5.js",
+        ];
+        for (extra, code) in [
+            (
+                "",
+                "Math.max(1, 2); Math.random(); 'a'.trim(); window.Math.min(1); alert(3);",
+            ),
+            (
+                "",
+                "new Map; new Array(3); new Promise(alert); Object.keys({}); [].push(1);",
+            ),
+            ("", "var f = window.parseInt, g = window.alert; f(1); g(2);"),
+            (
+                "",
+                "({ trim: function() { window.x = 1; } }).trim(); 'a'.trim(); ''.trimEnd();",
+            ),
+            (
+                "",
+                "function Map2() {} Map2.prototype.trim = function() {}; new Map2().trim();",
+            ),
+            (
+                "",
+                "/** @nosideeffects */ window.f = function() { alert(1); }; window.f(); window.f;",
+            ),
+            (
+                "",
+                "/** @nosideeffects */ String.prototype.trim = function() { alert(1); }; ''.trim();",
+            ),
+            (
+                "",
+                "class A extends Map { get trim() { return alert; } } new A; ''.trim();",
+            ),
+            (
+                "/** @nosideeffects */ function pure() {} var alias = pure;",
+                "alias(); pure();",
+            ),
+            (
+                "/** @const */ var ns = {}; ns.trim = Math.random; ns.a = ns.b = ns.trim;",
+                "ns.a();",
+            ),
+            (
+                "ns.stub; var ns; String.prototype.trim;",
+                "''.trim(); ns.stub();",
+            ),
+        ] {
+            assert_bundled_like_ordinary_externs(FILES, extra, code, &|options| {
+                crate::compilation_level::CompilationLevel::ADVANCED_OPTIMIZATIONS
+                    .set_options_for_compilation_level(options);
+                options.set_warning_level(
+                    crate::diagnostic_groups::ARTIFICIAL_FUNCTION_PURITY_VALIDATION.clone(),
+                    crate::check_level::CheckLevel::WARNING,
+                );
+            });
         }
     }
 }

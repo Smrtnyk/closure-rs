@@ -1,0 +1,11 @@
+{
+ "argv": [
+  "--js",
+  "in.js",
+  "--js_output_file",
+  "out/out.js"
+ ],
+ "origin": "as import-meta-property-assignment, without ES module output",
+ "exit_code": 1,
+ "outputs": []
+}

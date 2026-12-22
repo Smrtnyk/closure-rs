@@ -1,0 +1,9 @@
+a.js:3:0: WARNING - [JSC_WRONG_ARGUMENT_COUNT] Function alert: called with 7 argument(s). Function requires at least 1 argument(s) and no more than 1 argument(s).
+  3| alert(v1, v2, v3, v4, v5, v6, v7);
+     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+a.js:4:0: WARNING - [JSC_WRONG_ARGUMENT_COUNT] Function alert: called with 7 argument(s). Function requires at least 1 argument(s) and no more than 1 argument(s).
+  4| alert(v1, v2, v3, v4, v5, v6, v7);
+     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+0 error(s), 2 warning(s), 100.0% typed

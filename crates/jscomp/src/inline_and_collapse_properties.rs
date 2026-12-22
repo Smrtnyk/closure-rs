@@ -35,6 +35,7 @@ use crate::{
     destructuring_global_name_extractor::DestructuringGlobalNameExtractor,
     diagnostic_type::DiagnosticType,
     evaluation_order::{EvaluationOrder, ExecutionOrderCheck},
+    focused_traversal::{Focused, FocusedCallback, PathMarks},
     global_namespace::{
         AstChange, DecisionsLog, GlobalNamespace, Inlinability, Name, Ref, RefBasedAstChange,
         SimpleAstChange,
@@ -42,7 +43,8 @@ use crate::{
     js_chunk::JSChunk,
     js_error::JSError,
     node_traversal::{
-        AbstractPostOrderCallbackInterface, Callback, ExternsSkippingCallback, NodeTraversal,
+        AbstractPostOrderCallback, AbstractPostOrderCallbackInterface, ExternsSkippingCallback,
+        NodeTraversal,
     },
     node_util::NodeUtil,
     process_common_js_modules::ProcessCommonJSModules,
@@ -59,7 +61,7 @@ use closure_rhino::{
     ir::IR,
     js_string::JsString,
     jsdoc_info::JSDocInfo,
-    node::{Ast, NodeId, Prop, WatchedName},
+    node::{Ast, NodeId, Prop, TokenSet, WatchedName},
     token::Token,
     token_stream::TokenStream,
 };
@@ -728,7 +730,9 @@ impl AggressiveInlineAliases {
             NodeTraversal::traverse(
                 compiler,
                 root,
-                &mut RewriteSimpleDestructuringAliases::callback(self.ast_factory.clone().unwrap()),
+                &mut Focused::new(&mut RewriteSimpleDestructuringAliases::callback(
+                    self.ast_factory.clone().unwrap(),
+                )),
             );
         }
 
@@ -1805,10 +1809,8 @@ struct RewriteSimpleDestructuringAliases {
 impl RewriteSimpleDestructuringAliases {
     /// Rust-only: the `AbstractPostOrderCallback` instance.
     // port: InlineAndCollapseProperties.RewriteSimpleDestructuringAliases#RewriteSimpleDestructuringAliases
-    fn callback(ast_factory: Rc<AstFactory>) -> impl Callback {
-        crate::node_traversal::AbstractPostOrderCallback::new(RewriteSimpleDestructuringAliases {
-            ast_factory,
-        })
+    fn callback(ast_factory: Rc<AstFactory>) -> AbstractPostOrderCallback<Self> {
+        AbstractPostOrderCallback::new(RewriteSimpleDestructuringAliases { ast_factory })
     }
 
     // port: InlineAndCollapseProperties.RewriteSimpleDestructuringAliases#isSimpleDestructuringAlias
@@ -1922,6 +1924,23 @@ impl RewriteSimpleDestructuringAliases {
             key = k.get_next(t);
         }
         insertion_point
+    }
+}
+
+impl FocusedCallback for AbstractPostOrderCallback<RewriteSimpleDestructuringAliases> {
+    /// Rust-only (performance divergence): `visit` acts on simple aliases only, and what it makes
+    /// of one is no simple alias and is not in another one.
+    fn mark_script(&mut self, ast: &Ast, script: NodeId, marks: &mut PathMarks) {
+        static CONSTS: TokenSet = TokenSet::of(&[Token::CONST]);
+        script.skim_subtree(ast, &CONSTS, |n, _| {
+            if n.get_first_child(ast)
+                .is_none_or(|child| child.is_destructuring_lhs(ast))
+                && RewriteSimpleDestructuringAliases::is_simple_destructuring_alias(ast, n)
+            {
+                marks.mark_path(ast, n);
+            }
+            true
+        });
     }
 }
 
@@ -2406,7 +2425,9 @@ impl InlineAliases {
         }
         NodeTraversal::traverse_roots(
             compiler,
-            &mut ExternsSkippingCallback::new(AliasesInliner { outer: self }),
+            &mut Focused::new(&mut ExternsSkippingCallback::new(AliasesInliner {
+                outer: self,
+            })),
             externs,
             root,
         );
@@ -2671,6 +2692,22 @@ impl AstFactoryStaticScope<Compiler> for NamespaceStaticScope<'_> {
             slot.get_declaration(&namespace)
                 .and_then(|declaration| declaration.get_node(&namespace)),
         )
+    }
+}
+
+impl FocusedCallback for ExternsSkippingCallback<AliasesInliner<'_>> {
+    /// Rust-only (performance divergence): an alias is a NAME, or a GETPROP on one, whose string
+    /// starts an alias; the GETPROPs are in the path to it. The traversal removes aliases (cycles)
+    /// but adds none, and a name it makes takes the place of a marked node.
+    fn mark_script(&mut self, ast: &Ast, script: NodeId, marks: &mut PathMarks) {
+        static NAMES: TokenSet = TokenSet::of(&[Token::NAME]);
+        let alias_roots = &self.callback().outer.alias_roots;
+        script.skim_subtree(ast, &NAMES, |n, _| {
+            if alias_roots.contains(n.get_string_ref(ast)) {
+                marks.mark_path(ast, n);
+            }
+            true
+        });
     }
 }
 

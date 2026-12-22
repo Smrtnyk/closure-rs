@@ -1,0 +1,33 @@
+externs.zip//nonstandard_fileapi.js:32:15: ERROR - [JSC_STRICT_INEXISTENT_PROPERTY] Property webkitSlice never defined on Object
+  32| Blob.prototype.webkitSlice = function(start, end, contentType) {};
+                     ^^^^^^^^^^^
+
+externs.zip//nonstandard_fileapi.js:43:15: ERROR - [JSC_STRICT_INEXISTENT_PROPERTY] Property mozSlice never defined on Object
+  43| Blob.prototype.mozSlice = function(start, end, contentType) {};
+                     ^^^^^^^^
+
+externs.zip//w3c_fileapi.js:46:15: ERROR - [JSC_STRICT_INEXISTENT_PROPERTY] Property size never defined on Object
+  46| Blob.prototype.size;
+                     ^^^^
+
+externs.zip//w3c_fileapi.js:52:15: ERROR - [JSC_STRICT_INEXISTENT_PROPERTY] Property type never defined on Object
+  52| Blob.prototype.type;
+                     ^^^^
+
+externs.zip//w3c_fileapi.js:62:15: ERROR - [JSC_STRICT_INEXISTENT_PROPERTY] Property slice never defined on Object
+  62| Blob.prototype.slice = function(start, length, opt_contentType) {};
+                     ^^^^^
+
+externs.zip//w3c_fileapi.js:69:15: ERROR - [JSC_STRICT_INEXISTENT_PROPERTY] Property arrayBuffer never defined on Object
+  69| Blob.prototype.arrayBuffer = function() {};
+                     ^^^^^^^^^^^
+
+externs.zip//w3c_fileapi.js:76:15: ERROR - [JSC_STRICT_INEXISTENT_PROPERTY] Property bytes never defined on Object
+  76| Blob.prototype.bytes = function() {};
+                     ^^^^^
+
+externs.zip//w3c_fileapi.js:83:15: ERROR - [JSC_STRICT_INEXISTENT_PROPERTY] Property text never defined on Object
+  83| Blob.prototype.text = function() {};
+                     ^^^^
+
+8 error(s), 0 warning(s), 100.0% typed

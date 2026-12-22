@@ -21,6 +21,7 @@ use crate::{
     control_flow_analysis::ControlFlowAnalysis,
     control_flow_graph::{Branch, ControlFlowGraph},
     diagnostic_type::DiagnosticType,
+    focused_traversal::PathMarks,
     graph::{
         adjacency_graph::AdjacencyGraph,
         annotatable::Annotatable,
@@ -37,7 +38,7 @@ use closure_rhino::{
     check_state,
     fast_hash::IndexSet,
     jscomp_base::tri::Tri,
-    node::{Ast, NodeId},
+    node::{Ast, NodeId, TokenSet},
     token::Token,
 };
 use std::sync::LazyLock;
@@ -75,7 +76,9 @@ static SHORTCUT_MODE: LazyLock<ShortcutMode> =
 /// gives up on a statement after one that cannot complete, on a condition with a known boolean
 /// value (a branch is not followed), on a `for` without a condition, on a `for` whose increment
 /// follows only a body that cannot complete, and on `do`, `switch`, `try`, labels, `with`,
-/// labeled jumps and synthetic blocks, whose edges depend on more than this.
+/// labeled jumps and synthetic blocks, whose edges depend on more than this. It also gives up on a
+/// function in the head of a loop that is a graph node itself: such a node has no place in the
+/// order of the nodes, which Java stops at with an internal error.
 pub(crate) fn needs_no_graph(ast: &Ast, root: NodeId) -> bool {
     // Whether `n` can complete normally; None when unsure.
     fn statement(ast: &Ast, n: NodeId) -> Option<bool> {
@@ -133,7 +136,9 @@ pub(crate) fn needs_no_graph(ast: &Ast, root: NodeId) -> bool {
                 let condition = init.get_next(ast)?;
                 let increment = condition.get_next(ast)?;
                 let body = increment.get_next(ast)?;
-                if condition.is_empty(ast)
+                if init.is_function(ast)
+                    || increment.is_function(ast)
+                    || condition.is_empty(ast)
                     || NodeUtil::get_boolean_value(ast, condition) != Tri::UNKNOWN
                 {
                     return None;
@@ -144,6 +149,9 @@ pub(crate) fn needs_no_graph(ast: &Ast, root: NodeId) -> bool {
                 Some(true)
             }
             Token::FOR_IN | Token::FOR_OF | Token::FOR_AWAIT_OF => {
+                if n.get_second_child(ast)?.is_function(ast) {
+                    return None;
+                }
                 statement(ast, n.get_last_child(ast)?)?;
                 Some(true)
             }
@@ -530,6 +538,80 @@ impl Callback for CheckUnreachableCode<'_> {
 
     fn visit(&mut self, t: &mut NodeTraversal<'_>, n: NodeId, parent: Option<NodeId>) {
         Callback::visit(&mut self.base, t, n, parent)
+    }
+
+    /// Every CFG root is looked at here, as `enterScope` would: `needs_no_graph` settles most, and
+    /// `reports_nothing` computes the graphs of the others (on worker threads when there are
+    /// many). Only the code of a root with a node to report is marked. A root whose check panics
+    /// is marked too, so that the traversal meets the panic where Java would throw.
+    fn mark_paths(
+        &mut self,
+        compiler: &mut crate::AbstractCompiler,
+        root: NodeId,
+        marks: &mut PathMarks,
+    ) -> bool {
+        static CFG_ROOTS: TokenSet =
+            TokenSet::of(&[Token::FUNCTION, Token::MODULE_BODY, Token::BLOCK]);
+        if *SHORTCUT_MODE != ShortcutMode::On
+            || *crate::parallel_parse::PARALLEL_ANALYSIS == ParallelAnalysisMode::Verify
+            || !NodeUtil::is_valid_cfg_root(compiler, root)
+        {
+            return false;
+        }
+        let ast: &Ast = compiler;
+        let mut graph_roots = Vec::new();
+        if !needs_no_graph(ast, root) {
+            graph_roots.push(root);
+        }
+        root.skim_subtree(ast, &CFG_ROOTS, |n, token| {
+            if n != root
+                && (token != Token::BLOCK || NodeUtil::is_class_static_block(ast, n))
+                && !needs_no_graph(ast, n)
+            {
+                graph_roots.push(n);
+            }
+            true
+        });
+        let can_continue_after_errors = compiler.get_options().can_continue_after_errors();
+        let check = |&cfg_root: &NodeId| {
+            crate::parallel_parse::catch_unwind_quietly(|| {
+                Self::reports_nothing(ast, can_continue_after_errors, cfg_root)
+            })
+            .filter(|&clean| clean)
+            .map(|_| cfg_root)
+        };
+        let threads = if *crate::parallel_parse::PARALLEL_ANALYSIS == ParallelAnalysisMode::Off {
+            1
+        } else {
+            crate::parallel_parse::parallel_thread_count(
+                graph_roots.len(),
+                PRECHECK_MIN_ROOTS_PER_THREAD,
+                8,
+            )
+        };
+        let clean: IndexSet<NodeId> = if threads < 2 {
+            graph_roots.iter().filter_map(check).collect()
+        } else {
+            crate::parallel_parse::run_scoped_indexed(
+                "closure-unreachable",
+                threads,
+                &graph_roots,
+                |_, cfg_root| check(cfg_root),
+            )
+            .into_iter()
+            .flatten()
+            .map(|(_, cfg_root)| cfg_root)
+            .collect()
+        };
+        for &cfg_root in &graph_roots {
+            if !clean.contains(&cfg_root) {
+                marks.mark_subtree_without_functions(ast, cfg_root);
+            }
+        }
+        // The traversal needs no graph for the others.
+        self.base.set_skip_roots(clean);
+        self.prechecked = true;
+        true
     }
 
     fn as_scoped_callback(&mut self) -> Option<&mut dyn ScopedCallback> {

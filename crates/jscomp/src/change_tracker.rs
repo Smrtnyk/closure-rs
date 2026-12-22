@@ -109,6 +109,23 @@ impl ChangeTracker {
         self.notify_change_handlers();
     }
 
+    /// Rust-only (performance divergence): `count` calls of `report_change_to_change_scope` with
+    /// the same scope, one after the other.
+    pub fn report_changes_to_change_scope(
+        &mut self,
+        ast: &mut Ast,
+        change_scope_root: NodeId,
+        count: u32,
+    ) {
+        if count > 0 {
+            if !change_scope_root.is_deleted(ast) {
+                self.change_stamp
+                    .fetch_add(count as i32 - 1, Ordering::Relaxed);
+            }
+            self.report_change_to_change_scope(ast, change_scope_root);
+        }
+    }
+
     // port: ChangeTracker#markNewScopesChanged
     pub fn mark_new_scopes_changed(&mut self, ast: &mut Ast, node: NodeId) {
         if node.is_function(ast) {
@@ -263,6 +280,32 @@ mod tests {
         let block = IR::block_with_child(&mut ast, attached_node);
         IR::function(&mut ast, name, params, block);
         change_tracker.report_change_to_enclosing_scope(&mut ast, attached_node);
+    }
+    #[test]
+    fn several_changes_at_once_are_as_many_changes() {
+        let state = |report: fn(&mut ChangeTracker, &mut Ast, NodeId)| {
+            let mut change_tracker = ChangeTracker::new();
+            let mut ast = Ast::new();
+            let function = foo(&mut ast);
+            let script = IR::script_with_children(&mut ast, &[function]);
+            let externs = IR::root(&mut ast, &[script]);
+            change_tracker.set_externs_root(externs);
+            report(&mut change_tracker, &mut ast, script);
+            (
+                change_tracker.get_change_stamp(),
+                script.get_change_time(&ast),
+            )
+        };
+        let one_by_one = state(|change_tracker, ast, script| {
+            for _ in 0..5 {
+                change_tracker.report_change_to_change_scope(ast, script);
+            }
+        });
+        let at_once = state(|change_tracker, ast, script| {
+            change_tracker.report_changes_to_change_scope(ast, script, 0);
+            change_tracker.report_changes_to_change_scope(ast, script, 5);
+        });
+        assert_eq!(at_once, one_by_one);
     }
     // port: ChangeTrackerTest#testGetChangesAndDeletions_baseline
     #[test]

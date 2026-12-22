@@ -48,10 +48,15 @@
     clippy::question_mark
 )]
 //! Rhino's Node API, with object identity represented by arena handles.
+mod property_declaration;
+mod range_conversion;
+mod skim;
 pub mod snapshot;
 mod snapshot_watch;
 pub mod typed_snapshot;
-pub use snapshot_watch::SnapshotUse;
+pub use range_conversion::{DocConversion, PendingColors};
+pub use skim::TokenSet;
+pub use snapshot_watch::{ParsedNodes, ScriptRecord, SnapshotUse};
 
 use crate::fast_hash::IndexSet;
 use crate::input_id::InputId;
@@ -259,7 +264,11 @@ pub enum PropValue {
     Int(i32),
     Object(ObjectProp),
 }
+/// Rust-only (performance divergence): the alignment makes the shared allocation 64 bytes, which
+/// it took anyway: mimalloc's aligned allocation is quick for powers of two and over-allocates for
+/// other sizes.
 #[derive(Debug)]
+#[repr(align(16))]
 pub struct PropListItem {
     pub prop_type: u8,
     pub value: PropValue,
@@ -487,6 +496,12 @@ impl SubtreeTokens {
     fn of(token: Token) -> u8 {
         Self::GROUPS[token as usize]
     }
+    /// Whether the groups of the subtree were collected; if not, every group is possible.
+    #[inline]
+    pub fn is_known(self) -> bool {
+        // No group uses the highest bit.
+        self.0 & 0x80 == 0
+    }
     #[inline]
     pub fn may_have_function_or_class(self) -> bool {
         self.0 & Self::FUNCTION_OR_CLASS != 0
@@ -654,6 +669,17 @@ struct C(NodeId);
 //   `prop_list_head`, e.g., an unusual non-1 int or object value or raw `set_prop_list_head`).
 const _: () = assert!(Prop::VALUES.len() <= 58);
 const PROP_BITS_MASK: u64 = (1u64 << 58) - 1;
+/// Rust-only: the properties that `validateProperties` looks at.
+const VALIDATED_MASK: u64 = (1u64 << Prop::IS_PARENTHESIZED as u8)
+    | (1u64 << Prop::ARROW_FN as u8)
+    | (1u64 << Prop::ASYNC_FN as u8)
+    | (1u64 << Prop::SYNTHETIC as u8)
+    | (1u64 << Prop::COLOR_FROM_CAST as u8)
+    | (1u64 << Prop::START_OF_OPT_CHAIN as u8)
+    | (1u64 << Prop::CONSTANT_VAR_FLAGS as u8)
+    | (1u64 << Prop::SYNTHESIZED_UNFULFILLED_NAME_DECLARATION as u8)
+    | (1u64 << Prop::CLOSURE_UNAWARE_SHADOW as u8)
+    | (1u64 << Prop::SCRIPT_JSDOC_TAGS as u8);
 const PROP_MASK_CONST_SHIFT: u32 = 58;
 const PROP_MASK_CONST_BITS: u64 = 0b11u64 << PROP_MASK_CONST_SHIFT;
 const PROP_MASK_SPILLED_INLINE: u64 = 1u64 << 63;
@@ -863,7 +889,7 @@ fn prop_list_summary(head: Option<&Arc<PropListItem>>) -> (u64, Option<&Arc<JSDo
 )]
 pub struct NodeId(NonZeroU32);
 /// Rust-only: how `Ast::append_preparsed` renumbered the nodes of a preparse arena.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PreparsedIdMap {
     base: u32,
     bound_at: Option<u32>,
@@ -1281,6 +1307,8 @@ pub struct Ast {
     /// The getter/setter and object-literal passes alternate their token selections.
     token_candidates: [Option<Box<TokenCandidates>>; 2],
     snapshot_watches: snapshot_watch::Watches,
+    /// Rust-only (performance divergence): see `take_replaced_props`.
+    replaced_props: Vec<Arc<PropListItem>>,
     /// Rust-only (performance divergence): the nodes whose children, token or string changed since
     /// the last `take_changed_nodes`, in order, without immediate repeats.
     changed_nodes: Vec<NodeId>,
@@ -1914,9 +1942,7 @@ impl Ast {
                 ) {
                     return 1;
                 }
-                std::thread::available_parallelism()
-                    .map_or(1, std::num::NonZeroUsize::get)
-                    .min(8)
+                crate::helper_threads::available_cpus().min(8)
             });
             cpus.min(work_items)
         }
@@ -2200,34 +2226,31 @@ impl Ast {
                         let scripts_ref: &[NodeId] = &uncached_children;
                         let next_idx = std::sync::atomic::AtomicUsize::new(0);
                         type ScriptSizeBatch = (Vec<(u32, u16, u8)>, Vec<(NodeId, u32)>);
-                        let results: Vec<ScriptSizeBatch> = std::thread::scope(|scope| {
-                            let mut handles = Vec::with_capacity(threads);
-                            for _ in 0..threads {
-                                let next_idx = &next_idx;
-                                handles.push(scope.spawn(move || {
-                                    let mut stack = Vec::new();
-                                    let mut small_out = Vec::new();
-                                    let mut large_out = Vec::new();
-                                    loop {
-                                        let i = next_idx
-                                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                        if i >= scripts_ref.len() {
-                                            break;
-                                        }
-                                        count_script_readonly(
-                                            links_ref,
-                                            large_ref,
-                                            scripts_ref[i],
-                                            &mut stack,
-                                            &mut small_out,
-                                            &mut large_out,
-                                        );
+                        let results: Vec<ScriptSizeBatch> = crate::helper_threads::run_on_threads(
+                            threads,
+                            std::thread::Builder::new,
+                            || {
+                                let mut stack = Vec::new();
+                                let mut small_out = Vec::new();
+                                let mut large_out = Vec::new();
+                                loop {
+                                    let i =
+                                        next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                    if i >= scripts_ref.len() {
+                                        break;
                                     }
-                                    (small_out, large_out)
-                                }));
-                            }
-                            handles.into_iter().map(|h| h.join().unwrap()).collect()
-                        });
+                                    count_script_readonly(
+                                        links_ref,
+                                        large_ref,
+                                        scripts_ref[i],
+                                        &mut stack,
+                                        &mut small_out,
+                                        &mut large_out,
+                                    );
+                                }
+                                (small_out, large_out)
+                            },
+                        );
                         for (small_out, large_out) in results {
                             for (idx, clamped, tokens) in small_out {
                                 self.links[idx as usize].set_subtree_size(clamped, tokens);
@@ -3673,23 +3696,65 @@ impl NodeId {
         }
         self
     }
+    /// Rust-only: whether any node of the arena, in the tree or not, has the property `prop`.
+    pub fn any_node_has_prop(ast: &Ast, prop: Prop) -> bool {
+        let bit = 1u64 << prop as u8;
+        // The chunks keep the loop simple enough for vector instructions.
+        ast.prop_masks
+            .as_slice()
+            .chunks(4096)
+            .any(|masks| masks.iter().fold(0, |all, mask| all | mask) & bit != 0)
+    }
+
+    /// The properties `validate_properties` checks.
+    const VALIDATED_MASK: u64 = (1u64 << Prop::IS_PARENTHESIZED as u8)
+        | (1u64 << Prop::ARROW_FN as u8)
+        | (1u64 << Prop::ASYNC_FN as u8)
+        | (1u64 << Prop::SYNTHETIC as u8)
+        | (1u64 << Prop::COLOR_FROM_CAST as u8)
+        | (1u64 << Prop::START_OF_OPT_CHAIN as u8)
+        | (1u64 << Prop::CONSTANT_VAR_FLAGS as u8)
+        | (1u64 << Prop::SYNTHESIZED_UNFULFILLED_NAME_DECLARATION as u8)
+        | (1u64 << Prop::CLOSURE_UNAWARE_SHADOW as u8)
+        | (1u64 << Prop::SCRIPT_JSDOC_TAGS as u8);
+
+    /// Rust-only (performance divergence): whether this is one of the most frequent expressions, a
+    /// name, property access, string, `this`, `true`, `false` or `null`, that AstValidator finds
+    /// nothing wrong with, apart from the object of the property access: it has the children and
+    /// the string that it must have, and no property that has to be validated (the flags of a
+    /// constant are valid at a name).
+    #[inline]
+    pub fn is_plainly_valid(self, ast: &Ast) -> bool {
+        const CONSTANT: u64 = 1u64 << Prop::CONSTANT_VAR_FLAGS as u8;
+        let index = self.arena_index();
+        let link = &ast.links[index];
+        let string = ast.strings[index];
+        let (valid, valid_props) = match link.token {
+            Token::NAME => (
+                link.first.is_none() && string.is_some_and(|s| !s.is_empty()),
+                CONSTANT,
+            ),
+            Token::GETPROP => (
+                string.is_some_and(|s| !s.is_empty())
+                    && link
+                        .first
+                        .is_some_and(|object| ast[L(object)].next.is_none()),
+                0,
+            ),
+            Token::STRINGLIT => (link.first.is_none() && string.is_some(), 0),
+            Token::THIS | Token::TRUE | Token::FALSE | Token::NULL => (link.first.is_none(), 0),
+            _ => (false, 0),
+        };
+        valid && ast.prop_masks[index] & PROP_BITS_MASK & Self::VALIDATED_MASK & !valid_props == 0
+    }
+
     // port: Node#validateProperties
     #[inline]
     pub fn validate_properties(self, ast: &Ast, consumer: impl FnMut(String)) {
-        const VALIDATED_MASK: u64 = (1u64 << Prop::IS_PARENTHESIZED as u8)
-            | (1u64 << Prop::ARROW_FN as u8)
-            | (1u64 << Prop::ASYNC_FN as u8)
-            | (1u64 << Prop::SYNTHETIC as u8)
-            | (1u64 << Prop::COLOR_FROM_CAST as u8)
-            | (1u64 << Prop::START_OF_OPT_CHAIN as u8)
-            | (1u64 << Prop::CONSTANT_VAR_FLAGS as u8)
-            | (1u64 << Prop::SYNTHESIZED_UNFULFILLED_NAME_DECLARATION as u8)
-            | (1u64 << Prop::CLOSURE_UNAWARE_SHADOW as u8)
-            | (1u64 << Prop::SCRIPT_JSDOC_TAGS as u8);
         let present = ast.prop_masks[self.arena_index()] & PROP_BITS_MASK;
         // Rust-only (performance divergence): inline only the common empty
         // check. A ROOT must still reject any property, including unvalidated ones.
-        let bits = present & VALIDATED_MASK;
+        let bits = present & Self::VALIDATED_MASK;
         if bits != 0 || (present != 0 && self.is_root(ast)) {
             self.validate_property_bits(ast, bits, consumer);
         }
@@ -4524,6 +4589,11 @@ impl NodeId {
                 && !n.has_children(ast)
             {
                 snapshot_watch::PARAM_NAME
+                    | if s.is_empty() {
+                        snapshot_watch::NAME
+                    } else {
+                        0
+                    }
             } else {
                 snapshot_watch::NAME
             };
@@ -6255,19 +6325,23 @@ impl NodeId {
         matches!(ast.node_type_slot(self), Some(NodeType::Color(_)))
     }
     // port: Node#getJSType
+    #[inline]
     pub fn get_jstype(self, ast: &Ast) -> Option<TypeId> {
         match ast.node_type_slot(self) {
             None => None,
             Some(NodeType::JSType(t)) => Some(t),
-            Some(NodeType::Color(_)) => {
-                check_state!(
-                    false,
-                    "Cannot call getJSType() on a node with optimization Color: %s",
-                    self.to_string_with_options(ast, true, false, false)
-                );
-                unreachable!()
-            }
+            Some(NodeType::Color(_)) => self.fail_get_jstype_with_color(ast),
         }
+    }
+    #[cold]
+    #[inline(never)]
+    fn fail_get_jstype_with_color(self, ast: &Ast) -> ! {
+        check_state!(
+            false,
+            "Cannot call getJSType() on a node with optimization Color: %s",
+            self.to_string_with_options(ast, true, false, false)
+        );
+        unreachable!()
     }
     // port: Node#getJSTypeRequired
     pub fn get_jstype_required(self, ast: &Ast) -> TypeId {
@@ -6311,6 +6385,15 @@ impl NodeId {
                 );
                 unreachable!()
             }
+        }
+    }
+    /// Rust-only: the slot of this node's color (`Ast::color_slot_of`), equal for all nodes that got
+    /// the same color object. `None` when the node has no color.
+    #[inline]
+    pub fn get_color_slot(self, ast: &Ast) -> Option<u32> {
+        match ast.node_type_slot(self) {
+            Some(NodeType::Color(slot)) => Some(slot),
+            _ => None,
         }
     }
     // port: Node#setColor

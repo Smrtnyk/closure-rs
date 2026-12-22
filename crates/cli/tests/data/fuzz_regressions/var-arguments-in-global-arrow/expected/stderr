@@ -1,0 +1,13 @@
+a.js:1:16: ERROR - [JSC_VAR_MULTIPLY_DECLARED_ERROR] Variable arguments declared more than once. First occurrence: externs.zip//es3.js:246:4
+  1| x = () => { var arguments; };
+                     ^^^^^^^^^
+
+a.js:2:16: ERROR - [JSC_VAR_MULTIPLY_DECLARED_ERROR] Variable arguments declared more than once. First occurrence: externs.zip//es3.js:246:4
+  2| y = () => { var arguments; var arguments; };
+                     ^^^^^^^^^
+
+a.js:2:31: ERROR - [JSC_VAR_MULTIPLY_DECLARED_ERROR] Variable arguments declared more than once. First occurrence: externs.zip//es3.js:246:4
+  2| y = () => { var arguments; var arguments; };
+                                    ^^^^^^^^^
+
+3 error(s), 0 warning(s)

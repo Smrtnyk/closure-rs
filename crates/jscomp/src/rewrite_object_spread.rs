@@ -21,13 +21,18 @@ use crate::{
     AbstractCompiler,
     ast_factory::AstFactory,
     compiler_pass::CompilerPass,
+    focused_traversal::{Focused, FocusedCallback, PathMarks},
     node_traversal::{Callback, NodeTraversal},
     transpilation_namespace::TranspilationNamespace,
     transpilation_passes::TranspilationPasses,
 };
 use closure_parsing::parser::feature_set::{Feature, FeatureSet};
 use closure_rhino::check_state;
-use closure_rhino::{check_argument, check_not_null, node::NodeId, token::Token};
+use closure_rhino::{
+    check_argument, check_not_null,
+    node::{Ast, NodeId, TokenSet},
+    token::Token,
+};
 
 // port: RewriteObjectSpread#transpiledFeatures
 fn transpiled_features() -> FeatureSet {
@@ -143,12 +148,33 @@ impl CompilerPass for RewriteObjectSpread {
     // port: RewriteObjectSpread#process
     fn process(&mut self, compiler: &mut AbstractCompiler, _externs: NodeId, root: NodeId) {
         check_state!(compiler.get_life_cycle_stage().is_normalized());
-        TranspilationPasses::process_transpile(compiler, root, transpiled_features(), &mut [self]);
+        // Rust-only (performance divergence): only the paths to object literals with a spread are
+        // traversed.
+        TranspilationPasses::process_transpile(
+            compiler,
+            root,
+            transpiled_features(),
+            &mut [&mut Focused::new(self)],
+        );
         TranspilationPasses::maybe_mark_features_as_transpiled_away(
             compiler,
             root,
             transpiled_features(),
         );
+    }
+}
+
+impl FocusedCallback for RewriteObjectSpread {
+    fn mark_script(&mut self, ast: &Ast, script: NodeId, marks: &mut PathMarks) {
+        static SPREADS: TokenSet = TokenSet::of(&[Token::OBJECT_SPREAD, Token::ITER_SPREAD]);
+        script.skim_subtree(ast, &SPREADS, |n, _| {
+            if n.get_parent(ast)
+                .is_some_and(|parent| parent.is_object_lit(ast))
+            {
+                marks.mark_path(ast, n);
+            }
+            true
+        });
     }
 }
 

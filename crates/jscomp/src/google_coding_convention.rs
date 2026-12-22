@@ -89,6 +89,11 @@ impl CodingConvention for GoogleCodingConvention {
         let start = pos.map_or(0, |p| p + 1);
         Self::is_constant_key_range(name, start, name.length())
     }
+    /// `is_constant` tests the part after the last `$`, which has to start with an upper-case
+    /// letter.
+    fn numbered_names_are_not_constant(&self) -> bool {
+        true
+    }
     // port: GoogleCodingConvention#isConstantKey
     fn is_constant_key(&self, name: &JsString) -> bool {
         Self::is_constant_key_range(name, 0, name.length())

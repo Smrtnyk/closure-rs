@@ -18,7 +18,7 @@
 
 // Keep Java nested conditionals and nested loader class names.
 #![allow(clippy::collapsible_if, clippy::enum_variant_names)]
-mod bundled_externs;
+pub(crate) mod bundled_externs;
 pub(crate) mod bundled_script;
 pub(crate) mod declarations;
 mod line_count;
@@ -102,6 +102,18 @@ impl SourceCode {
             Self::Text(text) => text,
             Self::Bundled(resource) => resource.text().clone(),
         }
+    }
+}
+/// Whether `path` leads to a regular file that every reader opens anew, at its start. A name below
+/// `/dev` or `/proc` may stand for a file that is open already, as `/dev/stdin` does.
+fn is_regular_file(path: &Path) -> bool {
+    let opened_anew = |path: &Path| !path.starts_with("/dev") && !path.starts_with("/proc");
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_symlink() => {
+            fs::canonicalize(path).is_ok_and(|target| opened_anew(&target) && target.is_file())
+        }
+        Ok(metadata) => metadata.is_file() && opened_anew(path),
+        Err(_) => false,
     }
 }
 impl SourceFile {
@@ -226,6 +238,9 @@ impl SourceFile {
         if let Some(code) = self.state.lock().unwrap().code.clone() {
             return Ok(code);
         }
+        if !self.can_be_read_again() {
+            return self.read_source();
+        }
         let code = self.loader.load_uncached_code()?;
         // set_code_and_do_bookkeeping
         if let SourceCode::Text(text) = &code
@@ -234,6 +249,21 @@ impl SourceFile {
             return Ok(SourceCode::Text(text.substring_from(1)));
         }
         Ok(code)
+    }
+    /// Rust-only: the file this source's code is read from, `None` for code that is in memory from
+    /// the start.
+    pub fn file_read(&self) -> Option<&Path> {
+        match &self.loader {
+            CodeLoader::OnDisk { relative_path, .. } => Some(relative_path),
+            CodeLoader::AtZip { zip_name, .. } => Some(Path::new(zip_name)),
+            CodeLoader::Preloaded { .. } | CodeLoader::StubSourceFileCodeLoader => None,
+        }
+    }
+    /// Rust-only: whether reading the code gives the same text each time, and at once, while nobody
+    /// writes its file: code in memory or a regular file. A pipe has its text for one reader, and
+    /// may keep that one waiting: only the compiler reads it, where Java does.
+    pub fn can_be_read_again(&self) -> bool {
+        self.file_read().is_none_or(is_regular_file)
     }
     /// Rust-only (performance divergence): whether this file's code (`get_code`) is known to be
     /// `other`'s from their bytes alone, without decoding either: both are files on disk read with

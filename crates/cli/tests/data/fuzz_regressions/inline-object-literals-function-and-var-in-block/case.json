@@ -1,0 +1,15 @@
+{
+ "argv": [
+  "--js",
+  "a.js",
+  "-O",
+  "SIMPLE",
+  "--js_output_file",
+  "out/out.js"
+ ],
+ "origin": "a block declares a function and a var with the same name; the reference sites of the body bound the name to the var, so that InlineObjectLiterals deleted the assignment to the function (review of the fixes of 20261216.1.0, wrong in earlier releases)",
+ "exit_code": 0,
+ "outputs": [
+  "out/out.js"
+ ]
+}

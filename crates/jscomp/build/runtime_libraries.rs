@@ -18,6 +18,9 @@
 //! resource. Other package layouts use the compiler's ordinary TypedAST loader.
 use crate::protobuf::{CodedInputStream, Message};
 use crate::source_file_proto::{Loader, SourceFileProto, SourceKind};
+use crate::type_pointers::{OFFSET_TO_AXIOMATIC_COLOR, TypePointers};
+use crate::types_proto::{TypePool, TypeProtoKindCase};
+use closure_rhino::jscomp_colors::color_id::ColorId;
 use std::{collections::BTreeMap, fmt::Write, fs, ops::Range, path::Path};
 
 fn message(input: &mut CodedInputStream<'_>, offset: usize) -> Option<Range<usize>> {
@@ -25,6 +28,43 @@ fn message(input: &mut CodedInputStream<'_>, offset: usize) -> Option<Range<usiz
     let start = offset + input.get_total_bytes_read();
     input.read_raw_bytes(size).ok()?;
     Some(start..start + size)
+}
+
+/// The color ids of the pool's types (`ColorPool#createTrimmedOffsetToId`), or `None` if the pool
+/// is malformed, which the general loader reports.
+fn color_ids(types: &TypePool) -> Option<Vec<ColorId>> {
+    let types = types.get_type_list();
+    let mut ids = vec![None; types.len()];
+    for (id, proto) in ids.iter_mut().zip(types) {
+        match proto.get_kind_case() {
+            TypeProtoKindCase::OBJECT => {
+                *id = Some(ColorId::from_byte_string(proto.get_object().get_uuid()));
+            }
+            TypeProtoKindCase::UNION => {}
+            _ => return None,
+        }
+    }
+    // The members of a union have to be objects here (the original also allows an earlier union).
+    let of_objects = ids.clone();
+    for (id, proto) in ids.iter_mut().zip(types) {
+        if proto.get_kind_case() == TypeProtoKindCase::UNION {
+            let members = proto.get_union().get_union_member_list();
+            if members.len() < 2 {
+                return None;
+            }
+            let of_member = |&pointer: &i32| {
+                if TypePointers::is_axiomatic(pointer) {
+                    let color = OFFSET_TO_AXIOMATIC_COLOR.get(usize::try_from(pointer).ok()?)?;
+                    Some(color.get_id())
+                } else {
+                    *of_objects.get(TypePointers::trim_offset(pointer) as usize)?
+                }
+            };
+            let members: Vec<_> = members.iter().map(of_member).collect::<Option<_>>()?;
+            *id = Some(ColorId::union_from_iter(members.into_iter()));
+        }
+    }
+    ids.into_iter().collect()
 }
 
 fn index(bytes: &[u8]) -> Option<String> {
@@ -106,10 +146,25 @@ fn index(bytes: &[u8]) -> Option<String> {
     if !scripts.is_empty() {
         return None;
     }
+    let types = types?;
+    let ids = color_ids(&TypePool::parse_from(&bytes[types.clone()]).ok()?)?;
+    let mut by_id: Vec<_> = ids.iter().map(ColorId::right_aligned).zip(0u32..).collect();
+    by_id.sort_unstable();
+    if by_id.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+        return None;
+    }
     let mut out = format!(
-        "Some(Index {{ types: {:?}, strings: {:?}, summary: {:?}, synthetic: {synthetic}, files: &[\n",
-        types?, strings?, summary?,
+        "Some(Index {{ types: {types:?}, strings: {:?}, summary: {:?}, synthetic: {synthetic}, color_ids: &[\n",
+        strings?, summary?,
     );
+    for id in ids {
+        writeln!(out, "ColorId::from_unsigned({}),", id.right_aligned()).unwrap();
+    }
+    out.push_str("], by_color_id: &[\n");
+    for entry in by_id {
+        writeln!(out, "{entry:?},").unwrap();
+    }
+    out.push_str("], files: &[\n");
     for (source, script) in records {
         writeln!(out, "({source:?}, {script:?}),").unwrap();
     }
@@ -125,6 +180,8 @@ pub(super) fn generate(out: &Path) {
     println!("cargo:rerun-if-changed=build/runtime_libraries.rs");
     println!("cargo:rerun-if-changed=src/serialization/protobuf.rs");
     println!("cargo:rerun-if-changed=src/serialization/source_file_proto.rs");
+    println!("cargo:rerun-if-changed=src/serialization/type_pointers.rs");
+    println!("cargo:rerun-if-changed=src/serialization/types_proto.rs");
     let resource = closure_resources::jar::get_resource_as_stream(
         "com.google.javascript.jscomp.Compiler",
         "/runtime_libs.typedast",

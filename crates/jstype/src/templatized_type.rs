@@ -198,7 +198,7 @@ pub(crate) fn get_ctor_implemented_interfaces(
             resolved.push(after);
         }
     }
-    if let JSTypeKind::Templatized(data) = &mut reg.data_mut(id).kind {
+    if let JSTypeKind::Templatized(data) = &mut reg.data_mut_memo(id).kind {
         data.replacer = replacer;
     }
     resolved
@@ -226,7 +226,7 @@ pub(crate) fn get_ctor_extended_interfaces(
             resolved.push(after);
         }
     }
-    if let JSTypeKind::Templatized(data) = &mut reg.data_mut(id).kind {
+    if let JSTypeKind::Templatized(data) = &mut reg.data_mut_memo(id).kind {
         data.replacer = replacer;
     }
     resolved
@@ -305,7 +305,7 @@ pub(crate) fn get_property_type(
     ));
     let mut replacer = data(id, reg).replacer.clone();
     let result = result.map(|result| result.visit(reg, ast, &mut replacer));
-    if let JSTypeKind::Templatized(data) = &mut reg.data_mut(id).kind {
+    if let JSTypeKind::Templatized(data) = &mut reg.data_mut_memo(id).kind {
         data.replacer = replacer;
     }
     result

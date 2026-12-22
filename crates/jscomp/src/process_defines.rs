@@ -1211,7 +1211,8 @@ impl ProcessDefines {
 
     /// Rust-only (performance divergence): extracts the exact set of global/module root names
     /// that can be declared by `define_nodes`, or `None` if a full `GlobalNamespace` is needed
-    /// (complex target shape, or a check-mode define whose RHS may depend on another global const).
+    /// (complex target shape, a value with an assignment, or a check-mode define whose RHS may
+    /// depend on another global const).
     fn extract_define_watched_roots(
         &self,
         compiler: &AbstractCompiler,
@@ -1294,6 +1295,19 @@ impl ProcessDefines {
             n.is_name(ast).then(|| n.get_string(ast))
         }
 
+        // `NodeUtil#getBestJSDocInfo` also finds the JSDoc of a declaration or assignment for the
+        // targets of the assignments in its value, through `=`, `||`, `&&`, `?:` and `,`.
+        fn has_assignment(ast: &Ast, value: Option<NodeId>) -> bool {
+            let mut stack: Vec<NodeId> = value.into_iter().collect();
+            while let Some(n) = stack.pop() {
+                if n.is_assign(ast) {
+                    return true;
+                }
+                stack.extend(n.children(ast));
+            }
+            false
+        }
+
         fn collect_from_node(
             pass: &ProcessDefines,
             compiler: &AbstractCompiler,
@@ -1304,6 +1318,9 @@ impl ProcessDefines {
         ) -> bool {
             match node.get_token(ast) {
                 Token::NAME => {
+                    if has_assignment(ast, node.get_first_child(ast)) {
+                        return false;
+                    }
                     roots.insert(node.get_string(ast));
                     if check_mode && !node.is_from_externs(ast) {
                         let parent = node.get_parent(ast);
@@ -1363,6 +1380,9 @@ impl ProcessDefines {
                     let Some(root) = extract_qname_root(ast, lhs) else {
                         return false;
                     };
+                    if has_assignment(ast, lhs.get_next(ast)) {
+                        return false;
+                    }
                     roots.insert(root);
                     !(check_mode
                         && !node.is_from_externs(ast)
@@ -1670,5 +1690,40 @@ mod tests {
                 .get_slot(&mut compiler, &JsString::from("after"))
                 .is_none()
         );
+    }
+
+    /// The names that a namespace of the watched roots must hold: `NodeUtil#getBestJSDocInfo`
+    /// makes the target of an assignment in the value of a define a define, too.
+    #[test]
+    fn assignments_in_the_value_of_a_define_need_the_full_namespace() {
+        for (source, expected) in [
+            ("/** @define {number} */ var X = 1;", Some(vec!["X"])),
+            ("/** @define {number} */ a.b = !c;", Some(vec!["a"])),
+            ("var /** @define {number} */ X = (0, 1);", Some(vec!["X"])),
+            ("/** @define {number} */ var X = a.b = 1;", None),
+            ("var /** @define {number} */ X = a.b = 1;", None),
+            ("/** @define {number} */ var X = 1, Y = (a.b = 1);", None),
+            ("/** @define {number} */ X = a.b = 1;", None),
+            ("/** @define {number} */ X = y || (a.b = 1);", None),
+            ("/** @define {number} */ X = y ? 1 : (0, a.b = 1);", None),
+            ("/** @define {number} */ export var X = a.b = 1;", None),
+        ] {
+            let mut compiler = Compiler::new();
+            let input = Arc::new(SourceFile::from_code("input.js", source));
+            compiler.init(&[], &[input], CompilerOptions::new());
+            compiler.parse_inputs();
+            let root = compiler.get_js_root().unwrap();
+            let externs = compiler.get_externs_root().unwrap();
+            let pass = Builder::new(&compiler)
+                .set_mode(Mode::OPTIMIZE)
+                .build(&mut compiler);
+            let (defines, _) = ProcessDefines::collect_live_define_nodes(&compiler, externs, root);
+            assert_eq!(defines.len(), 1, "{source}");
+            let roots = pass.extract_define_watched_roots(&compiler, &defines);
+            let roots: Option<Vec<String>> =
+                roots.map(|roots| roots.iter().map(ToString::to_string).collect());
+            let expected = expected.map(|names| names.into_iter().map(String::from).collect());
+            assert_eq!(roots, expected, "{source}");
+        }
     }
 }

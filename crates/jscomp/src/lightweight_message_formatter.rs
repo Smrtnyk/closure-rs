@@ -83,8 +83,8 @@ impl LightweightMessageFormatter {
         let mut source_name = error.source_name().map(str::to_owned);
         let mut line_number = error.get_line_number();
         let mut charno = error.charno();
-        let mut b = String::new();
-        let mut bold_line = String::new();
+        let mut b = String::with_capacity(256);
+        let mut bold_line = String::with_capacity(160);
         let mapping = source.and_then(|s| {
             s.get_source_mapping(error.source_name(), error.get_line_number(), error.charno())
         });
@@ -219,7 +219,7 @@ impl LightweightMessageFormatter {
             b.push('\n');
             if format == SourceExcerpt::LINE
                 && charno >= 0
-                && charno as usize <= source_excerpt.encode_utf16().count()
+                && charno as usize <= utf16_length(source_excerpt)
                 && !self.pad_line(charno, source_excerpt, b, length, error.node())
             {
                 return false;
@@ -251,27 +251,19 @@ impl LightweightMessageFormatter {
         err_length: i32,
         error_node: Option<NodeId>,
     ) -> bool {
-        let units: Vec<u16> = source_excerpt.encode_utf16().collect();
-        if charno > units.len() as i32 {
+        // Rust-only (performance divergence): Java's string is one of UTF-16 units; the excerpt is
+        // read as UTF-8 here, and only its length and `charno` count units.
+        let excerpt_length = utf16_length(source_excerpt) as i32;
+        if charno > excerpt_length {
             return false;
         }
-        let whitespace: Vec<u16> = units[..charno as usize]
-            .iter()
-            .map(|&c| {
-                if TokenUtil::is_whitespace(c as i32) {
-                    c
-                } else {
-                    32
-                }
-            })
-            .collect();
-        b.push_str(&String::from_utf16_lossy(&whitespace));
+        push_padding(b, source_excerpt, charno);
         let length = if error_node.is_none() {
             1
         } else {
-            1.max(err_length.min(units.len() as i32 - charno))
+            1.max(err_length.min(excerpt_length - charno))
         };
-        b.push_str(&"^".repeat(length as usize));
+        b.extend(std::iter::repeat_n('^', length as usize));
         b.push('\n');
         true
     }
@@ -287,10 +279,7 @@ impl LightweightMessageFormatter {
         if error_node.is_none() {
             b.push_str(source_excerpt);
             b.push('\n');
-            let pipe = source_excerpt
-                .encode_utf16()
-                .position(|c| c == 124)
-                .map_or(-1, |n| n as i32);
+            let pipe = index_of_pipe(source_excerpt);
             return self.pad_line(
                 start_charno.wrapping_add(pipe).wrapping_add(2),
                 source_excerpt,
@@ -312,10 +301,7 @@ impl LightweightMessageFormatter {
             }
             let should_print_line =
                 !requires_truncation || i < truncation_start || i >= truncation_end;
-            let pipe = line
-                .encode_utf16()
-                .position(|c| c == 124)
-                .map_or(-1, |n| n as i32);
+            let pipe = index_of_pipe(line);
             let char_with_line_number_offset = charno.wrapping_add(pipe).wrapping_add(2);
             if should_print_line {
                 b.push_str(line);
@@ -331,7 +317,7 @@ impl LightweightMessageFormatter {
                 }
             }
             remaining_length = remaining_length.wrapping_sub(
-                (line.encode_utf16().count() as i32)
+                (utf16_length(line) as i32)
                     .wrapping_add(1)
                     .wrapping_sub(char_with_line_number_offset),
             );
@@ -359,19 +345,18 @@ impl ExcerptFormatter for LineNumberingFormatter {
     // port: LightweightMessageFormatter.LineNumberingFormatter#formatRegion
     fn format_region(&self, region: Option<&dyn Region>) -> Option<String> {
         let region = region?;
-        let code: Vec<u16> = region.get_source_excerpt().encode_utf16().collect();
+        // Rust-only (performance divergence): the lines are cut from the UTF-8 text; a line feed is
+        // one unit in both encodings, and nothing here counts units.
+        let code = region.get_source_excerpt();
         if code.is_empty() {
             return None;
         }
         let number_length = region.get_ending_line_number().to_string().len();
-        let mut builder = Vec::<u16>::new();
+        let mut builder = String::with_capacity(code.len() + 32);
         let mut start = 0;
         let mut line_number = region.get_beginning_line_number();
         loop {
-            let end = code[start..]
-                .iter()
-                .position(|&c| c == 10)
-                .map(|n| start + n);
+            let end = code[start..].find('\n').map(|n| start + n);
             let line = if let Some(end) = end {
                 &code[start..end]
             } else {
@@ -379,25 +364,150 @@ impl ExcerptFormatter for LineNumberingFormatter {
             };
             if end.is_none() && line.is_empty() {
                 builder.pop();
-                return Some(String::from_utf16_lossy(&builder));
+                return Some(builder);
             }
-            builder.extend("  ".encode_utf16());
-            let spaces = number_length as i32 - line_number.to_string().len() as i32;
+            builder.push_str("  ");
+            let number = line_number.to_string();
+            let spaces = number_length as i32 - number.len() as i32;
             if spaces < 0 {
                 panic!("count is negative: {spaces}");
             }
-            builder.extend(std::iter::repeat_n(32, spaces as usize));
-            builder.extend(line_number.to_string().encode_utf16());
-            builder.extend("| ".encode_utf16());
-            builder.extend(line);
+            builder.extend(std::iter::repeat_n(' ', spaces as usize));
+            builder.push_str(&number);
+            builder.push_str("| ");
+            builder.push_str(line);
             if let Some(end) = end {
-                builder.push(10);
+                builder.push('\n');
                 start = end + 1;
                 line_number += 1;
             } else {
                 break;
             }
         }
-        Some(String::from_utf16_lossy(&builder))
+        Some(builder)
+    }
+}
+
+/// The length of `text` in UTF-16 units: Java's `String#length`.
+fn utf16_length(text: &str) -> usize {
+    if text.is_ascii() {
+        text.len()
+    } else {
+        text.encode_utf16().count()
+    }
+}
+
+/// Java's `text.indexOf('|')`.
+fn index_of_pipe(text: &str) -> i32 {
+    text.find('|')
+        .map_or(-1, |pipe| utf16_length(&text[..pipe]) as i32)
+}
+
+/// Appends the first `count` UTF-16 units of `text`, a space for each that is no whitespace.
+fn push_padding(b: &mut String, text: &str, count: i32) {
+    let mut left = count;
+    for c in text.chars() {
+        if left <= 0 {
+            break;
+        }
+        // A unit of a surrogate pair is no whitespace.
+        let whitespace = c.len_utf16() == 1 && TokenUtil::is_whitespace(c as i32);
+        b.push(if whitespace { c } else { ' ' });
+        left -= 1;
+        if c.len_utf16() == 2 && left > 0 {
+            b.push(' ');
+            left -= 1;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::simple_region::SimpleRegion;
+
+    const TEXTS: [&str; 14] = [
+        "a",
+        "\n",
+        "a\n",
+        "a\n\n",
+        "var x = 1;\n\tvar y;\r\n z",
+        "\u{1c}\u{1f}\u{b}\u{c}\u{0} |x",
+        "é|é",
+        "\u{2003}\u{a0}\u{2028}\u{feff}|",
+        "\u{1f600}|\u{1f601}x",
+        "a\u{1f600}\n\u{10ffff}\n",
+        "||",
+        "\u{ffff}\u{e000}",
+        "abc\ndéf\nghi",
+        "      ",
+    ];
+
+    /// The code of `pad_line` on units, as Java has it.
+    fn padding_of_units(text: &str, count: usize) -> String {
+        let units: Vec<u16> = text.encode_utf16().take(count).collect();
+        let padding: Vec<u16> = units
+            .iter()
+            .map(|&c| {
+                if TokenUtil::is_whitespace(c as i32) {
+                    c
+                } else {
+                    32
+                }
+            })
+            .collect();
+        String::from_utf16(&padding).unwrap()
+    }
+
+    #[test]
+    fn padding_counts_utf16_units() {
+        for text in TEXTS {
+            let units: Vec<u16> = text.encode_utf16().collect();
+            assert_eq!(utf16_length(text), units.len(), "{text:?}");
+            let pipe = units.iter().position(|&c| c == 124);
+            assert_eq!(
+                index_of_pipe(text),
+                pipe.map_or(-1, |n| n as i32),
+                "{text:?}"
+            );
+            for count in 0..=units.len() {
+                let mut padding = String::new();
+                push_padding(&mut padding, text, count as i32);
+                assert_eq!(padding, padding_of_units(text, count), "{text:?} {count}");
+            }
+        }
+    }
+
+    #[test]
+    fn regions_are_numbered_like_java() {
+        // `LineNumberingFormatter#formatRegion` on units.
+        fn reference(code: &str, first: i32, last: i32) -> Option<String> {
+            if code.is_empty() {
+                return None;
+            }
+            let width = last.to_string().len();
+            let mut out = String::new();
+            let mut lines: Vec<&str> = code.split('\n').collect();
+            if lines.last() == Some(&"") {
+                lines.pop();
+            }
+            for (i, line) in lines.iter().enumerate() {
+                if i > 0 {
+                    out.push('\n');
+                }
+                out.push_str(&format!("  {:>width$}| {line}", first + i as i32));
+            }
+            Some(out)
+        }
+        for text in TEXTS.into_iter().chain([""]) {
+            for first in [1, 8, 98] {
+                let region = SimpleRegion::new(first, first + 4, text);
+                assert_eq!(
+                    LineNumberingFormatter.format_region(Some(&region)),
+                    reference(text, first, first + 4),
+                    "{text:?} {first}"
+                );
+            }
+        }
     }
 }

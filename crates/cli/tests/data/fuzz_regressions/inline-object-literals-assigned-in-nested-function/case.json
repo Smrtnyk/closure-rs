@@ -1,0 +1,15 @@
+{
+ "argv": [
+  "--js",
+  "a.js",
+  "-O",
+  "SIMPLE",
+  "--js_output_file",
+  "out/out.js"
+ ],
+ "origin": "a function expression assigns an object literal to a variable of the function around it, which can only be split once a dead read is removed; InlineObjectLiterals kept the nested function as clean after replaying its body and never looked at the variable again (review of the performance work of 20261216.1.0, wrong in earlier releases since 20261201.1.0)",
+ "exit_code": 0,
+ "outputs": [
+  "out/out.js"
+ ]
+}

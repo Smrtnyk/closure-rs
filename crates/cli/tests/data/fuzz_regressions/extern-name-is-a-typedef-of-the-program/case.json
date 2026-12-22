@@ -1,0 +1,16 @@
+{
+ "argv": [
+  "--js",
+  "a.js",
+  "-O",
+  "ADVANCED",
+  "--js_output_file",
+  "out/out.js",
+  "--jscomp_warning=*"
+ ],
+ "origin": "A typedef in a function has the name of an extern property of unknown type (window.opera) (review of the performance work of 20261216.1.0, right in earlier releases)",
+ "exit_code": 0,
+ "outputs": [
+  "out/out.js"
+ ]
+}

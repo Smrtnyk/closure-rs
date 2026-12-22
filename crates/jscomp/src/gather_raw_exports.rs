@@ -142,6 +142,21 @@ impl GatherRawExports {
         }
     }
 
+    /// Whether the child `child` of a node with the token `parent` is the value of a class field:
+    /// `NodeTraversal` gives it a hoist scope of its own.
+    #[inline]
+    fn is_class_field_value(ast: &Ast, parent: closure_rhino::token::Token, child: NodeId) -> bool {
+        use closure_rhino::token::Token;
+        match parent {
+            Token::MEMBER_FIELD_DEF => true,
+            // The first child is the name.
+            Token::COMPUTED_FIELD_DEF => {
+                child.get_parent(ast).unwrap().get_first_child(ast) != Some(child)
+            }
+            _ => false,
+        }
+    }
+
     fn walk_direct_into(ast: &Ast, n: NodeId, in_global_hoist: bool, out: &mut Vec<JsString>) {
         use closure_rhino::token::Token;
         let tok = n.get_token(ast);
@@ -153,7 +168,8 @@ impl GatherRawExports {
         let mut child = n.get_first_child(ast);
         while let Some(c) = child {
             let next = c.get_next(ast);
-            Self::walk_direct_into(ast, c, child_hoist, out);
+            let hoist = child_hoist && !Self::is_class_field_value(ast, tok, c);
+            Self::walk_direct_into(ast, c, hoist, out);
             child = next;
         }
         Self::check_node_direct(ast, n, in_global_hoist, out);
@@ -170,7 +186,8 @@ impl GatherRawExports {
         let mut child = n.get_first_child(ast);
         while let Some(c) = child {
             let next = c.get_next(ast);
-            self.walk_direct(ast, c, child_hoist);
+            let hoist = child_hoist && !Self::is_class_field_value(ast, tok, c);
+            self.walk_direct(ast, c, hoist);
             child = next;
         }
         match tok {

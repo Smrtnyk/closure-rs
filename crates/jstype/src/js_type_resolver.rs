@@ -65,9 +65,20 @@ pub struct Closer {
 impl Closer {
     // port: JSTypeResolver.Closer#close
     pub fn close(&mut self, reg: &mut JSTypeRegistry, ast: &Ast) {
+        self.close_with(reg, ast, |_, _| ());
+    }
+
+    /// Rust-only (performance divergence): `close`, running `first` before any queued type
+    /// resolves: it may resolve the first types of the queue (see `js_type_registry::resolution`).
+    pub fn close_with(
+        &mut self,
+        reg: &mut JSTypeRegistry,
+        ast: &Ast,
+        first: impl FnOnce(&mut JSTypeRegistry, &Ast),
+    ) {
         check_state!(!self.has_run);
         self.has_run = true;
-        JSTypeResolver::resolve_all(reg, ast);
+        JSTypeResolver::resolve_all(reg, ast, first);
     }
 }
 impl JSTypeResolver {
@@ -143,10 +154,15 @@ impl JSTypeResolver {
         self.definition_epoch
     }
     // port: JSTypeResolver#resolveAll
-    fn resolve_all(reg: &mut JSTypeRegistry, ast: &Ast) {
+    fn resolve_all(
+        reg: &mut JSTypeRegistry,
+        ast: &Ast,
+        first: impl FnOnce(&mut JSTypeRegistry, &Ast),
+    ) {
         check_state!(reg.resolver.state == State::OPEN);
         check_state!(reg.resolver.capture_stack.is_empty());
         reg.resolver.state = State::CLOSING;
+        first(reg, ast);
         while let Some(type_) = reg.resolver.resolution_queue.pop_front() {
             Self::do_resolve(reg, ast, type_);
         }

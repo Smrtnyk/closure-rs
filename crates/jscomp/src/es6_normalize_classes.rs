@@ -38,6 +38,7 @@ use crate::{
     ast_factory::AstFactory,
     compiler_pass::CompilerPass,
     expression_decomposer::{DecompositionType, ExpressionDecomposer},
+    focused_traversal::{Focused, FocusedCallback, PathMarks},
     gather_getter_and_setter_properties::GatherGetterAndSetterProperties,
     js::runtime_js_lib_manager::JsLibField,
     node_traversal::{Callback, NodeTraversal, ScopedCallback},
@@ -57,7 +58,7 @@ use closure_rhino::{
     js_string::JsString,
     jscomp_colors::standard_colors,
     jsdoc_info::Builder as JSDocInfoBuilder,
-    node::{Ast, NodeId},
+    node::{Ast, NodeId, TokenSet},
     token::Token,
 };
 use std::{collections::VecDeque, sync::Arc};
@@ -554,7 +555,9 @@ impl CompilerPass for Es6NormalizeClasses {
     // port: Es6NormalizeClasses#process
     fn process(&mut self, compiler: &mut AbstractCompiler, externs: NodeId, root: NodeId) {
         check_state!(compiler.get_life_cycle_stage().is_normalized());
-        NodeTraversal::traverse_roots(compiler, self, externs, root);
+        // Rust-only (performance divergence): only the paths to classes are traversed, and in
+        // methods only those to nodes that a rewriting applies to.
+        NodeTraversal::traverse_roots(compiler, &mut Focused::new(self), externs, root);
 
         // We transpiled away class static blocks. We always do this, regardless of language out,
         // to normalize the AST.
@@ -575,6 +578,93 @@ impl CompilerPass for Es6NormalizeClasses {
         // class getter/setter definitions may have been detached or rewritten into normal
         // methods/descriptors.
         GatherGetterAndSetterProperties::update(compiler, externs, root);
+    }
+}
+
+impl FocusedCallback for Es6NormalizeClasses {
+    /// Nothing happens outside of classes but at private names. In a class, `shouldTraverse` looks
+    /// at each member, `visit` at `this` and `super` in static members and field initializers, and
+    /// `enterScope` at the constructor's block. In the other methods, getters and setters only
+    /// nested classes, private names, `super()` and the inner names of class expressions matter:
+    /// `this` and `super` are left alone there (`visitThisAndSuper`), and so is the name of a class
+    /// declaration, which stays the class's name (`maybeUpdateClassSelfRef`).
+    fn mark_script(&mut self, ast: &Ast, script: NodeId, marks: &mut PathMarks) {
+        static CLASSES: TokenSet = TokenSet::of(&[Token::CLASS]);
+        static PRIVATE_USES: TokenSet = TokenSet::of(&[
+            Token::IN,
+            Token::GETPROP,
+            Token::OPTCHAIN_GETPROP,
+            Token::SUPER,
+        ]);
+        static NAMES: TokenSet = TokenSet::of(&[Token::NAME]);
+        let mut inner_names: IndexSet<&JsString> = IndexSet::default();
+        script.skim_subtree(ast, &CLASSES, |class, _| {
+            Self::mark_class(ast, class, marks);
+            let name = class.get_first_child(ast).unwrap();
+            if name.is_name(ast)
+                && !(NodeUtil::is_class_declaration(ast, class)
+                    && NodeUtil::is_statement(ast, class))
+            {
+                inner_names.insert(name.get_string_ref(ast));
+            }
+            true
+        });
+        script.skim_subtree(ast, &PRIVATE_USES, |n, token| {
+            let acted_on = match token {
+                Token::SUPER => {
+                    if let Some(parent) = n.get_parent(ast)
+                        && Self::is_super_call(ast, parent)
+                    {
+                        // `visitThisAndSuper` takes a `this` argument for the call, too.
+                        marks.mark_children(ast, parent);
+                    }
+                    false
+                }
+                Token::IN => n.get_first_child(ast).unwrap().is_private_identifier(ast),
+                _ => n.is_private_identifier(ast),
+            };
+            if acted_on {
+                marks.mark_path(ast, n);
+            }
+            true
+        });
+        if !inner_names.is_empty() {
+            script.skim_subtree(ast, &NAMES, |n, _| {
+                if inner_names.contains(n.get_string_ref(ast)) {
+                    marks.mark_path(ast, n);
+                }
+                true
+            });
+        }
+    }
+}
+
+impl Es6NormalizeClasses {
+    /// Rust-only: marks what `mark_script` describes of one class.
+    fn mark_class(ast: &Ast, class: NodeId, marks: &mut PathMarks) {
+        marks.mark_children(ast, class);
+        marks.mark_subtree(ast, class.get_second_child(ast).unwrap());
+        let members = class.get_last_child(ast).unwrap();
+        marks.mark_children(ast, members);
+        let mut member = members.get_first_child(ast);
+        while let Some(m) = member {
+            match m.get_token(ast) {
+                Token::MEMBER_FUNCTION_DEF
+                | Token::GETTER_DEF
+                | Token::SETTER_DEF
+                | Token::COMPUTED_PROP
+                    if !m.is_static_member(ast)
+                        && !NodeUtil::is_es6_constructor_member_function_def(ast, m) =>
+                {
+                    // The key of a computed member is an expression outside of the member.
+                    if m.is_computed_prop(ast) {
+                        marks.mark_subtree(ast, m.get_first_child(ast).unwrap());
+                    }
+                }
+                _ => marks.mark_subtree(ast, m),
+            }
+            member = m.get_next(ast);
+        }
     }
 }
 

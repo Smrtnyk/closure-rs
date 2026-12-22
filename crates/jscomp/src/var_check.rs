@@ -31,7 +31,8 @@ use crate::js_error::JSError;
 use crate::node_traversal::{Callback, NodeTraversal, ScopedCallback};
 use crate::node_util::NodeUtil;
 use crate::parallel_parse::{
-    parallel_thread_count, parallel_thread_count_for_chars, root_source_chars, run_scoped_indexed,
+    parallel_thread_count, parallel_thread_count_for_long_pass, root_source_chars,
+    run_scoped_indexed,
 };
 use crate::scope::ScopeId;
 use crate::source_file::bundled_script::BundledScript;
@@ -776,13 +777,7 @@ impl VarCheck {
         let threads = if verify {
             parallel_thread_count(units.len(), 1, 8).max(1)
         } else {
-            parallel_thread_count_for_chars(
-                units.len(),
-                2,
-                root_source_chars(ast, root),
-                500_000,
-                8,
-            )
+            parallel_thread_count_for_long_pass(units.len(), 2, root_source_chars(ast, root))
         };
 
         let mut per_unit: Vec<Option<Vec<VarCheckEvent>>> =
@@ -1608,16 +1603,19 @@ fn try_parallel_validity_check(
     let mut extern_child = externs.get_first_child(compiler);
     while let Some(child) = extern_child {
         if child.is_script(compiler)
-            && let Some((facts, suffix)) = compiler
-                .parsed_script_record::<BundledScript>(child, SnapshotUse::SyntaxAndNonParamNames)
-            && let Some(ref_names) = facts.extern_referenced_names
+            && let Some(record) = compiler.parsed_script_record_with_generated::<BundledScript>(
+                child,
+                SnapshotUse::SyntaxAndNonParamNames,
+            )
+            && let Some(mut ref_names) = record.data.referenced_names()
         {
-            let prefix_ok = ref_names.iter().all(|&name| {
-                let js = JsString::from(name);
-                global_vars.contains(&js) && !weak_implicit_goog.contains(&js)
-            });
-            if prefix_ok {
-                let mut st = suffix;
+            let declared =
+                |name: &JsString| global_vars.contains(name) && !weak_implicit_goog.contains(name);
+            // The generated statements name `window` and names that the script itself uses.
+            if ref_names.all(|name| declared(&name))
+                && (record.generated.is_none() || declared(&JsString::from("window")))
+            {
+                let mut st = record.rest;
                 while let Some(s) = st {
                     units.push(NormalCheckUnit {
                         script_idx: 0,
@@ -1672,7 +1670,7 @@ fn try_parallel_validity_check(
     let threads = if force_parallel_verify {
         parallel_thread_count(units.len(), 1, 8).max(1)
     } else {
-        parallel_thread_count_for_chars(units.len(), 2, root_source_chars(ast, root), 500_000, 8)
+        parallel_thread_count_for_long_pass(units.len(), 2, root_source_chars(ast, root))
     };
     let ok = AtomicBool::new(true);
     let global_vars_ref = &global_vars;
@@ -2905,13 +2903,14 @@ impl Callback for VarCheck {
     }
 
     /// Rust-only (performance divergence): Java visits every NAME of the bundled externs. In an
-    /// unchanged `normalize_clean` bundled prefix every function is an empty stub with distinct
+    /// unchanged bundled prefix with plain statements every function is a stub with distinct
     /// plain parameters (its scopes declare each name once, so the redeclaration handler is not
     /// called), its parameters resolve in their own scope and in their own input, and the
     /// remaining names are `extern_referenced_names`, resolved in the global scope. When the
     /// global scope declares all of them, `checkName` finds every var and reports nothing: an
     /// extern input belongs to no chunk, and a NAME in an extern file is not a strong use of a weak
-    /// implicit goog namespace. Statements appended to the script are visited as usual.
+    /// implicit goog namespace. The same holds for the statements DeclaredGlobalExternsOnWindow
+    /// appended to the script; others are visited as usual.
     fn should_traverse_script(
         &mut self,
         t: &mut NodeTraversal<'_>,
@@ -2920,16 +2919,14 @@ impl Callback for VarCheck {
     ) -> bool {
         if *crate::variable_reference_check::SKIP_BUNDLED_EXTERNS
             && t.in_global_scope()
-            && let Some((facts, first)) =
-                t.bundled_script_prefix(script, SnapshotUse::SyntaxAndNonParamNames)
-            && facts.normalize_clean
-            && let Some(names) = facts.extern_referenced_names
+            && let Some(record) = t.bundled_script(script, SnapshotUse::SyntaxAndNonParamNames)
+            && record.data.has_plain_statements()
         {
             // Java makes the global scope at the first NAME of the first script it visits, and
             // reports nothing between entering the script and that NAME.
             t.get_scope();
-            if t.global_declares_all(names) {
-                t.traverse_script_suffix(script, parent, first, self);
+            if t.global_declares_names_of(&record) {
+                t.traverse_script_suffix(script, parent, record.rest, self);
                 return false;
             }
         }
@@ -3008,17 +3005,23 @@ impl Callback for NameRefInExternsCheck<'_> {
         if NodeUtil::is_from_type_summary(t, script) {
             return false;
         }
-        let Some((facts, first)) = t.bundled_script_prefix(script, SnapshotUse::SyntaxAndNames)
-        else {
+        let Some(record) = t.bundled_script(script, SnapshotUse::SyntaxAndNames) else {
             return true;
         };
-        let Some(roots) = facts.global_property_roots else {
+        let Some(roots) = record.data.global_property_roots else {
             return true;
         };
         if !roots.is_empty() && !t.global_declares_all(roots) {
             return true;
         }
-        t.traverse_script_suffix(script, parent, first, self);
+        // `visit` accepts X in the generated `window.X = X;` as it does in Java, and the root of
+        // the Y.Z in `window.X = Y.Z;` is one in `var X = Y.Z;` too. That leaves `window`.
+        let rest = if t.global_declares_all(&["window"]) {
+            record.rest
+        } else {
+            record.generated.or(record.rest)
+        };
+        t.traverse_script_suffix(script, parent, rest, self);
         false
     }
 

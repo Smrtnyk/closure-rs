@@ -1,0 +1,1 @@
+function read(a){for(a=g(a);;)if(g(a))return 1;throw Error("not reached "+a+a);}function f(a){for(a=g(a);;);throw a+a;}function h(a){for(a=g(a);;)for(;g();)break;throw a+a;}function k(a){for(var b=g(a);!g(););throw a+b;}window.x=[read,f,h,k];

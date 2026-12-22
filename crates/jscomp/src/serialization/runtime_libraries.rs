@@ -38,6 +38,10 @@ struct Index {
     strings: Range<usize>,
     summary: Range<usize>,
     synthetic: usize,
+    /// The ids of the colors of `types` (`ColorPool#createTrimmedOffsetToId`), which are distinct.
+    color_ids: &'static [ColorId],
+    /// Those ids (`rightAligned`) in ascending order, with their positions.
+    by_color_id: &'static [(i64, u32)],
     files: &'static [(Range<usize>, Range<usize>)],
     names: &'static [(&'static str, usize)],
 }
@@ -45,11 +49,10 @@ struct Index {
 static INDEX: Option<Index> = include!(concat!(env!("OUT_DIR"), "/runtime_library_index.rs"));
 
 /// Rust-only (performance divergence): process-wide caches for the immutable decoded
-/// `runtime_libs.typedast` shard pieces so repeated compiles avoid re-parsing protobufs and
-/// re-validating `trimmed_offset_to_id`.
+/// `runtime_libs.typedast` shard pieces so repeated compiles avoid re-parsing protobufs.
 static CACHED_SYNTHETIC_PROTO: OnceLock<SourceFileProto> = OnceLock::new();
 static CACHED_STRINGS: OnceLock<Arc<StringPool>> = OnceLock::new();
-static CACHED_TYPES: OnceLock<(Arc<TypePool>, Arc<[ColorId]>)> = OnceLock::new();
+static CACHED_TYPES: OnceLock<Arc<TypePool>> = OnceLock::new();
 
 #[inline]
 fn is_builtin_index(index: &'static Index) -> bool {
@@ -80,6 +83,35 @@ fn decode_or_cached_strings(index: &'static Index, bytes: &'static [u8]) -> Arc<
     Arc::new(StringPool::from_proto(
         &StringPoolProto::parse_from(&bytes[index.strings.clone()]).unwrap(),
     ))
+}
+
+/// The types of the built-in shard, decoded once per process.
+fn cached_types(index: &'static Index, bytes: &'static [u8]) -> &'static Arc<TypePool> {
+    CACHED_TYPES
+        .get_or_init(|| Arc::new(TypePool::parse_from(&bytes[index.types.clone()]).unwrap()))
+}
+
+/// Rust-only (performance divergence): decodes what every compilation with types takes from the
+/// built-in shard, for `head_start`.
+pub(crate) fn prepare_types() {
+    if let Some(index) = &INDEX
+        && fast_types_to_colors_mode() != FastTypesToColorsMode::Off
+        && let Some(stream) = closure_resources::jar::get_resource_as_stream(
+            "com.google.javascript.jscomp.Compiler",
+            "/runtime_libs.typedast",
+        )
+    {
+        let bytes = stream.read_all_bytes();
+        let strings = decode_or_cached_strings(index, bytes);
+        let types = cached_types(index, bytes);
+        // The pool interns a string when somebody asks for it. The passes that disambiguate
+        // properties ask for the names of every type's properties.
+        for object in types.get_type_list().iter().filter(|t| t.has_object()) {
+            for &name in object.get_object().get_own_property_list() {
+                strings.get(name);
+            }
+        }
+    }
 }
 
 pub(super) struct IndexedFiles {
@@ -158,22 +190,22 @@ impl RuntimeLibraries {
                 colors.map(|builder| {
                     let s = decode_or_cached_strings(index, bytes);
                     let _ = strings.set(Arc::clone(&s));
-                    let (pool, ids) = CACHED_TYPES.get_or_init(|| {
-                        let pool =
-                            Arc::new(TypePool::parse_from(&bytes[index.types.clone()]).unwrap());
-                        let ids = compute_trimmed_offset_to_id(&pool);
-                        (pool, ids)
-                    });
+                    let pool = cached_types(index, bytes);
                     if fast_mode == FastTypesToColorsMode::Verify {
                         let fresh_pool = TypePool::parse_from(&bytes[index.types.clone()]).unwrap();
                         let fresh_ids = compute_trimmed_offset_to_id(&fresh_pool);
                         assert_eq!(
-                            ids.as_ref(),
+                            index.color_ids,
                             fresh_ids.as_ref(),
                             "CLOSURE_RS_FAST_TYPES_TO_COLORS=verify: cached runtime_libs color IDs mismatch"
                         );
                     }
-                    builder.add_prevalidated_shard(Arc::clone(pool), s, Arc::clone(ids))
+                    builder.add_prepared_shard(
+                        Arc::clone(pool),
+                        s,
+                        index.color_ids,
+                        index.by_color_id,
+                    )
                 })
             } else {
                 let s = Arc::new(StringPool::from_proto(
@@ -262,6 +294,25 @@ mod tests {
     use super::*;
     use crate::compiler_options::CompilerOptions;
     use crate::serialization::color_pool::ColorPool;
+
+    #[test]
+    fn prepared_color_ids_are_those_of_the_types() {
+        let Some(index) = &INDEX else { return };
+        let bytes = closure_resources::jar::get_resource_as_stream(
+            "com.google.javascript.jscomp.Compiler",
+            "/runtime_libs.typedast",
+        )
+        .unwrap()
+        .read_all_bytes();
+        let types = TypePool::parse_from(&bytes[index.types.clone()]).unwrap();
+        let ids = compute_trimmed_offset_to_id(&types);
+        assert_eq!(index.color_ids, ids.as_ref());
+        assert_eq!(index.by_color_id.len(), ids.len());
+        assert!(index.by_color_id.is_sorted_by(|a, b| a.0 < b.0));
+        for &(id, position) in index.by_color_id {
+            assert_eq!(ids[position as usize], ColorId::from_unsigned(id));
+        }
+    }
 
     #[test]
     fn untyped_indexed_loader_defers_string_pool_until_supplier() {

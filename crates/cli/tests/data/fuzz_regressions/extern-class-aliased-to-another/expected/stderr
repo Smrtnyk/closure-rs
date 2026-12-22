@@ -1,0 +1,189 @@
+a.js:1:57: WARNING - [JSC_VAR] Using `var` (prefer `const` or `let`).
+  1| if (!window.PointerEvent) { /** @suppress {duplicate} */ var PointerEvent = MouseEvent; }
+                                                              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+a.js:2:29: WARNING - [JSC_VAR] Using `var` (prefer `const` or `let`).
+  2| /** @suppress {duplicate} */ var HTMLElement = Element;
+                                  ^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+externs.zip//html5.js:2008:22: WARNING - [JSC_STRICT_INEXISTENT_PROPERTY] Property connectedCallback never defined on Element.prototype
+  2008| HTMLElement.prototype.connectedCallback;
+                              ^^^^^^^^^^^^^^^^^
+
+externs.zip//html5.js:2011:22: WARNING - [JSC_STRICT_INEXISTENT_PROPERTY] Property contextMenu never defined on Element.prototype
+  2011| HTMLElement.prototype.contextMenu;
+                              ^^^^^^^^^^^
+
+externs.zip//html5.js:2014:22: WARNING - [JSC_STRICT_INEXISTENT_PROPERTY] Property disconnectedCallback never defined on Element.prototype
+  2014| HTMLElement.prototype.disconnectedCallback;
+                              ^^^^^^^^^^^^^^^^^^^^
+
+externs.zip//html5.js:2017:22: WARNING - [JSC_STRICT_INEXISTENT_PROPERTY] Property draggable never defined on Element.prototype
+  2017| HTMLElement.prototype.draggable;
+                              ^^^^^^^^^
+
+externs.zip//html5.js:2026:22: WARNING - [JSC_STRICT_INEXISTENT_PROPERTY] Property dropzone never defined on Element.prototype
+  2026| HTMLElement.prototype.dropzone;
+                              ^^^^^^^^
+
+externs.zip//html5.js:2029:22: WARNING - [JSC_STRICT_INEXISTENT_PROPERTY] Property hidden never defined on Element.prototype
+  2029| HTMLElement.prototype.hidden;
+                              ^^^^^^
+
+externs.zip//html5.js:2032:22: WARNING - [JSC_STRICT_INEXISTENT_PROPERTY] Property inert never defined on Element.prototype
+  2032| HTMLElement.prototype.inert;
+                              ^^^^^
+
+externs.zip//html5.js:2035:22: WARNING - [JSC_STRICT_INEXISTENT_PROPERTY] Property spellcheck never defined on Element.prototype
+  2035| HTMLElement.prototype.spellcheck;
+                              ^^^^^^^^^^
+
+externs.zip//html5.js:2038:22: WARNING - [JSC_STRICT_INEXISTENT_PROPERTY] Property onbeforematch never defined on Element.prototype
+  2038| HTMLElement.prototype.onbeforematch;
+                              ^^^^^^^^^^^^^
+
+externs.zip//html5.js:2041:22: WARNING - [JSC_STRICT_INEXISTENT_PROPERTY] Property onpointerrawupdate never defined on Element.prototype
+  2041| HTMLElement.prototype.onpointerrawupdate;
+                              ^^^^^^^^^^^^^^^^^^
+
+externs.zip//html5.js:2059:22: WARNING - [JSC_STRICT_INEXISTENT_PROPERTY] Property formResetCallback never defined on Element.prototype
+  2059| HTMLElement.prototype.formResetCallback;
+                              ^^^^^^^^^^^^^^^^^
+
+externs.zip//html5.js:2086:22: WARNING - [JSC_STRICT_INEXISTENT_PROPERTY] Property createShadowRoot never defined on Element.prototype
+  2086| HTMLElement.prototype.createShadowRoot;
+                              ^^^^^^^^^^^^^^^^
+
+externs.zip//html5.js:2092:22: WARNING - [JSC_STRICT_INEXISTENT_PROPERTY] Property webkitCreateShadowRoot never defined on Element.prototype
+  2092| HTMLElement.prototype.webkitCreateShadowRoot;
+                              ^^^^^^^^^^^^^^^^^^^^^^
+
+externs.zip//html5.js:2098:22: WARNING - [JSC_STRICT_INEXISTENT_PROPERTY] Property shadowRoot never defined on Element.prototype
+  2098| HTMLElement.prototype.shadowRoot;
+                              ^^^^^^^^^^
+
+externs.zip//html5.js:2110:22: WARNING - [JSC_STRICT_INEXISTENT_PROPERTY] Property createdCallback never defined on Element.prototype
+  2110| HTMLElement.prototype.createdCallback;
+                              ^^^^^^^^^^^^^^^
+
+externs.zip//html5.js:2116:22: WARNING - [JSC_STRICT_INEXISTENT_PROPERTY] Property attachedCallback never defined on Element.prototype
+  2116| HTMLElement.prototype.attachedCallback;
+                              ^^^^^^^^^^^^^^^^
+
+externs.zip//html5.js:2122:22: WARNING - [JSC_STRICT_INEXISTENT_PROPERTY] Property detachedCallback never defined on Element.prototype
+  2122| HTMLElement.prototype.detachedCallback;
+                              ^^^^^^^^^^^^^^^^
+
+externs.zip//html5.js:2129:22: WARNING - [JSC_STRICT_INEXISTENT_PROPERTY] Property nonce never defined on Element.prototype
+  2129| HTMLElement.prototype.nonce;
+                              ^^^^^
+
+externs.zip//html5.js:2132:22: WARNING - [JSC_STRICT_INEXISTENT_PROPERTY] Property autofocus never defined on Element.prototype
+  2132| HTMLElement.prototype.autofocus;
+                              ^^^^^^^^^
+
+externs.zip//html5.js:4452:22: WARNING - [JSC_STRICT_INEXISTENT_PROPERTY] Property dataset never defined on Element.prototype
+  4452| HTMLElement.prototype.dataset;
+                              ^^^^^^^
+
+externs.zip//w3c_css.js:4284:22: WARNING - [JSC_STRICT_INEXISTENT_PROPERTY] Property offsetParent never defined on Element.prototype
+  4284| HTMLElement.prototype.offsetParent;
+                              ^^^^^^^^^^^^
+
+externs.zip//w3c_css.js:4290:22: WARNING - [JSC_STRICT_INEXISTENT_PROPERTY] Property offsetTop never defined on Element.prototype
+  4290| HTMLElement.prototype.offsetTop;
+                              ^^^^^^^^^
+
+externs.zip//w3c_css.js:4296:22: WARNING - [JSC_STRICT_INEXISTENT_PROPERTY] Property offsetLeft never defined on Element.prototype
+  4296| HTMLElement.prototype.offsetLeft;
+                              ^^^^^^^^^^
+
+externs.zip//w3c_css.js:4302:22: WARNING - [JSC_STRICT_INEXISTENT_PROPERTY] Property offsetWidth never defined on Element.prototype
+  4302| HTMLElement.prototype.offsetWidth;
+                              ^^^^^^^^^^^
+
+externs.zip//w3c_css.js:4308:22: WARNING - [JSC_STRICT_INEXISTENT_PROPERTY] Property offsetHeight never defined on Element.prototype
+  4308| HTMLElement.prototype.offsetHeight;
+                              ^^^^^^^^^^^^
+
+externs.zip//w3c_dom2.js:434:22: WARNING - [JSC_STRICT_INEXISTENT_PROPERTY] Property accessKeyLabel never defined on Element.prototype
+  434| HTMLElement.prototype.accessKeyLabel;
+                             ^^^^^^^^^^^^^^
+
+externs.zip//w3c_dom2.js:440:22: WARNING - [JSC_STRICT_INEXISTENT_PROPERTY] Property writingSuggestions never defined on Element.prototype
+  440| HTMLElement.prototype.writingSuggestions;
+                             ^^^^^^^^^^^^^^^^^^
+
+externs.zip//w3c_dom2.js:446:22: WARNING - [JSC_STRICT_INEXISTENT_PROPERTY] Property title never defined on Element.prototype
+  446| HTMLElement.prototype.title;
+                             ^^^^^
+
+externs.zip//w3c_dom2.js:458:22: WARNING - [JSC_STRICT_INEXISTENT_PROPERTY] Property lang never defined on Element.prototype
+  458| HTMLElement.prototype.lang;
+                             ^^^^
+
+externs.zip//w3c_dom2.js:464:22: WARNING - [JSC_STRICT_INEXISTENT_PROPERTY] Property dir never defined on Element.prototype
+  464| HTMLElement.prototype.dir;
+                             ^^^
+
+externs.zip//w3c_dom2.js:484:22: WARNING - [JSC_STRICT_INEXISTENT_PROPERTY] Property outerText never defined on Element.prototype
+  484| HTMLElement.prototype.outerText;
+                             ^^^^^^^^^
+
+externs.zip//w3c_dom2.js:490:22: WARNING - [JSC_STRICT_INEXISTENT_PROPERTY] Property popover never defined on Element.prototype
+  490| HTMLElement.prototype.popover;
+                             ^^^^^^^
+
+externs.zip//w3c_dom2.js:532:22: WARNING - [JSC_STRICT_INEXISTENT_PROPERTY] Property tabIndex never defined on Element.prototype
+  532| HTMLElement.prototype.tabIndex;
+                             ^^^^^^^^
+
+externs.zip//w3c_pointer_events.js:125:23: WARNING - [JSC_STRICT_INEXISTENT_PROPERTY] Property pointerId never defined on MouseEvent.prototype
+  125| PointerEvent.prototype.pointerId;
+                              ^^^^^^^^^
+
+externs.zip//w3c_pointer_events.js:128:23: WARNING - [JSC_STRICT_INEXISTENT_PROPERTY] Property width never defined on MouseEvent.prototype
+  128| PointerEvent.prototype.width;
+                              ^^^^^
+
+externs.zip//w3c_pointer_events.js:131:23: WARNING - [JSC_STRICT_INEXISTENT_PROPERTY] Property height never defined on MouseEvent.prototype
+  131| PointerEvent.prototype.height;
+                              ^^^^^^
+
+externs.zip//w3c_pointer_events.js:134:23: WARNING - [JSC_STRICT_INEXISTENT_PROPERTY] Property pressure never defined on MouseEvent.prototype
+  134| PointerEvent.prototype.pressure;
+                              ^^^^^^^^
+
+externs.zip//w3c_pointer_events.js:137:23: WARNING - [JSC_STRICT_INEXISTENT_PROPERTY] Property tiltX never defined on MouseEvent.prototype
+  137| PointerEvent.prototype.tiltX;
+                              ^^^^^
+
+externs.zip//w3c_pointer_events.js:140:23: WARNING - [JSC_STRICT_INEXISTENT_PROPERTY] Property tiltY never defined on MouseEvent.prototype
+  140| PointerEvent.prototype.tiltY;
+                              ^^^^^
+
+externs.zip//w3c_pointer_events.js:143:23: WARNING - [JSC_STRICT_INEXISTENT_PROPERTY] Property persistentDeviceId never defined on MouseEvent.prototype
+  143| PointerEvent.prototype.persistentDeviceId;
+                              ^^^^^^^^^^^^^^^^^^
+
+externs.zip//w3c_pointer_events.js:146:23: WARNING - [JSC_STRICT_INEXISTENT_PROPERTY] Property pointerType never defined on MouseEvent.prototype
+  146| PointerEvent.prototype.pointerType;
+                              ^^^^^^^^^^^
+
+externs.zip//w3c_pointer_events.js:149:23: WARNING - [JSC_STRICT_INEXISTENT_PROPERTY] Property isPrimary never defined on MouseEvent.prototype
+  149| PointerEvent.prototype.isPrimary;
+                              ^^^^^^^^^
+
+externs.zip//w3c_pointer_events.js:153:23: WARNING - [JSC_STRICT_INEXISTENT_PROPERTY] Property MSPOINTER_TYPE_TOUCH never defined on MouseEvent.prototype
+  153| PointerEvent.prototype.MSPOINTER_TYPE_TOUCH;
+                              ^^^^^^^^^^^^^^^^^^^^
+
+externs.zip//w3c_pointer_events.js:156:23: WARNING - [JSC_STRICT_INEXISTENT_PROPERTY] Property MSPOINTER_TYPE_PEN never defined on MouseEvent.prototype
+  156| PointerEvent.prototype.MSPOINTER_TYPE_PEN;
+                              ^^^^^^^^^^^^^^^^^^
+
+externs.zip//w3c_pointer_events.js:159:23: WARNING - [JSC_STRICT_INEXISTENT_PROPERTY] Property MSPOINTER_TYPE_MOUSE never defined on MouseEvent.prototype
+  159| PointerEvent.prototype.MSPOINTER_TYPE_MOUSE;
+                              ^^^^^^^^^^^^^^^^^^^^
+
+0 error(s), 47 warning(s), 100.0% typed

@@ -3243,15 +3243,10 @@ impl crate::compiler_pass::CompilerPass for CombinedChecks {
     fn process(
         &mut self,
         compiler: &mut crate::abstract_compiler::AbstractCompiler,
-        externs: NodeId,
+        _externs: NodeId,
         root: NodeId,
     ) {
-        let callbacks: Vec<&mut dyn Callback> = self
-            .callbacks
-            .iter_mut()
-            .map(|callback| callback.as_mut() as &mut dyn Callback)
-            .collect();
-        CombinedCompilerPass::new(compiler, callbacks).process(compiler, Some(externs), root);
+        crate::focused_traversal::traverse_combined(compiler, root, &mut self.callbacks);
     }
 }
 

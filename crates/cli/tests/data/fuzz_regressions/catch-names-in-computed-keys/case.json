@@ -1,0 +1,15 @@
+{
+ "argv": [
+  "--compilation_level=WHITESPACE_ONLY",
+  "--language_out=ECMASCRIPT_2018",
+  "--js",
+  "in.js",
+  "--js_output_file",
+  "out/out.js"
+ ],
+ "origin": "review of the focused traversals: the computed keys of a class are visited before its members, which numbers the names of the catch variables",
+ "exit_code": 0,
+ "outputs": [
+  "out/out.js"
+ ]
+}

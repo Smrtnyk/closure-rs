@@ -1,0 +1,14 @@
+{
+ "argv": [
+  "--js",
+  "a.js",
+  "--checks_only",
+  "-W",
+  "VERBOSE",
+  "--js_output_file",
+  "out/out.js"
+ ],
+ "origin": "var arguments in an arrow function outside of functions declares the extern again (review of the performance work of 20261216.1.0, wrong in earlier releases)",
+ "exit_code": 3,
+ "outputs": []
+}

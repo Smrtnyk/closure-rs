@@ -104,46 +104,21 @@ fn run_scoped_with_state<T: Sync, S, R: Send>(
         return vec![finish(state)];
     }
     let next = AtomicUsize::new(0);
-    let init_ref = &init_state;
-    let work_ref = &work;
-    let finish_ref = &finish;
-    std::thread::scope(|scope| {
-        let spawn_count = worker_count - 1;
-        let mut handles = Vec::with_capacity(spawn_count);
-        for _ in 0..spawn_count {
-            let next = &next;
-            let handle = std::thread::Builder::new()
-                .name(thread_name.into())
-                .stack_size(crate::compiler_executor::COMPILER_STACK_SIZE)
-                .spawn_scoped(scope, move || {
-                    let mut state = init_ref();
-                    loop {
-                        let idx = next.fetch_add(1, Ordering::Relaxed);
-                        let Some(item) = items.get(idx) else {
-                            break;
-                        };
-                        work_ref(&mut state, idx, item);
-                    }
-                    finish_ref(state)
-                })
-                .expect("spawn scoped worker");
-            handles.push(handle);
-        }
-        let mut caller_state = init_ref();
-        loop {
-            let idx = next.fetch_add(1, Ordering::Relaxed);
-            let Some(item) = items.get(idx) else {
-                break;
-            };
-            work_ref(&mut caller_state, idx, item);
-        }
-        let mut results = Vec::with_capacity(worker_count);
-        results.push(finish_ref(caller_state));
-        for handle in handles {
-            results.push(handle.join().expect("scoped worker panicked"));
-        }
-        results
-    })
+    closure_rhino::helper_threads::run_on_threads(
+        worker_count,
+        || crate::parallel_parse::worker_thread(thread_name),
+        || {
+            let mut state = init_state();
+            loop {
+                let idx = next.fetch_add(1, Ordering::Relaxed);
+                let Some(item) = items.get(idx) else {
+                    break;
+                };
+                work(&mut state, idx, item);
+            }
+            finish(state)
+        },
+    )
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -331,7 +306,6 @@ struct SharedCtx<'a> {
     polyfill_key_mask: u64,
     iterator_polyfill_bits: u128,
     polyfill_summary_refs: bool,
-    prop_universe: &'a IndexSet<JsString>,
     prop_lookup: &'a LookupMap<JsString, u32>,
     summaries: &'a LookupMap<NodeId, SummarySlot>,
     flags: u16,
@@ -1018,7 +992,6 @@ impl RemoveUnusedCode {
                             0
                         },
                         polyfill_summary_refs: self.use_polyfill_summary_refs(),
-                        prop_universe: &compiler.remove_unused_code_cache.prop_universe,
                         prop_lookup: &compiler.remove_unused_code_cache.prop_lookup,
                         summaries: &compiler.remove_unused_code_cache.summaries,
                         flags,
@@ -1094,15 +1067,13 @@ impl RemoveUnusedCode {
 
             let threads = if mode == ParallelPrefillMode::Verify {
                 parallel_thread_count(work_units.len(), 1, 8).max(1)
-            } else if total_chars < 1_000_000 {
+            } else if total_chars < crate::parallel_parse::LONG_PASS_MIN_CHARS {
                 1
             } else {
-                crate::parallel_parse::parallel_thread_count_for_chars(
+                crate::parallel_parse::parallel_thread_count_for_long_pass(
                     work_units.len(),
                     4,
                     total_chars,
-                    500_000,
-                    8,
                 )
             };
             if mode != ParallelPrefillMode::Verify && threads < 2 {
@@ -1134,7 +1105,6 @@ impl RemoveUnusedCode {
                             0
                         },
                         polyfill_summary_refs: self.use_polyfill_summary_refs(),
-                        prop_universe: &compiler.remove_unused_code_cache.prop_universe,
                         prop_lookup: &compiler.remove_unused_code_cache.prop_lookup,
                         summaries: &compiler.remove_unused_code_cache.summaries,
                         flags,
@@ -1292,7 +1262,6 @@ impl RemoveUnusedCode {
                 0
             },
             polyfill_summary_refs: self.use_polyfill_summary_refs(),
-            prop_universe: &compiler.remove_unused_code_cache.prop_universe,
             prop_lookup: &compiler.remove_unused_code_cache.prop_lookup,
             summaries: &compiler.remove_unused_code_cache.summaries,
             flags,
@@ -1309,7 +1278,6 @@ impl RemoveUnusedCode {
         let saw_nested_polyfill = AtomicBool::new(false);
         let any_mismatch = AtomicBool::new(false);
         let covered = &clean.covered;
-        let clean_pinned = &clean.pinned;
         let empty_local: Vec<PrecomputedLeaf> = Vec::new();
         let empty_map: LookupMap<NodeId, usize> = LookupMap::default();
 
@@ -1360,9 +1328,7 @@ impl RemoveUnusedCode {
                     out.push((idx, CleanVerifyOutcome::Fallback(function)));
                     return;
                 };
-                if new_props.is_empty()
-                    && leaf_matches_clean_old(ctx.ast, ctx.prop_universe, clean_pinned, &leaf, old)
-                {
+                if new_props.is_empty() && leaf_matches_clean_old(ctx.ast, &leaf, old) {
                     out.push((idx, CleanVerifyOutcome::Matched(leaf)));
                 } else {
                     any_mismatch.store(true, Ordering::Relaxed);
@@ -1457,25 +1423,14 @@ fn function_has_standard_enclosing_scope(ast: &Ast, root: NodeId, function: Node
     false
 }
 
-fn leaf_matches_clean_old(
-    ast: &Ast,
-    prop_universe: &IndexSet<JsString>,
-    clean_pinned: &LookupSet<JsString>,
-    leaf: &PrecomputedLeaf,
-    old: &LeafFunctionSummary,
-) -> bool {
+/// Whether `leaf` contributes to a run what `old` did, which `contributes_unconditionally` (see
+/// `RemoveUnusedCode::verify_contribution`).
+fn leaf_matches_clean_old(ast: &Ast, leaf: &PrecomputedLeaf, old: &LeafFunctionSummary) -> bool {
     if leaf.name_non_local != old.name_non_local
         || leaf.required_used_polyfills != old.required_used_polyfills
         || leaf.outer_vars.len() != old.outer_vars.len()
         || leaf.pinned_props.len() != old.pinned_props.len()
-        || leaf.required_pinned_props.len() != old.required_pinned_props.len()
-    {
-        return false;
-    }
-    if !leaf
-        .required_pinned_props
-        .iter()
-        .all(|&id| id & NEW_PROP_BIT == 0 && clean_pinned.contains(&prop_universe[id as usize]))
+        || !leaf.required_pinned_props.is_empty()
     {
         return false;
     }
@@ -1486,20 +1441,6 @@ fn leaf_matches_clean_old(
         }
         if old_pinned.len() != leaf.pinned_props.len()
             || !leaf.pinned_props.iter().all(|id| old_pinned.contains(id))
-        {
-            return false;
-        }
-    }
-    if !leaf.required_pinned_props.is_empty() {
-        let mut old_req: LookupSet<u32> = LookupSet::with_capacity(old.required_pinned_props.len());
-        for &id in &old.required_pinned_props {
-            old_req.insert(id);
-        }
-        if old_req.len() != leaf.required_pinned_props.len()
-            || !leaf
-                .required_pinned_props
-                .iter()
-                .all(|id| old_req.contains(id))
         {
             return false;
         }
@@ -3023,6 +2964,7 @@ fn summarize_leaf<'a, 'c>(
     discovered_polyfills: Option<&std::sync::Mutex<Vec<JsString>>>,
 ) -> Option<PrecomputedLeaf> {
     let ast = ctx.ast;
+    let (arguments, eval) = (&*ARGUMENTS_JS_STR, &*EVAL_JS_STR);
     if function.get_length(ast) > MAX_LEAF_CHARS {
         return None;
     }
@@ -3044,8 +2986,8 @@ fn summarize_leaf<'a, 'c>(
     if is_named
         && (!is_fn_decl
             || (name_value_used && !parent.is_some_and(|p| p.is_script(ast)))
-            || fn_name_ref == &*ARGUMENTS_JS_STR
-            || fn_name_ref == &*EVAL_JS_STR
+            || fn_name_ref == arguments
+            || fn_name_ref == eval
             || (ctx.remove_unused_polyfills
                 && (ctx.polyfill_key_mask & (1u64 << (fn_name_ref.hash_bits_u32() & 63)) != 0)
                 && ctx.polyfill_bits.contains_key(fn_name_ref)))
@@ -3077,7 +3019,7 @@ fn summarize_leaf<'a, 'c>(
             return None;
         }
         let name = p.get_string_ref(ast);
-        if name == &*ARGUMENTS_JS_STR || name == &*EVAL_JS_STR || sim.may_match_polyfill(name) {
+        if name == arguments || name == eval || sim.may_match_polyfill(name) {
             return None;
         }
         let hash = name.hash_bits_u32();
@@ -3134,8 +3076,8 @@ fn summarize_leaf<'a, 'c>(
                     };
                     let fn_name = n.get_first_child(ast)?.get_string_ref(ast);
                     if fn_name.is_empty()
-                        || fn_name == &*ARGUMENTS_JS_STR
-                        || fn_name == &*EVAL_JS_STR
+                        || fn_name == arguments
+                        || fn_name == eval
                         || sim.may_match_polyfill(fn_name)
                     {
                         return None;
@@ -3185,8 +3127,8 @@ fn summarize_leaf<'a, 'c>(
                 {
                     return None;
                 }
-                if (name == &*ARGUMENTS_JS_STR && function.is_arrow_function(ast))
-                    || name == &*EVAL_JS_STR
+                if (name == arguments && function.is_arrow_function(ast))
+                    || name == eval
                     || sim.may_match_polyfill(name)
                 {
                     return None;
@@ -3251,10 +3193,7 @@ fn summarize_leaf<'a, 'c>(
                         return None;
                     }
                     let name = d.get_string_ref(ast);
-                    if name == &*ARGUMENTS_JS_STR
-                        || name == &*EVAL_JS_STR
-                        || sim.may_match_polyfill(name)
-                    {
+                    if name == arguments || name == eval || sim.may_match_polyfill(name) {
                         return None;
                     }
                     let hash = name.hash_bits_u32();
@@ -3301,10 +3240,7 @@ fn summarize_leaf<'a, 'c>(
                         return None;
                     }
                     let name = exc.get_string_ref(ast);
-                    if name == &*ARGUMENTS_JS_STR
-                        || name == &*EVAL_JS_STR
-                        || sim.may_match_polyfill(name)
-                    {
+                    if name == arguments || name == eval || sim.may_match_polyfill(name) {
                         return None;
                     }
                     let hash = name.hash_bits_u32();

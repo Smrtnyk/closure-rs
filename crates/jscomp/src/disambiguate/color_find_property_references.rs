@@ -40,7 +40,7 @@ use closure_rhino::fast_hash::{IndexMap, LookupMap, LookupSet};
 use closure_rhino::{
     check_state,
     js_string::JsString,
-    node::{Ast, NodeId},
+    node::{Ast, NodeId, TokenSet},
     token::Token,
 };
 
@@ -56,6 +56,9 @@ use closure_rhino::{
 /// Java `boolean test(Node nameNode)`; the compiler the traversal runs on is passed along so a
 /// reflector can consult its coding convention.
 pub type IsPropertyReflector<'a> = Box<dyn Fn(&AbstractCompiler, NodeId) -> bool + 'a>;
+
+/// `DisambiguateProperties#invalidateWellKnownProperties`.
+pub(super) const WELL_KNOWN_PROPERTIES: [&str; 3] = ["prototype", "constructor", "then"];
 
 /// Status of a JS property name observed during the pre-graph JS-only scan in `compact` mode.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -98,83 +101,139 @@ pub(super) struct JsCandidateScan {
     pub(super) js_has_potential_accessor: bool,
 }
 
-/// Rust-only (performance divergence): lightweight tracker for extern-only and `AllKeepOriginal`
-/// properties in `compact` mode. Avoids allocating ~8,600 `PropertyClustering` structs,
-/// `UnionFind`s, `use_sites` maps, and per-node `associated_props` `IndexMap`s while preserving
-/// exact `RenamePropagation` FIFO edge scheduling.
+/// The nodes that refer to properties, or whose color has a node in the graph.
+static REFERENCE_TOKENS: TokenSet = TokenSet::of(&[
+    Token::GETTER_DEF,
+    Token::SETTER_DEF,
+    Token::GETPROP,
+    Token::OPTCHAIN_GETPROP,
+    Token::OBJECTLIT,
+    Token::CALL,
+    Token::CLASS,
+    Token::OBJECT_PATTERN,
+    Token::FUNCTION,
+]);
+
+/// Rust-only (performance divergence): calls `visit` for the nodes below `root`, the externs or the
+/// JS root, that have one of `REFERENCE_TOKENS`, a node after its children, and with whether they
+/// are in an extern script.
+fn for_each_reference(
+    compiler: &AbstractCompiler,
+    root: NodeId,
+    mut visit: impl FnMut(NodeId, Token, bool),
+) {
+    for script in root.children(compiler) {
+        let from_externs = script.is_script(compiler) && script.is_from_externs(compiler);
+        script.skim_postorder(compiler, &REFERENCE_TOKENS, &mut |n, token| {
+            visit(n, token, from_externs);
+        });
+    }
+}
+
+/// Rust-only (performance divergence): the properties of `compact` mode that keep their name
+/// everywhere, those of the externs and `JsPropStatus::AllKeepOriginal`, as far as they can matter.
+/// Nothing renames them, but where a type gets one from its supertype the type is visited again,
+/// and the order of visits decides which type names a cluster of another property. Only those that
+/// a node of the graph has take part in that, so that only they are given an id.
+#[derive(Default)]
 pub(super) struct ExternOnlyTracker {
-    pub(super) name_to_id: LookupMap<JsString, u32>,
     pub(super) names: Vec<JsString>,
     pub(super) invalidated: Vec<bool>,
     pub(super) node_props: Vec<Vec<u32>>,
 }
 
 impl ExternOnlyTracker {
-    pub(super) fn with_capacity(props_cap: usize, nodes_cap: usize) -> Self {
-        Self {
-            name_to_id: LookupMap::with_capacity(props_cap),
-            names: Vec::with_capacity(props_cap),
-            invalidated: Vec::with_capacity(props_cap),
-            node_props: Vec::with_capacity(nodes_cap),
-        }
-    }
-
-    #[inline]
-    pub(super) fn record(
-        &mut self,
+    /// `uses` are all references to such properties with the node of their receiver's color,
+    /// `nodes` those of the full graph and whether they are in the one that is built (`needed`).
+    pub(super) fn new(
+        ast: &Ast,
         arena: &DisambiguateArena,
-        name: &JsString,
-        flat_owner: ColorGraphNodeId,
-    ) {
-        let ext_id = if let Some(&id) = self.name_to_id.get(name) {
-            id
-        } else {
-            let id = self.names.len() as u32;
-            let owned = name.clone();
-            self.names.push(owned.clone());
-            self.invalidated.push(false);
-            self.name_to_id.insert(owned, id);
+        uses: &[(NodeId, ColorGraphNodeId)],
+        nodes: &[ColorGraphNodeId],
+        needed: &[bool],
+        has_out_edge: &[bool],
+    ) -> Self {
+        let mut ids: LookupMap<JsString, u32> = LookupMap::default();
+        let mut names = Vec::new();
+        let mut id_of = |name: &JsString| {
+            if let Some(&id) = ids.get(name) {
+                return id;
+            }
+            let id = names.len() as u32;
+            names.push(name.clone());
+            ids.insert(name.clone(), id);
             id
         };
-        if flat_owner.get_color(arena).is_invalidating() {
-            self.invalidated[ext_id as usize] = true;
-            return;
+        let is_invalidating = |node: ColorGraphNodeId| node.get_color(arena).is_invalidating();
+        for &(site, owner) in uses {
+            if needed[owner.0 as usize] && !is_invalidating(owner) {
+                id_of(site.get_string_ref(ast));
+            }
         }
-        if self.invalidated[ext_id as usize] {
-            return;
+        let declares = |node: ColorGraphNodeId| {
+            has_out_edge[node.0 as usize] && !node.get_color(arena).is_union()
+        };
+        let mut declared = Vec::new();
+        for &node in nodes {
+            if needed[node.0 as usize] && declares(node) && !is_invalidating(node) {
+                let color = node.get_color(arena);
+                color.visit_own_properties(&|_| true, &mut |name| {
+                    declared.push((node, id_of(name)));
+                });
+            }
         }
-        let idx = flat_owner.0 as usize;
-        if self.node_props.len() <= idx {
-            self.node_props.resize_with(idx + 1, Vec::new);
+        let mut this = Self {
+            // Until there is a reference to it: a property that is only declared does not count.
+            invalidated: vec![true; names.len()],
+            names,
+            node_props: Vec::new(),
+        };
+        if this.names.is_empty() {
+            return this;
         }
-        self.node_props[idx].push(ext_id);
-    }
-
-    #[inline]
-    pub(super) fn add_to_node(&mut self, node: ColorGraphNodeId, ext_id: u32) {
-        if self.invalidated[ext_id as usize] {
-            return;
+        this.node_props.resize_with(needed.len(), Vec::new);
+        let mut has_invalidating_owner = vec![false; this.names.len()];
+        for &(site, owner) in uses {
+            if let Some(&id) = ids.get(site.get_string_ref(ast)) {
+                this.invalidated[id as usize] = false;
+                if is_invalidating(owner) {
+                    has_invalidating_owner[id as usize] = true;
+                } else {
+                    this.node_props[owner.0 as usize].push(id);
+                }
+            }
         }
-        let idx = node.0 as usize;
-        if self.node_props.len() <= idx {
-            self.node_props.resize_with(idx + 1, Vec::new);
+        for (node, id) in declared {
+            this.node_props[node.0 as usize].push(id);
         }
-        self.node_props[idx].push(ext_id);
+        for &node in nodes {
+            if declares(node) && is_invalidating(node) {
+                let color = node.get_color(arena);
+                color.visit_own_properties(&|name| ids.contains_key(name), &mut |name| {
+                    has_invalidating_owner[*ids.get(name).unwrap() as usize] = true;
+                });
+            }
+        }
+        for (invalidated, by_type) in this.invalidated.iter_mut().zip(has_invalidating_owner) {
+            *invalidated |= by_type;
+        }
+        this
     }
 }
 
 /// Rust-only (performance divergence): fast `compact`-mode collector that walks only `externs`
 /// and replays `JsCandidateScan::events` for `root`, allocating `PropertyClustering` structs only
-/// for JS `Candidate` properties and routing extern-only / `AllKeepOriginal` names into
+/// for JS `Candidate` properties and listing the uses of extern-only / `AllKeepOriginal` names for
 /// [`ExternOnlyTracker`].
 pub(super) struct CompactExternCollector<'a> {
     js_name_to_id: LookupMap<JsString, u32>,
-    js_prop_names: Vec<JsString>,
     js_prop_to_cand: Vec<Option<PropertyClusteringId>>,
     js_prop_status: Vec<JsPropStatus>,
     prop_index: IndexMap<JsString, PropertyClusteringId>,
     pending_uses: Vec<PropertyUse>,
-    extern_tracker: ExternOnlyTracker,
+    extern_only_uses: Vec<(NodeId, ColorGraphNodeId)>,
+    /// The graph nodes of colors by the color's slot (`NodeId::get_color_slot`).
+    node_of_color_slot: Vec<Option<ColorGraphNodeId>>,
     flattener: &'a mut dyn ColorGraphNodeFactoryMethods,
     arena: &'a mut DisambiguateArena,
     is_property_reflector: &'a dyn Fn(&AbstractCompiler, NodeId) -> bool,
@@ -182,12 +241,24 @@ pub(super) struct CompactExternCollector<'a> {
 
 impl<'a> CompactExternCollector<'a> {
     pub(super) fn new(
-        js_scan: JsCandidateScan,
-        extern_cap: usize,
+        mut js_scan: JsCandidateScan,
         flattener: &'a mut dyn ColorGraphNodeFactoryMethods,
         arena: &'a mut DisambiguateArena,
         is_property_reflector: &'a dyn Fn(&AbstractCompiler, NodeId) -> bool,
     ) -> (Self, Vec<JsRefEvent>) {
+        // `invalidateWellKnownProperties` for those that the JS does not refer to.
+        for name in WELL_KNOWN_PROPERTIES {
+            let next = js_scan.prop_names.len() as u32;
+            js_scan.name_to_id.entry(name.into()).or_insert_with(|| {
+                js_scan.prop_names.push(name.into());
+                js_scan.prop_info.push(JsPropInfo {
+                    status: JsPropStatus::Invalidated,
+                    first_owner: None,
+                    multiple_js_owners: false,
+                });
+                next
+            });
+        }
         let num_js_props = js_scan.prop_names.len();
         let mut js_prop_to_cand = vec![None; num_js_props];
         let mut js_prop_status = vec![JsPropStatus::Invalidated; num_js_props];
@@ -207,12 +278,12 @@ impl<'a> CompactExternCollector<'a> {
         }
         let collector = Self {
             js_name_to_id: js_scan.name_to_id,
-            js_prop_names: js_scan.prop_names,
             js_prop_to_cand,
             js_prop_status,
             prop_index,
             pending_uses: Vec::new(),
-            extern_tracker: ExternOnlyTracker::with_capacity(extern_cap, 2048),
+            extern_only_uses: Vec::new(),
+            node_of_color_slot: Vec::new(),
             flattener,
             arena,
             is_property_reflector,
@@ -221,7 +292,9 @@ impl<'a> CompactExternCollector<'a> {
     }
 
     pub(super) fn traverse_externs(&mut self, compiler: &AbstractCompiler, externs: NodeId) {
-        self.traverse_subtree(compiler, externs, false);
+        for_each_reference(compiler, externs, |n, token, from_externs| {
+            self.visit_node(compiler, n, token, from_externs);
+        });
     }
 
     pub(super) fn replay_js_events(&mut self, events: Vec<JsRefEvent>) {
@@ -269,11 +342,7 @@ impl<'a> CompactExternCollector<'a> {
                             });
                         }
                         JsPropStatus::AllKeepOriginal => {
-                            self.extern_tracker.record(
-                                self.arena,
-                                &self.js_prop_names[idx],
-                                flat_owner,
-                            );
+                            self.extern_only_uses.push((site, flat_owner));
                         }
                     }
                 }
@@ -281,7 +350,14 @@ impl<'a> CompactExternCollector<'a> {
         }
     }
 
-    pub(super) fn finish(self) -> (IndexMap<JsString, PropertyClusteringId>, ExternOnlyTracker) {
+    /// The properties that may be renamed, and the uses of the others for [`ExternOnlyTracker`].
+    #[allow(clippy::type_complexity)]
+    pub(super) fn finish(
+        self,
+    ) -> (
+        IndexMap<JsString, PropertyClusteringId>,
+        Vec<(NodeId, ColorGraphNodeId)>,
+    ) {
         for usage in self.pending_uses {
             if !usage.property.is_extern_only(self.arena)
                 && !usage.property.is_invalidated(self.arena)
@@ -289,25 +365,21 @@ impl<'a> CompactExternCollector<'a> {
                 usage.record(self.arena);
             }
         }
-        (self.prop_index, self.extern_tracker)
+        (self.prop_index, self.extern_only_uses)
     }
 
-    fn traverse_subtree(&mut self, compiler: &AbstractCompiler, n: NodeId, from_externs: bool) {
-        let token = n.get_token(compiler);
-        let from_externs = if token == Token::SCRIPT {
-            n.is_from_externs(compiler)
-        } else {
-            from_externs
-        };
-        let mut child = n.get_first_child(compiler);
-        while let Some(c) = child {
-            self.traverse_subtree(compiler, c, from_externs);
-            child = c.get_next(compiler);
-        }
+    fn visit_node(
+        &mut self,
+        compiler: &AbstractCompiler,
+        n: NodeId,
+        token: Token,
+        from_externs: bool,
+    ) {
         match token {
             Token::GETPROP | Token::OPTCHAIN_GETPROP => {
-                let owner = n.get_first_child(compiler).unwrap().get_color_ref(compiler);
-                self.register_extern_use(compiler, from_externs, n, owner);
+                let object = n.get_first_child(compiler).unwrap();
+                let owner = object.get_color_ref(compiler);
+                self.register_extern_use(compiler, from_externs, n, owner, Some(object));
             }
             Token::OBJECTLIT => {
                 let parent = n.get_parent(compiler).unwrap();
@@ -334,7 +406,7 @@ impl<'a> CompactExternCollector<'a> {
                     let obj_color = name
                         .get_next(compiler)
                         .and_then(|obj| obj.get_color_ref(compiler));
-                    self.register_extern_use(compiler, from_externs, name, obj_color);
+                    self.register_extern_use(compiler, from_externs, name, obj_color, None);
                 } else if NodeUtil::is_object_define_properties_definition(compiler, n) {
                     let type_obj = n.get_second_child(compiler).unwrap();
                     let object_literal = type_obj.get_next(compiler).unwrap();
@@ -363,7 +435,13 @@ impl<'a> CompactExternCollector<'a> {
                         | Token::SETTER_DEF => {
                             if !c.is_quoted_string_key(compiler) {
                                 if c.is_static_member(compiler) {
-                                    self.register_extern_use(compiler, from_externs, c, class_type);
+                                    self.register_extern_use(
+                                        compiler,
+                                        from_externs,
+                                        c,
+                                        class_type,
+                                        None,
+                                    );
                                 } else if c.is_member_field_def(compiler) {
                                     let class_instance_type =
                                         class_type.unwrap().get_instance_colors();
@@ -377,6 +455,7 @@ impl<'a> CompactExternCollector<'a> {
                                         from_externs,
                                         c,
                                         Some(&owner),
+                                        None,
                                     );
                                 } else {
                                     check_state!(
@@ -397,6 +476,7 @@ impl<'a> CompactExternCollector<'a> {
                                         from_externs,
                                         c,
                                         Some(&owner),
+                                        None,
                                     );
                                 }
                             }
@@ -447,7 +527,7 @@ impl<'a> CompactExternCollector<'a> {
                 | Token::GETTER_DEF
                 | Token::SETTER_DEF => {
                     if !c.is_quoted_string_key(compiler) {
-                        self.register_extern_use(compiler, from_externs, c, owner);
+                        self.register_extern_use(compiler, from_externs, c, owner, None);
                     }
                 }
                 _ => panic!(
@@ -460,6 +540,25 @@ impl<'a> CompactExternCollector<'a> {
         }
     }
 
+    /// `flattener.create_node(owner)`, where `owner` is the color of `of_node`, if that is given.
+    #[inline]
+    fn create_node(
+        &mut self,
+        ast: &Ast,
+        owner: Option<&Color>,
+        of_node: Option<NodeId>,
+    ) -> ColorGraphNodeId {
+        let Some(slot) = of_node.and_then(|n| n.get_color_slot(ast)) else {
+            return self.flattener.create_node(self.arena, owner);
+        };
+        let slot = slot as usize;
+        if slot >= self.node_of_color_slot.len() {
+            self.node_of_color_slot.resize(slot + 1, None);
+        }
+        *self.node_of_color_slot[slot]
+            .get_or_insert_with(|| self.flattener.create_node(self.arena, owner))
+    }
+
     #[inline]
     fn register_extern_use(
         &mut self,
@@ -467,17 +566,15 @@ impl<'a> CompactExternCollector<'a> {
         from_externs: bool,
         site: NodeId,
         owner: Option<&Color>,
+        of_node: Option<NodeId>,
     ) {
-        if site.is_private_identifier(ast) {
+        let site_string = site.get_string_ref(ast);
+        if NodeId::is_private_name(site_string) && site.is_private_identifier(ast) {
             return;
         }
         // Always register `owner` in the factory first so `ColorGraphNode::index` matches the
         // full pass identically.
-        let flat_owner = self.flattener.create_node(self.arena, owner);
-        let site_string = site.get_string_ref(ast);
-        if site_string == "prototype" || site_string == "constructor" || site_string == "then" {
-            return;
-        }
+        let flat_owner = self.create_node(ast, owner, of_node);
         match self
             .js_name_to_id
             .get(site_string)
@@ -508,8 +605,7 @@ impl<'a> CompactExternCollector<'a> {
                 });
             }
             None | Some((_, JsPropStatus::AllKeepOriginal)) => {
-                self.extern_tracker
-                    .record(self.arena, site_string, flat_owner);
+                self.extern_only_uses.push((site, flat_owner));
             }
         }
     }
@@ -887,7 +983,9 @@ impl<'a> ColorFindPropertyReferences<'a> {
             may_have_cache: LookupSet::default(),
             seen_scratch: Vec::new(),
         };
-        scanner.traverse_subtree(compiler, root, false);
+        for_each_reference(compiler, root, |n, token, from_externs| {
+            scanner.visit_node(compiler, n, token, from_externs);
+        });
         JsCandidateScan {
             name_to_id: scanner.name_to_id,
             prop_names: scanner.prop_names,
@@ -914,18 +1012,13 @@ struct JsCandidateScanner<'a> {
 }
 
 impl JsCandidateScanner<'_> {
-    fn traverse_subtree(&mut self, compiler: &AbstractCompiler, n: NodeId, from_externs: bool) {
-        let token = n.get_token(compiler);
-        let from_externs = if token == Token::SCRIPT {
-            n.is_from_externs(compiler)
-        } else {
-            from_externs
-        };
-        let mut child = n.get_first_child(compiler);
-        while let Some(c) = child {
-            self.traverse_subtree(compiler, c, from_externs);
-            child = c.get_next(compiler);
-        }
+    fn visit_node(
+        &mut self,
+        compiler: &AbstractCompiler,
+        n: NodeId,
+        token: Token,
+        from_externs: bool,
+    ) {
         match token {
             Token::GETTER_DEF | Token::SETTER_DEF => {
                 self.saw_potential_accessor = true;
@@ -1102,7 +1195,7 @@ impl JsCandidateScanner<'_> {
             }
             None => {
                 let id = self.prop_names.len() as u32;
-                let init = if name == "prototype" || name == "constructor" || name == "then" {
+                let init = if WELL_KNOWN_PROPERTIES.iter().any(|&known| *name == known) {
                     JsPropStatus::Invalidated
                 } else {
                     JsPropStatus::AllKeepOriginal

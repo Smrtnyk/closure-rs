@@ -351,18 +351,18 @@ impl ObjectType for TypeId {
     }
     // port: ObjectType#detectImplicitPrototypeCycle
     fn detect_implicit_prototype_cycle(self, reg: &mut JSTypeRegistry, ast: &Ast) -> bool {
-        reg.object_data_mut(self).visited = true;
+        reg.object_data_mut_memo(self).visited = true;
         let mut p = self.get_implicit_prototype(reg, ast);
         while let Some(current) = p {
             if reg.object_data(current).visited {
                 return true;
             }
-            reg.object_data_mut(current).visited = true;
+            reg.object_data_mut_memo(current).visited = true;
             p = current.get_implicit_prototype(reg, ast);
         }
         p = Some(self);
         while let Some(current) = p {
-            reg.object_data_mut(current).visited = false;
+            reg.object_data_mut_memo(current).visited = false;
             p = current.get_implicit_prototype(reg, ast);
         }
         false
@@ -894,25 +894,6 @@ pub fn for_each_own_property_name(t: TypeId, reg: &JSTypeRegistry, visit: impl F
     }
 }
 
-/// Rust-only (performance divergence): visits own property names matching `pred` in Java
-/// `getOwnPropertyNames()` order without allocating or sorting keys rejected by `pred`.
-pub fn for_each_own_property_name_filtered(
-    t: TypeId,
-    reg: &JSTypeRegistry,
-    pred: impl FnMut(&JsString) -> bool,
-    visit: impl FnMut(&JsString),
-) {
-    if matches!(
-        reg.data(t).kind,
-        JSTypeKind::Function(_) | JSTypeKind::NoObject(_) | JSTypeKind::No(_)
-    ) {
-        crate::function_type::for_each_own_property_name_filtered(t, reg, pred, visit);
-    } else {
-        t.get_property_map(reg)
-            .for_each_own_property_name_filtered(pred, visit);
-    }
-}
-
 // port: ObjectType#getPropertyMap
 pub fn get_property_map(t: TypeId, reg: &JSTypeRegistry) -> &PropertyMap {
     if matches!(reg.data(t).kind, JSTypeKind::EnumElement(_)) {
@@ -1085,8 +1066,8 @@ pub fn is_unknown_type(t: TypeId, reg: &mut JSTypeRegistry, ast: &Ast) -> bool {
     if reg.object_data(t).unknown {
         let implicit_proto = t.get_implicit_prototype(reg, ast);
         let unknown = if implicit_proto.is_none_or(|p| p.is_native_object_type(reg)) {
-            reg.object_data_mut(t).unknown = false;
-            reg.data_mut(t).unknown_state = crate::js_type::UNKNOWN_FALSE;
+            reg.object_data_mut_memo(t).unknown = false;
+            reg.data_mut_memo(t).unknown_state = crate::js_type::UNKNOWN_FALSE;
             let mut found_unknown = false;
             for interface_type in t.get_ctor_extended_interfaces(reg, ast) {
                 if interface_type.is_unknown_type(reg, ast) {
@@ -1095,14 +1076,14 @@ pub fn is_unknown_type(t: TypeId, reg: &mut JSTypeRegistry, ast: &Ast) -> bool {
                 }
             }
             if found_unknown {
-                reg.object_data_mut(t).unknown = true;
-                reg.data_mut(t).unknown_state = crate::js_type::UNKNOWN_SLOW;
+                reg.object_data_mut_memo(t).unknown = true;
+                reg.data_mut_memo(t).unknown_state = crate::js_type::UNKNOWN_SLOW;
             }
             found_unknown
         } else {
             let unknown = implicit_proto.unwrap().is_unknown_type(reg, ast);
-            reg.object_data_mut(t).unknown = unknown;
-            reg.data_mut(t).unknown_state = if unknown {
+            reg.object_data_mut_memo(t).unknown = unknown;
+            reg.data_mut_memo(t).unknown_state = if unknown {
                 crate::js_type::UNKNOWN_SLOW
             } else {
                 crate::js_type::UNKNOWN_FALSE
@@ -1111,7 +1092,7 @@ pub fn is_unknown_type(t: TypeId, reg: &mut JSTypeRegistry, ast: &Ast) -> bool {
         };
         return unknown;
     }
-    reg.data_mut(t).unknown_state = crate::js_type::UNKNOWN_FALSE;
+    reg.data_mut_memo(t).unknown_state = crate::js_type::UNKNOWN_FALSE;
     false
 }
 // port: ObjectType#isObject

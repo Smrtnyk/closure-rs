@@ -972,11 +972,14 @@ impl CompilerOptions {
         let conformance_configs = Vec::new();
         let conformance_reporting_mode =
             ConformanceReportingMode::IGNORE_LIBRARY_LEVEL_BEHAVIOR_SPECIFIED_IN_CONFIG;
-        // Rust-only (performance divergence): the pattern is compiled once per process, not per
-        // options object (CodePrinter.Builder makes default options for every toSource call).
+        // Rust-only (performance divergence): the pattern is compiled at most once per process
+        // (CodePrinter.Builder makes default options for every toSource call), and only when a
+        // conformance check first matches it.
         static CONFORMANCE_REMOVE_REGEX_FROM_PATH: std::sync::LazyLock<Pattern> =
             std::sync::LazyLock::new(|| {
-                Pattern::compile("^((.*/)?google3/)?(/?(blaze|bazel)-out/[^/]+/(bin|genfiles)/)?")
+                Pattern::compile_on_use(
+                    "^((.*/)?google3/)?(/?(blaze|bazel)-out/[^/]+/(bin|genfiles)/)?",
+                )
             });
         let conformance_remove_regex_from_path = Some(CONFORMANCE_REMOVE_REGEX_FROM_PATH.clone());
         let wrap_goog_modules_for_whitespace_only = true;

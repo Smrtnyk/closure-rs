@@ -1,0 +1,17 @@
+{
+ "argv": [
+  "--js",
+  "a.js",
+  "-O",
+  "ADVANCED",
+  "--language_out",
+  "ECMASCRIPT_NEXT",
+  "--js_output_file",
+  "out/out.js"
+ ],
+ "origin": "this in the value of a class field is not the global object, so the property read there is no exported name that RenameVars keeps free (review of the performance work of 20261216.1.0, wrong in earlier releases)",
+ "exit_code": 0,
+ "outputs": [
+  "out/out.js"
+ ]
+}

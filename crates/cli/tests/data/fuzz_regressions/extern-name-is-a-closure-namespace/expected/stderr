@@ -1,0 +1,33 @@
+a.js:1:0: WARNING - [JSC_BOUNDED_GENERIC_TYPE_ERROR] Bounded generic type error. number assigned to template type T is not a subtype of bound string
+  1| goog.module("Document.prototype.tooltipNode");
+     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  2| /** @constructor @template {string} T */ function B(){}
+     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  3| /** @constructor @param {!B<number>} x */ exports = function(x){};
+     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+a.js:1:0: WARNING - [JSC_UNDEFINED_VARIABLE] variable goog is undeclared
+  1| goog.module("Document.prototype.tooltipNode");
+     ^^^^
+
+a.js:2:17: WARNING - [JSC_UNSUPPORTED_BOUNDED_GENERIC_TYPES] Bounded generic semantics are currently still in development
+  2| /** @constructor @template {string} T */ function B(){}
+                      ^
+
+a.js:3:42: WARNING - [JSC_BOUNDED_GENERIC_TYPE_ERROR] Bounded generic type error. number assigned to template type T is not a subtype of bound string
+  3| /** @constructor @param {!B<number>} x */ exports = function(x){};
+                                               ^^^^^^^
+
+a.js:3:52: WARNING - [JSC_BOUNDED_GENERIC_TYPE_ERROR] Bounded generic type error. number assigned to template type T is not a subtype of bound string
+  3| /** @constructor @param {!B<number>} x */ exports = function(x){};
+                                                         ^^^^^^^^^^^^^
+
+a.js:3:61: WARNING - [JSC_BOUNDED_GENERIC_TYPE_ERROR] Bounded generic type error. number assigned to template type T is not a subtype of bound string
+  3| /** @constructor @param {!B<number>} x */ exports = function(x){};
+                                                                  ^
+
+externs.zip//gecko_dom.js:258:19: WARNING - [JSC_BOUNDED_GENERIC_TYPE_ERROR] Bounded generic type error. number assigned to template type T is not a subtype of bound string
+  258| Document.prototype.tooltipNode;
+                          ^^^^^^^^^^^
+
+0 error(s), 7 warning(s), 71.4% typed

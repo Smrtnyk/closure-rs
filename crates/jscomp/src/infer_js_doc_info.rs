@@ -35,6 +35,7 @@ use closure_jstype::{
     js_type_class::JSTypeClass,
     prelude::{FunctionType, JSType, ObjectType},
     property::{Property, PropertyId, PropertyKey},
+    union_type,
 };
 use closure_rhino::{
     js_string::JsString,
@@ -87,10 +88,22 @@ impl PartialEq for JsDocAttachment {
 
 impl Eq for JsDocAttachment {}
 
-/// Returns false for primitive and plain object `JSTypeClass`es whose `dereference()` can never
-/// be a constructor, interface, enum, or non-native function in `attach_jsdoc_info_to_nominal_type_or_shape`.
+/// Returns false for a type whose `dereference()` can never be a constructor, interface, enum, or
+/// non-native function in `attach_jsdoc_info_to_nominal_type_or_shape`.
+fn may_attach_jsdoc_to_nominal_or_shape(reg: &mut JSTypeRegistry, ast: &Ast, ty: TypeId) -> bool {
+    if ty.get_type_class(reg) == JSTypeClass::UNION {
+        // Only a union that comes down to one of its alternates has an object type.
+        let alternates = union_type::get_alternates_inline(ty, reg, ast);
+        alternates
+            .iter()
+            .any(|&alternate| class_may_attach_jsdoc(reg, alternate))
+    } else {
+        class_may_attach_jsdoc(reg, ty)
+    }
+}
+
 #[inline]
-fn may_attach_jsdoc_to_nominal_or_shape(reg: &JSTypeRegistry, ty: TypeId) -> bool {
+fn class_may_attach_jsdoc(reg: &JSTypeRegistry, ty: TypeId) -> bool {
     !matches!(
         ty.get_type_class(reg),
         JSTypeClass::NUMBER
@@ -108,12 +121,17 @@ fn may_attach_jsdoc_to_nominal_or_shape(reg: &JSTypeRegistry, ty: TypeId) -> boo
     )
 }
 
-pub struct InferJSDocInfo;
+#[derive(Default)]
+pub struct InferJSDocInfo {
+    /// Rust-only (performance divergence): the type of the last property's receiver and what it
+    /// dereferences to. The externs declare the properties of a type one after the other.
+    last_receiver: Option<(TypeId, Option<TypeId>)>,
+}
 
 impl InferJSDocInfo {
     // port: InferJSDocInfo#InferJSDocInfo
     pub fn new(_compiler: &AbstractCompiler) -> Self {
-        Self
+        Self::default()
     }
 
     // port: InferJSDocInfo#inferJSDocForName
@@ -192,7 +210,7 @@ impl InferJSDocInfo {
 
         let (reg, ast) = compiler.get_type_registry_and_ast();
         if let Some(ty) = inferred_type
-            && !may_attach_jsdoc_to_nominal_or_shape(reg, ty)
+            && !may_attach_jsdoc_to_nominal_or_shape(reg, ast, ty)
         {
             return;
         }
@@ -318,12 +336,32 @@ impl InferJSDocInfo {
         } else {
             return;
         }
+        self.infer_from_property_doc(compiler, n, doc_node, aliased_type, log);
+    }
 
+    /// Rust-only: the rest of `inferJSDocForProperty`, for the property `n` whose declaring JSDoc is
+    /// that of `doc_node`.
+    fn infer_from_property_doc(
+        &mut self,
+        compiler: &mut AbstractCompiler,
+        n: NodeId,
+        doc_node: NodeId,
+        aliased_type: Option<TypeId>,
+        log: Option<&mut Vec<JsDocAttachment>>,
+    ) {
         let Some(lhs_jstype) = n.get_first_child(compiler).unwrap().get_jstype(compiler) else {
             return;
         };
         let (reg, ast) = compiler.get_type_registry_and_ast();
-        let Some(lhs_type) = Self::dereferenced(reg, ast, Some(lhs_jstype)) else {
+        let lhs_type = match self.last_receiver {
+            Some((receiver, dereferenced)) if receiver == lhs_jstype => dereferenced,
+            _ => {
+                let dereferenced = Self::dereferenced(reg, ast, Some(lhs_jstype));
+                self.last_receiver = Some((lhs_jstype, dereferenced));
+                dereferenced
+            }
+        };
+        let Some(lhs_type) = lhs_type else {
             return;
         };
 
@@ -360,7 +398,7 @@ impl InferJSDocInfo {
         } else {
             lhs_type.get_property_type(reg, ast, prop_name_ref.clone())
         };
-        if !may_attach_jsdoc_to_nominal_or_shape(reg, prop_jstype) {
+        if !may_attach_jsdoc_to_nominal_or_shape(reg, ast, prop_jstype) {
             return;
         }
         let prop_type = Self::dereferenced(reg, ast, Some(prop_jstype));
@@ -493,6 +531,7 @@ impl InferJSDocInfo {
         externs: Option<NodeId>,
         root: Option<NodeId>,
     ) {
+        self.last_receiver = None;
         if let Some(externs) = externs {
             let parent = externs.get_parent(compiler);
             match skip_extern_typecheck_mode() {
@@ -565,63 +604,47 @@ impl InferJSDocInfo {
                     break;
                 };
                 let next = s.get_next(compiler);
+                // The record was made from this very statement: its syntax and names are watched.
+                debug_assert!(
+                    declarations::kind(record) == declarations::OTHER
+                        || declarations::Declaration::read(compiler, s, record).is_some()
+                );
+                let first = s.get_first_child(compiler);
                 match declarations::kind(record) {
                     declarations::PROPERTY => {
-                        if let Some(gp) = declarations::bare_property(compiler, s) {
-                            if gp
-                                .get_jsdoc_info_ref(compiler)
-                                .is_some_and(|d| d.contains_declaration())
-                            {
-                                self.infer_jsdoc_for_property(compiler, gp, s, log.as_deref_mut());
-                            }
-                        } else {
-                            self.traverse(compiler, s, Some(n), log.as_deref_mut());
+                        let gp = first.unwrap();
+                        if gp
+                            .get_jsdoc_info_ref(compiler)
+                            .is_some_and(|d| d.contains_declaration())
+                        {
+                            let log = log.as_deref_mut();
+                            self.infer_from_property_doc(compiler, gp, gp, None, log);
                         }
                     }
                     declarations::FUNCTION => {
-                        if declarations::Declaration::read(compiler, s, record).is_some() {
-                            if s.get_jsdoc_info_ref(compiler).is_some() {
-                                let name = s.get_first_child(compiler).unwrap();
-                                self.infer_jsdoc_for_name(
-                                    compiler,
-                                    name,
-                                    Some(s),
-                                    log.as_deref_mut(),
-                                );
-                            }
-                        } else {
-                            self.traverse(compiler, s, Some(n), log.as_deref_mut());
+                        if s.get_jsdoc_info_ref(compiler).is_some() {
+                            self.infer_jsdoc_for_name(
+                                compiler,
+                                first.unwrap(),
+                                Some(s),
+                                log.as_deref_mut(),
+                            );
                         }
                     }
                     declarations::ASSIGNMENT => {
-                        if declarations::Declaration::read(compiler, s, record).is_some() {
-                            let assign = s.get_first_child(compiler).unwrap();
-                            if assign.get_jsdoc_info_ref(compiler).is_some() {
-                                let lhs = assign.get_first_child(compiler).unwrap();
-                                if lhs.is_name(compiler) {
-                                    self.infer_jsdoc_for_name(
-                                        compiler,
-                                        lhs,
-                                        Some(assign),
-                                        log.as_deref_mut(),
-                                    );
-                                } else if lhs.is_get_prop(compiler) {
-                                    self.infer_jsdoc_for_property(
-                                        compiler,
-                                        lhs,
-                                        assign,
-                                        log.as_deref_mut(),
-                                    );
-                                }
+                        let assign = first.unwrap();
+                        if assign.get_jsdoc_info_ref(compiler).is_some() {
+                            let lhs = assign.get_first_child(compiler).unwrap();
+                            let log = log.as_deref_mut();
+                            if lhs.is_name(compiler) {
+                                self.infer_jsdoc_for_name(compiler, lhs, Some(assign), log);
+                            } else {
+                                self.infer_jsdoc_for_property(compiler, lhs, assign, log);
                             }
-                        } else {
-                            self.traverse(compiler, s, Some(n), log.as_deref_mut());
                         }
                     }
-                    declarations::VARIABLE
-                        if declarations::Declaration::read(compiler, s, record).is_some() =>
-                    {
-                        let name = s.get_first_child(compiler).unwrap();
+                    declarations::VARIABLE => {
+                        let name = first.unwrap();
                         if name.get_jsdoc_info_ref(compiler).is_some()
                             || s.get_jsdoc_info_ref(compiler).is_some()
                         {
@@ -636,13 +659,40 @@ impl InferJSDocInfo {
             }
             let mut rest = suffix;
             while let Some(s) = rest {
-                let next = s.get_next(compiler);
-                self.traverse(compiler, s, Some(n), log.as_deref_mut());
-                rest = next;
+                rest = s.get_next(compiler);
+                let log = log.as_deref_mut();
+                match Self::appended_property(compiler, s) {
+                    Some((property, of)) => {
+                        self.infer_jsdoc_for_property(compiler, property, of, log);
+                    }
+                    None => self.traverse(compiler, s, Some(n), log),
+                }
             }
             return;
         }
         self.traverse(compiler, n, parent, log);
+    }
+
+    /// Rust-only (performance divergence): the property and its parent in a statement of the forms
+    /// that `DeclaredGlobalExternsOnWindow` appends, `window.x;` and `window.X = X;`. Nothing else
+    /// in such a statement takes JSDoc.
+    fn appended_property(ast: &Ast, statement: NodeId) -> Option<(NodeId, NodeId)> {
+        if let Some(property) = declarations::bare_property(ast, statement) {
+            return Some((property, statement));
+        }
+        if !statement.is_expr_result(ast) || !statement.has_one_child(ast) {
+            return None;
+        }
+        let assign = statement.get_first_child(ast)?;
+        if !assign.is_assign(ast) || !assign.has_two_children(ast) {
+            return None;
+        }
+        let leaf_name = |n: NodeId| n.is_name(ast) && !n.has_children(ast);
+        let property = assign.get_first_child(ast)?;
+        (property.is_get_prop(ast)
+            && leaf_name(property.get_first_child(ast)?)
+            && leaf_name(assign.get_second_child(ast)?))
+        .then_some((property, assign))
     }
 
     /// Rust-only (performance divergence): direct post-order walk without `NodeTraversal` (this

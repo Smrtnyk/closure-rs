@@ -31,6 +31,7 @@ use crate::{
     node_util::NodeUtil,
     parallel_parse,
     scope::{ScopeArena, ScopeId},
+    syntactic_scope_cache::SyntacticScopeCache,
     syntactic_scope_creator::SyntacticScopeCreator,
     var::VarId,
     variable_map::VariableMap,
@@ -248,6 +249,8 @@ impl RenameVars {
 
     // port: RenameVars#process
     pub fn process(&mut self, compiler: &mut AbstractCompiler, externs: NodeId, root: NodeId) {
+        // The passes before gave most local variables their old names back.
+        SyntacticScopeCache::drain_changes_coarsely(compiler);
         self.extern_names = NodeUtil::collect_extern_variable_names(compiler, externs);
 
         // Do variable reference counting.
@@ -264,12 +267,10 @@ impl RenameVars {
                 .map(|&u| (u.get_length(&compiler.ast).max(64)) as u64)
                 .sum();
             let approx_batches = ((total_weight / 4096) as usize).max(1).min(units.len());
-            let threads = parallel_parse::parallel_thread_count_for_chars(
+            let threads = parallel_parse::parallel_thread_count_for_long_pass(
                 approx_batches,
                 1,
                 parallel_parse::root_source_chars(&compiler.ast, root),
-                500_000,
-                8,
             );
             let batches = pack_rename_vars_batches(&compiler.ast, &units, total_weight, threads);
             if mode == RenameVarsParallelMode::Verify {
@@ -519,6 +520,7 @@ impl RenameVars {
                 }
             }
         }
+        SyntacticScopeCache::drain_changes_coarsely(compiler);
     }
 
     // port: RenameVars#setNameAndReport
