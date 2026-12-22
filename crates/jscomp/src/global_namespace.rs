@@ -39,6 +39,7 @@ use crate::{
     abstract_scope::AbstractScope,
     abstract_var::AbstractVar,
     diagnostic::log_file::LogFile,
+    focused_traversal::PathMarks,
     js_chunk::JSChunk,
     js_chunk_graph::JSChunkGraph,
     module_import_resolver::ModuleImportResolver,
@@ -56,7 +57,7 @@ use closure_rhino::{
     ir::IR,
     js_string::{JsString, UnitsKey},
     jsdoc_info::JSDocInfo,
-    node::{Ast, NodeId, Prop, SnapshotUse, WatchedName},
+    node::{Ast, NodeId, Prop, SnapshotUse, TokenSet, WatchedName},
     qualified_name::QualifiedName,
     static_source_file::StaticSourceFile,
     token::Token,
@@ -553,6 +554,7 @@ fn scan_param_list_non_plain<'a>(
     shadowed: &mut Vec<&'a JsString>,
     out: &mut Vec<NodeId>,
     spec: &ShadowScanSpec<'_>,
+    marks: &PathMarks,
     depth: u32,
 ) {
     let mut param = param_list.get_first_child(ast);
@@ -562,10 +564,18 @@ fn scan_param_list_non_plain<'a>(
             Token::DEFAULT_VALUE => {
                 if let Some(target) = p.get_first_child(ast) {
                     if !target.is_name(ast) {
-                        scan_subtree_shadowed_rec(ast, target, shadowed, out, spec, depth);
+                        scan_subtree_shadowed_rec(ast, target, shadowed, out, spec, marks, depth);
                     }
                     if let Some(default_expr) = target.get_next(ast) {
-                        scan_subtree_shadowed_rec(ast, default_expr, shadowed, out, spec, depth);
+                        scan_subtree_shadowed_rec(
+                            ast,
+                            default_expr,
+                            shadowed,
+                            out,
+                            spec,
+                            marks,
+                            depth,
+                        );
                     }
                 }
             }
@@ -573,11 +583,11 @@ fn scan_param_list_non_plain<'a>(
                 if let Some(target) = p.get_first_child(ast)
                     && !target.is_name(ast)
                 {
-                    scan_subtree_shadowed_rec(ast, target, shadowed, out, spec, depth);
+                    scan_subtree_shadowed_rec(ast, target, shadowed, out, spec, marks, depth);
                 }
             }
             _ => {
-                scan_subtree_shadowed_rec(ast, p, shadowed, out, spec, depth);
+                scan_subtree_shadowed_rec(ast, p, shadowed, out, spec, marks, depth);
             }
         }
         param = p.get_next(ast);
@@ -591,27 +601,59 @@ enum ScanFrame {
 
 const GN_REC_MAX_DEPTH: u32 = 512;
 
-/// Rust-only (performance divergence): direct recursive shadow-aware scanner (eliminates heap
-/// `ScanFrame` push/pop traffic on the hot path), falling back to an explicit stack only if AST
-/// nesting exceeds `GN_REC_MAX_DEPTH`.
+/// Scans `start` and what is below it. Rust-only (performance divergence): what is found lies on or
+/// below the path to a name that `spec` watches, whether shadowed or not, so a walk over the tree
+/// links marks these paths first (in `marks`, which a caller may keep for the whole tree) and the
+/// scan enters nothing else.
 fn scan_subtree_shadowed<'a>(
     ast: &'a Ast,
     start: NodeId,
     shadowed: &mut Vec<&'a JsString>,
     out: &mut Vec<NodeId>,
     spec: &ShadowScanSpec<'_>,
+    marks: &mut PathMarks,
 ) {
-    scan_subtree_shadowed_rec(ast, start, shadowed, out, spec, 0);
+    static NAME: TokenSet = TokenSet::of(&[Token::NAME]);
+    let first = out.len();
+    // With these, the scan also finds nodes that have nothing to do with a watched name.
+    if spec.unfiltered_extras || spec.check_modules {
+        scan_subtree_shadowed_rec(ast, start, shadowed, out, spec, &PathMarks::ALL, 0);
+        return;
+    }
+    // The paths end here.
+    marks.mark(start);
+    start.skim_subtree(ast, &NAME, |n, _| {
+        if spec.matches_name(ast, n, &[]) {
+            marks.mark_path(ast, n);
+        }
+        true
+    });
+    scan_subtree_shadowed_rec(ast, start, shadowed, out, spec, marks, 0);
+    if *GN_FAST_MODE == GnFastMode::Verify {
+        let mut all = Vec::new();
+        scan_subtree_shadowed_rec(ast, start, shadowed, &mut all, spec, &PathMarks::ALL, 0);
+        assert!(
+            out[first..] == all[..],
+            "CLOSURE_RS_GLOBAL_NAMESPACE_FAST=verify: the marked paths miss a watched name"
+        );
+    }
 }
 
+/// Rust-only (performance divergence): direct recursive shadow-aware scanner (eliminates heap
+/// `ScanFrame` push/pop traffic on the hot path), falling back to an explicit stack only if AST
+/// nesting exceeds `GN_REC_MAX_DEPTH`.
 fn scan_subtree_shadowed_rec<'a>(
     ast: &'a Ast,
     n: NodeId,
     shadowed: &mut Vec<&'a JsString>,
     out: &mut Vec<NodeId>,
     spec: &ShadowScanSpec<'_>,
+    marks: &PathMarks,
     depth: u32,
 ) {
+    if !marks.contains(n) {
+        return;
+    }
     if depth >= GN_REC_MAX_DEPTH {
         scan_subtree_shadowed_iter(ast, n, shadowed, out, spec);
         return;
@@ -638,7 +680,7 @@ fn scan_subtree_shadowed_rec<'a>(
             if let Some(c) = n.get_first_child(ast) {
                 let mut child = Some(c);
                 while let Some(ch) = child {
-                    scan_subtree_shadowed_rec(ast, ch, shadowed, out, spec, depth + 1);
+                    scan_subtree_shadowed_rec(ast, ch, shadowed, out, spec, marks, depth + 1);
                     child = ch.get_next(ast);
                 }
             }
@@ -652,7 +694,7 @@ fn scan_subtree_shadowed_rec<'a>(
                 out.push(n);
             }
             if let Some(c) = n.get_first_child(ast) {
-                scan_subtree_shadowed_rec(ast, c, shadowed, out, spec, depth + 1);
+                scan_subtree_shadowed_rec(ast, c, shadowed, out, spec, marks, depth + 1);
             }
             return;
         }
@@ -664,11 +706,19 @@ fn scan_subtree_shadowed_rec<'a>(
                 if let Some(param_list) = name_node.get_next(ast)
                     && let Some(body) = param_list.get_next(ast)
                 {
-                    scan_param_list_non_plain(ast, param_list, shadowed, out, spec, depth + 1);
+                    scan_param_list_non_plain(
+                        ast,
+                        param_list,
+                        shadowed,
+                        out,
+                        spec,
+                        marks,
+                        depth + 1,
+                    );
                     let prev_len = shadowed.len();
                     let pushed = push_function_param_shadows(ast, param_list, body, spec, shadowed);
                     if !spec.can_skip_body_when_shadowed(shadowed) {
-                        scan_subtree_shadowed_rec(ast, body, shadowed, out, spec, depth + 1);
+                        scan_subtree_shadowed_rec(ast, body, shadowed, out, spec, marks, depth + 1);
                     }
                     if pushed > 0 {
                         shadowed.truncate(prev_len);
@@ -706,7 +756,7 @@ fn scan_subtree_shadowed_rec<'a>(
 
     let mut child = n.get_first_child(ast);
     while let Some(c) = child {
-        scan_subtree_shadowed_rec(ast, c, shadowed, out, spec, depth + 1);
+        scan_subtree_shadowed_rec(ast, c, shadowed, out, spec, marks, depth + 1);
         child = c.get_next(ast);
     }
 }
@@ -738,7 +788,15 @@ fn scan_subtree_shadowed_iter<'a>(
             if let Some(param_list) = name_node.get_next(ast)
                 && let Some(body) = param_list.get_next(ast)
             {
-                scan_param_list_non_plain(ast, param_list, shadowed, out, spec, GN_REC_MAX_DEPTH);
+                scan_param_list_non_plain(
+                    ast,
+                    param_list,
+                    shadowed,
+                    out,
+                    spec,
+                    &PathMarks::ALL,
+                    GN_REC_MAX_DEPTH,
+                );
                 let prev_len = shadowed.len();
                 let pushed = push_function_param_shadows(ast, param_list, body, spec, shadowed);
                 if spec.can_skip_body_when_shadowed(shadowed) {
@@ -840,7 +898,15 @@ fn push_scan_siblings_shadowed<'a>(
                 if spec.matches_node(ast, name_node, cur_shadow) {
                     direct_hits.push(name_node);
                 }
-                scan_param_list_non_plain(ast, param_list, cur_shadow, direct_hits, spec, 0);
+                scan_param_list_non_plain(
+                    ast,
+                    param_list,
+                    cur_shadow,
+                    direct_hits,
+                    spec,
+                    &PathMarks::ALL,
+                    0,
+                );
                 let prev_len = cur_shadow.len();
                 push_function_param_shadows(ast, param_list, body, spec, cur_shadow);
                 if !spec.can_skip_body_when_shadowed(cur_shadow) {
@@ -939,12 +1005,13 @@ fn scan_unit_shadowed<'a>(
     let end = start + unit.shadow_len as usize;
     let mut shadowed: Vec<&'a JsString> = Vec::with_capacity(end - start + 4);
     shadowed.extend_from_slice(&shadow_pool[start..end]);
+    let mut marks = PathMarks::new(ast);
     let mut cur = Some(unit.first);
     for _ in 0..unit.count {
         let Some(n) = cur else {
             break;
         };
-        scan_subtree_shadowed(ast, n, &mut shadowed, out, spec);
+        scan_subtree_shadowed(ast, n, &mut shadowed, out, spec, &mut marks);
         cur = n.get_next(ast);
     }
 }
@@ -1241,10 +1308,11 @@ impl WatchedRootsFilter {
                 }
             } else {
                 let mut shadowed: Vec<&JsString> = Vec::new();
+                let mut marks = PathMarks::new(ast);
                 for &sub in &extern_subtrees {
-                    scan_subtree_shadowed(ast, sub, &mut shadowed, &mut hits, &spec);
+                    scan_subtree_shadowed(ast, sub, &mut shadowed, &mut hits, &spec, &mut marks);
                 }
-                scan_subtree_shadowed(ast, root, &mut shadowed, &mut hits, &spec);
+                scan_subtree_shadowed(ast, root, &mut shadowed, &mut hits, &spec, &mut marks);
             }
         } else {
             for &sub in &extern_subtrees {

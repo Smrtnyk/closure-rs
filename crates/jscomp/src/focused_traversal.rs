@@ -69,6 +69,13 @@ pub struct PathMarks {
 }
 
 impl PathMarks {
+    /// Every node marked.
+    pub(crate) const ALL: Self = Self {
+        marked: Vec::new(),
+        first_word: 0,
+        nodes: 0,
+    };
+
     /// No marks, for the nodes `ast` has now.
     pub(crate) fn new(ast: &Ast) -> Self {
         let mut marks = Self::default();
@@ -405,6 +412,6 @@ mod tests {
 
         // Made after the marks.
         let new = IR::name(&mut ast, "new");
-        assert!(marks.contains(new));
+        assert!(marks.contains(new) && PathMarks::ALL.contains(root));
     }
 }

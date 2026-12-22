@@ -23,6 +23,7 @@ use crate::{
     coding_convention::CodingConvention,
     colors::{Color, ColorId, color_registry::ColorRegistry, standard_colors},
     compiler_options::LanguageMode,
+    focused_traversal::PathMarks,
     guarded_callback::{GuardedCallback, GuardedCallbackSubclass},
     node_traversal::NodeTraversal,
     node_util::NodeUtil,
@@ -36,14 +37,14 @@ use closure_rhino::{
     check_argument,
     java_lang::pattern::Pattern,
     js_string::JsString,
-    node::{Ast, NodeId},
+    node::{Ast, NodeId, TokenSet},
     token::Token,
 };
 use std::{
     borrow::Cow,
     cell::RefCell,
     collections::VecDeque,
-    sync::{Arc, LazyLock},
+    sync::{Arc, LazyLock, Mutex},
 };
 
 /// Rust-only (performance divergence): controls the parallel `&Ast` scan in
@@ -622,19 +623,24 @@ impl PolyfillUsageFinder {
         let registry = &self.registry;
         let disambiguate_properties = self.disambiguate_properties;
 
+        let marks_to_reuse: Mutex<Vec<PathMarks>> = Mutex::default();
         let buckets = parallel_parse::run_scoped_indexed(
             "polyfill-scan",
             threads,
             scripts,
             |_idx, &script| {
+                let marks = marks_to_reuse.lock().unwrap().pop();
                 let mut scanner = FastGuardedScanner::new(
                     polyfills,
                     registry,
                     disambiguate_properties,
                     is_normalized,
+                    marks.unwrap_or_default(),
                 );
                 scanner.scan_script(ast, cc, script);
-                Some(scanner.into_result())
+                let (result, marks) = scanner.into_result();
+                marks_to_reuse.lock().unwrap().push(marks);
+                Some(result)
             },
         );
         let mut per_script: Vec<Option<ScriptScanResult>> =
@@ -1453,6 +1459,16 @@ fn can_have_guards(tok: Token) -> bool {
     )
 }
 
+/// Whether `promote_abrupt_returns` can pass on guards of the IF that `n` is a branch of, or in the
+/// branch of, although no name of a polyfill is in `n`.
+#[inline]
+fn may_promote_guards(ast: &Ast, n: NodeId) -> bool {
+    matches!(
+        n.get_token(ast),
+        Token::RETURN | Token::THROW | Token::BLOCK
+    )
+}
+
 struct ScriptScanResult {
     usages: Vec<PolyfillUsage>,
     global_declared_roots: Vec<JsString>,
@@ -1489,6 +1505,10 @@ struct FastGuardedScanner<'a> {
     fn_or_module_depth: usize,
     iterator_disjoint_cache: LookupMap<ColorId, bool>,
     seen_colors: Vec<Color>,
+    /// The nodes that a name or property of a polyfill is in. Only such a name is a usage, makes a
+    /// guard or shadows a polyfill, so that the scan passes over everything else, but for what
+    /// `may_promote_guards`.
+    marks: PathMarks,
 }
 
 impl<'a> FastGuardedScanner<'a> {
@@ -1497,12 +1517,14 @@ impl<'a> FastGuardedScanner<'a> {
         registry: &'a Option<Arc<ColorRegistry>>,
         disambiguate_properties: bool,
         is_normalized: bool,
+        marks: PathMarks,
     ) -> Self {
         Self {
             polyfills,
             registry,
             disambiguate_properties,
             is_normalized,
+            marks,
             registered_guards: LookupMap::new(),
             guarded_counts: vec![0; polyfills.num_guard_ids],
             installed_guards: LookupMap::new(),
@@ -1517,16 +1539,54 @@ impl<'a> FastGuardedScanner<'a> {
         }
     }
 
-    fn into_result(self) -> ScriptScanResult {
-        ScriptScanResult {
+    fn into_result(self) -> (ScriptScanResult, PathMarks) {
+        let result = ScriptScanResult {
             usages: self.usages,
             global_declared_roots: self.global_declared_roots,
             local_declared_roots: self.local_declared_roots,
             non_explicit_static_roots: self.non_explicit_static_roots,
-        }
+        };
+        (result, self.marks)
+    }
+
+    /// Marks the paths to the names that `visit_name_with_ctx`, `visit_get_prop_chain_with_ctx` and
+    /// `record_declared_name` do anything for.
+    fn mark_names_of_polyfills(&mut self, ast: &Ast, script: NodeId) {
+        static NAMES: TokenSet = TokenSet::of(&[
+            Token::NAME,
+            Token::IMPORT_STAR,
+            Token::GETPROP,
+            Token::OPTCHAIN_GETPROP,
+        ]);
+        let polyfills = self.polyfills;
+        self.marks.restart(ast);
+        self.marks.mark(script);
+        script.skim_subtree(ast, &NAMES, |n, token| {
+            let name = n.get_string_ref(ast);
+            let is_polyfill_name = if matches!(token, Token::GETPROP | Token::OPTCHAIN_GETPROP) {
+                polyfills.getprop_bloom.may_contain(name)
+                    && (polyfills.suffixes.contains(name) || polyfills.methods.contains_key(name))
+            } else {
+                polyfills.statics_bloom.may_contain(name) && polyfills.statics.contains_key(name)
+                    || !self.is_normalized
+                        && polyfills.roots_bloom.may_contain(name)
+                        && polyfills.roots.contains(name)
+            };
+            if is_polyfill_name {
+                self.marks.mark_path(ast, n);
+            }
+            true
+        });
+    }
+
+    /// Whether the scan has nothing to do at `n` and below it.
+    #[inline]
+    fn can_skip(&self, ast: &Ast, n: NodeId) -> bool {
+        !self.marks.contains(n) && (self.installed_guards.is_empty() || !may_promote_guards(ast, n))
     }
 
     fn scan_script(&mut self, ast: &Ast, cc: &dyn CodingConvention, script: NodeId) {
+        self.mark_names_of_polyfills(ast, script);
         // Mirror `NodeTraversal` starting at `ROOT` and descending into `script`:
         // `ROOT` pushes `EMPTY`, then `script` (whose parent is `ROOT`) pushes `EMPTY`.
         self.context_stack.push(FastGuardContext::EMPTY);
@@ -1666,6 +1726,10 @@ impl<'a> FastGuardedScanner<'a> {
             Token::CLASS_MEMBERS => {
                 let mut child = n.get_first_child(ast);
                 while let Some(c) = child {
+                    if self.can_skip(ast, c) {
+                        child = c.get_next(ast);
+                        continue;
+                    }
                     let c_tok = c.get_token(ast);
                     if matches!(c_tok, Token::COMPUTED_PROP | Token::COMPUTED_FIELD_DEF) {
                         let key = c.get_first_child(ast).unwrap();
@@ -1676,6 +1740,10 @@ impl<'a> FastGuardedScanner<'a> {
                 }
                 let mut child = n.get_first_child(ast);
                 while let Some(c) = child {
+                    if self.can_skip(ast, c) {
+                        child = c.get_next(ast);
+                        continue;
+                    }
                     let c_tok = c.get_token(ast);
                     if matches!(c_tok, Token::COMPUTED_PROP | Token::COMPUTED_FIELD_DEF) {
                         let c_ctx = ctx.descend(depth, ast, cc, n, c);
@@ -1758,6 +1826,11 @@ impl<'a> FastGuardedScanner<'a> {
                                 self.guarded_counts[res as usize] += 1;
                                 installed.push(res);
                             }
+                        }
+                        if self.can_skip(ast, c) {
+                            is_first = false;
+                            child = next;
+                            continue;
                         }
                         let c_ctx = if is_comma {
                             if next.is_none() {
