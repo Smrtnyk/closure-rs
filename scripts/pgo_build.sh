@@ -93,8 +93,9 @@ echo "== pgo_build: merging the profiles"
 "$PROFDATA" merge -o "$(native "$PGO/closure-rs.profdata")" "$(native "$PGO/raw")"
 
 echo "== pgo_build: profile-guided build"
-# BOLT moves functions, for which it needs the linker's relocations.
-RUSTFLAGS="$BASE_RUSTFLAGS -Cprofile-use=$(native "$PGO/closure-rs.profdata")${BOLT:+ -Clink-arg=-Wl,--emit-relocs}" \
+# BOLT moves functions, for which it needs the linker's relocations. The space between functions
+# aligned to 64 bytes (2^6) lets its new code, which is up to 0.1% longer, fit where this one is.
+RUSTFLAGS="$BASE_RUSTFLAGS -Cprofile-use=$(native "$PGO/closure-rs.profdata")${BOLT:+ -Clink-arg=-Wl,--emit-relocs -Cllvm-args=-align-all-functions=6}" \
   cargo build --release --locked --bin closure-rs ${TARGET_FLAG[@]+"${TARGET_FLAG[@]}"}
 
 if [ -n "$BOLT" ]; then

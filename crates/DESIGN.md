@@ -2959,5 +2959,6 @@ named by crate and file: `jstype/property_map.rs` is `crates/jstype/src/property
 - `scripts/pgo_build.sh --bolt`, `.github/workflows/release.yml`: the released Linux x64 binary is
   laid out again by LLVM BOLT after the profile-guided build: the training compiles of an
   instrumented copy count its branches, and the blocks and functions that run together are put next
-  to each other. The new code takes the place of the old in the file, for which functions are
-  aligned to 16 bytes and the text to pages of 4 KiB. The output is the same either way.
+  to each other. The new code takes the place of the old in the file: its functions are aligned
+  to 16 bytes and those of the old code to 64, which leaves room for longer jumps between separated
+  blocks. The output is the same either way.
