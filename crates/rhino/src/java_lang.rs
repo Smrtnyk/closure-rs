@@ -518,13 +518,25 @@ pub mod message_format;
 /// Rust-only (performance divergence): compares the UTF-16 units as they are encoded, after
 /// skipping the common prefix of the two UTF-8 encodings (equal UTF-8 code points encode to equal
 /// UTF-16 units), instead of encoding both strings into new vectors; the sorting error manager
-/// compares the source names and messages of diagnostics many times each.
+/// compares the source names and messages of diagnostics many times each. Most of its strings are
+/// equal, or have a long common prefix, which is passed over eight bytes at a time.
 pub fn string_compare_to(left: &str, right: &str) -> i32 {
-    let common = left
-        .bytes()
-        .zip(right.bytes())
+    if left == right {
+        return 0;
+    }
+    let (left_words, _) = left.as_bytes().as_chunks::<8>();
+    let (right_words, _) = right.as_bytes().as_chunks::<8>();
+    let words = left_words
+        .iter()
+        .zip(right_words)
+        .take_while(|(a, b)| a == b)
+        .count()
+        * 8;
+    let common = left.as_bytes()[words..]
+        .iter()
+        .zip(&right.as_bytes()[words..])
         .position(|(a, b)| a != b)
-        .unwrap_or(left.len().min(right.len()));
+        .map_or(left.len().min(right.len()), |n| words + n);
     // Back to the start of the code point in which the encodings differ.
     let mut start = common;
     while !left.is_char_boundary(start) {
@@ -582,6 +594,10 @@ mod string_compare_to_tests {
             "build/y.js",
             "zz\u{7ff}",
             "zz\u{800}",
+            "bench-cache/pkg/dist/index.mjs",
+            "bench-cache/pkg/dist/index.js",
+            "bench-ca\u{1f600}/dist",
+            "bench-ca\u{1f601}/dist",
         ];
         for a in words {
             for b in words {
