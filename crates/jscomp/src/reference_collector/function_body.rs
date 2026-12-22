@@ -1096,12 +1096,6 @@ pub(crate) struct FunctionReferenceCache {
 }
 
 impl FunctionReferenceCache {
-    pub(crate) fn has_cached_sites(&self, body: NodeId) -> bool {
-        self.bodies
-            .get(&body)
-            .is_some_and(|(_, sites)| sites.as_ref().is_some_and(|s| !s.has_delegates))
-    }
-
     /// Whether `body` has cached sites in which a spelling names one variable or none
     /// (`FunctionBodySites::nested_names_escape`).
     pub(crate) fn has_cached_sites_naming_one_variable_each(&self, body: NodeId) -> bool {
@@ -1121,16 +1115,38 @@ impl FunctionReferenceCache {
         })
     }
 
-    pub(crate) fn cached_sites_with_stamp(
-        &self,
-        body: NodeId,
-        stamp: u32,
-    ) -> Option<Arc<FunctionBodySites>> {
-        self.bodies.get(&body).and_then(|(old_stamp, sites)| {
-            (*old_stamp == stamp)
-                .then(|| sites.as_ref().filter(|s| !s.has_delegates).cloned())
-                .flatten()
-        })
+    /// Rust-only (performance divergence): calls `f` with a NAME of every spelling a NAME in the
+    /// subtree of `n` has (maybe more than one of a spelling). A block with current sites is not
+    /// walked: they list its spellings, and the nodes that hold the others (`SiteKind::Delegate`).
+    /// The caller has drained the pending changes.
+    pub(super) fn for_each_spelling(
+        compiler: &AbstractCompiler,
+        n: NodeId,
+        f: &mut impl FnMut(NodeId),
+    ) {
+        if n.is_name(compiler) {
+            f(n);
+        } else if n.is_block(compiler)
+            && let Some((stamp, Some(sites))) = compiler.function_reference_sites.bodies.get(&n)
+            && *stamp == SyntacticScopeCache::cached_subtree_stamp(compiler, n)
+        {
+            for &name in &sites.first_names {
+                f(name);
+            }
+            if sites.has_delegates {
+                for site in &sites.sites {
+                    if let SiteKind::Delegate(delegate) = site.decode() {
+                        Self::for_each_spelling(compiler, delegate, f);
+                    }
+                }
+            }
+            return;
+        }
+        let mut child = n.get_first_child(compiler);
+        while let Some(c) = child {
+            Self::for_each_spelling(compiler, c, f);
+            child = c.get_next(compiler);
+        }
     }
 
     /// Rust-only (performance divergence): borrows the deduplicated `first_names` of a cached
