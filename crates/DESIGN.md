@@ -2911,6 +2911,13 @@ named by crate and file: `jstype/property_map.rs` is `crates/jstype/src/property
   over only below tokens that never assign to a child (`NEVER_ASSIGNS_CHILD`). Deferred actions
   belong to statements, which are never passed over. `CLOSURE_RS_PASS_OVER=off` calls back at every
   node; a unit test compares the types, scopes and warnings of both walks.
+- `crates/memory` (`src/memory.c`): `memcpy`, `memmove`, `memset`, `memcmp` and `bcmp` of the static
+  Linux x64 binary. Those of musl for x86-64 are small, not fast (`rep movsq` for every copy, a
+  comparison byte by byte) and took 6% of the time. The crate is C because Rust code would need
+  `unsafe`, and because the C compiler is needed for mimalloc and zlib anyway; nothing in Rust calls
+  it. `tests/memory_functions.rs` compares them with byte loops through safe slice methods, and
+  `release.yml` runs it on the musl target and checks that the binary contains them. Other targets
+  use the functions of their system.
 - `.cargo/config.toml` `[env] CFLAGS`: options of mimalloc's C code. `MI_ENABLE_LARGE_PAGES=0`:
   blocks of more than 64 KiB are allocated one after the other instead of in a 4 MiB page per size
   class, so they share huge pages (18 to 30 MB less peak memory in the measured benchmark jobs, and

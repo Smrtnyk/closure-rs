@@ -54,6 +54,7 @@ version = "0.1.0"
 dependencies = [
  "closure-jscomp",
  "closure-jstype",
+ "closure-memory",
  "closure-parsing",
  "closure-resources",
  "closure-rhino",
@@ -93,6 +94,13 @@ version = "0.1.0"
 dependencies = [
  "closure-rhino",
  "indexmap",
+]
+
+[[package]]
+name = "closure-memory"
+version = "0.1.0"
+dependencies = [
+ "cc",
 ]
 
 [[package]]

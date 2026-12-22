@@ -22,6 +22,9 @@ use closure_cli::{
     java_frames,
 };
 
+// Not in Java: links the functions that copy and compare memory for the static Linux binary.
+use closure_memory as _;
+
 // Not in Java (the JVM has its own allocator): mimalloc is much faster than the system allocator
 // for the compiler's many small, short-lived allocations. It changes no output (crates/DESIGN.md,
 // "Performance divergences").

@@ -196,6 +196,22 @@ jobs:
             cargo build --release --locked --bin closure-rs ${TARGET:+--target "$TARGET"}
           fi
 
+      # The linker takes the memory functions of crates/memory for the static x64 binary only as long
+      # as it meets them before those of musl's libc.a, which would work as well but slower.
+      - name: Memory functions of the static binary
+        if: matrix.target == 'x86_64-unknown-linux-musl'
+        shell: bash
+        run: |
+          cargo test --locked -p closure-memory --target ${{ matrix.target }}
+          address() { nm "${{ matrix.out }}/${{ matrix.exe }}" | awk -v name="$1" '$3 == name { print $1 }'; }
+          for pair in memcpy:memmove memmove:memmove memset:memset memcmp:memcmp bcmp:memcmp; do
+            ours=$(address "closure_${pair#*:}")
+            if [ -z "$ours" ] || [ "$(address "${pair%:*}")" != "$ours" ]; then
+              echo "::error::${pair%:*} is not the one of crates/memory"
+              exit 1
+            fi
+          done
+
       # The release profile keeps debug info for the D2 runs; the shipped binary is stripped. On
       # macOS stripping invalidates the linker's ad-hoc code signature, which Apple silicon
       # requires to run a binary: it is signed again (ad hoc, as the linker does).
