@@ -2517,6 +2517,7 @@ impl JSTypeRegistry {
             noted_properties: _,
             extern_changes: _,
             extern_ids: _,
+            extern_type_names: _,
             #[cfg(debug_assertions)]
                 structural_comparisons: _,
             i_object_index_template_key,
@@ -4155,6 +4156,7 @@ impl JSTypeRegistry {
             noted_properties: _,
             extern_changes: _,
             extern_ids: _,
+            extern_type_names: _,
             #[cfg(debug_assertions)]
                 structural_comparisons: _,
             i_object_index_template_key,

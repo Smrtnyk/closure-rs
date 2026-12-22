@@ -187,6 +187,10 @@ pub struct JSTypeRegistry {
     /// Rust-only (performance divergence): the ids of the bundled externs' types while they are the
     /// recorded ones (see `extern_inference`).
     extern_ids: Option<Box<extern_inference::ExternIds>>,
+    /// Rust-only (performance divergence): how many names `scoped_name_table` had when the bundled
+    /// externs were typed, and whether one of them got another type since (see
+    /// `extern_inference`).
+    extern_type_names: (usize, bool),
     /// Rust-only: for a test, the types compared with structural interfaces.
     #[cfg(debug_assertions)]
     structural_comparisons: Option<IndexSet<(TypeId, TypeId)>>,
@@ -1235,6 +1239,7 @@ impl JSTypeRegistry {
             noted_properties: 0,
             extern_changes: None,
             extern_ids: None,
+            extern_type_names: (0, false),
             #[cfg(debug_assertions)]
             structural_comparisons: None,
             i_object_index_template_key: None,
@@ -1483,8 +1488,11 @@ impl JSTypeRegistry {
             }
             self.qualified_type_roots.insert(root);
         }
-        self.scoped_name_table
-            .insert((self.get_root_node_for_scope(ast, scope), name), type_);
+        let key = (self.get_root_node_for_scope(ast, scope), name);
+        let (index, replaced) = self.scoped_name_table.insert_full(key, type_);
+        if replaced.is_some() && index < self.extern_type_names.0 {
+            self.extern_type_names.1 = true;
+        }
     }
 
     /// Rust-only (performance divergence): whether any dotted type name in `scoped_name_table`

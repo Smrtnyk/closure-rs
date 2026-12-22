@@ -140,6 +140,23 @@ impl JSTypeRegistry {
         Ok(additions)
     }
 
+    /// The names of the global types declared since the bundled externs were typed; None when a
+    /// name of theirs got another type.
+    pub fn type_names_after_externs(&self) -> Option<impl Iterator<Item = &JsString>> {
+        let (count, replaced) = self.extern_type_names;
+        let added = self.scoped_name_table.iter().skip(count);
+        (!replaced).then(|| {
+            added
+                .filter(|((root, _), _)| *root == self.name_table_global_root)
+                .map(|((_, name), _)| name)
+        })
+    }
+
+    /// The names of the Closure namespaces.
+    pub fn closure_namespace_names(&self) -> impl Iterator<Item = &JsString> {
+        self.closure_namespaces.keys()
+    }
+
     /// The names of the properties of the externs' types.
     pub fn extern_property_names(&self) -> impl Iterator<Item = &JsString> {
         let ids = self.extern_ids.as_deref();

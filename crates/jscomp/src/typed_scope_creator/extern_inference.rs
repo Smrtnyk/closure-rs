@@ -33,7 +33,10 @@
 //! * every var of the externs is still declared and has the recorded type;
 //! * the program declares no var with a qualified name that a statement of the externs looks up. A
 //!   statement without JSDoc (`opera.postError;`) declares its name only after the program had the
-//!   chance to.
+//!   chance to;
+//! * the program declares no global type with such a name, and no Closure namespace that starts
+//!   with the name of a var of the externs: `TypeInference#getPropertyType` looks a property of
+//!   unknown type up there.
 //!
 //! `CLOSURE_RS_EXTERN_INFERENCE=off` infers as Java does; `=verify` does so and compares what
 //! changed with the data. The section is made and checked with the rest of the data.
@@ -361,6 +364,21 @@ fn check<'d>(
         .filter(|&(_, &var)| var.index() >= segment.vars && !in_externs(var))
         .map(|(name, _)| name_hash(name))
         .collect();
+    let types = registry
+        .type_names_after_externs()
+        .ok_or("the program declares a type of the externs again")?;
+    names.extend(types.map(name_hash));
+    for namespace in registry.closure_namespace_names() {
+        let units = namespace.as_units();
+        let end = units.iter().position(|&c| c == u16::from(b'.'));
+        let root = namespace.substring(0, end.unwrap_or(units.len()));
+        if vars
+            .get(&root)
+            .is_some_and(|var| var.index() < segment.vars)
+        {
+            return Err(format!("the Closure namespace {namespace}"));
+        }
+    }
     let mut r = Reader::new(parts.names);
     for (what, targets) in [
         ("gives an extern type", &mut properties),

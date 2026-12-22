@@ -1,0 +1,25 @@
+a.js:1:17: WARNING - [JSC_UNSUPPORTED_BOUNDED_GENERIC_TYPES] Bounded generic semantics are currently still in development
+  1| /** @constructor @template {string} T */ function B(){}
+                      ^
+
+a.js:2:42: WARNING - [JSC_BOUNDED_GENERIC_TYPE_ERROR] Bounded generic type error. number assigned to template type T is not a subtype of bound string
+  2| /** @constructor @param {!B<number>} x */ function C(x){}
+                                               ^^^^^^^^^^^^^^^
+
+a.js:2:51: WARNING - [JSC_BOUNDED_GENERIC_TYPE_ERROR] Bounded generic type error. number assigned to template type T is not a subtype of bound string
+  2| /** @constructor @param {!B<number>} x */ function C(x){}
+                                                        ^
+
+a.js:2:53: WARNING - [JSC_BOUNDED_GENERIC_TYPE_ERROR] Bounded generic type error. number assigned to template type T is not a subtype of bound string
+  2| /** @constructor @param {!B<number>} x */ function C(x){}
+                                                          ^
+
+a.js:3:0: WARNING - [JSC_MISSING_JSDOC] Function must have JSDoc.
+  3| function f(){ /** @typedef {!C} */ window.opera; }
+     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+externs.zip//deprecated.js:22:4: WARNING - [JSC_BOUNDED_GENERIC_TYPE_ERROR] Bounded generic type error. number assigned to template type T is not a subtype of bound string
+  22| var opera = {};
+          ^^^^^^^^^^
+
+0 error(s), 6 warning(s), 100.0% typed

@@ -3791,6 +3791,37 @@ mod tests {
                 "opera.postError = 1; alert(opera.postError);",
                 "applied",
             ),
+            // Types with the names of properties of the externs that have no type.
+            (
+                "",
+                "(function() { /** @constructor */ opera.postError = function() {}; })();",
+                "not applicable: the program declares a name the externs look up",
+            ),
+            (
+                "",
+                "function f() { /** @typedef {!Blob} */ window.opera; } f();",
+                "not applicable: the program declares a name the externs look up",
+            ),
+            (
+                "",
+                "/** @suppress {duplicate} @typedef {!Blob} */ webCrypto.KeyUsage;",
+                "not applicable: the program declares a type of the externs again",
+            ),
+            (
+                "/** @const */ var goog;",
+                "goog.module('Document.prototype.tooltipNode'); exports = class {};",
+                "not applicable: the Closure namespace Document.prototype.tooltipNode",
+            ),
+            (
+                "/** @const */ var goog;",
+                "goog.module('lane.Lane'); exports = class {}; class Other {} new Other;",
+                "applied",
+            ),
+            (
+                "",
+                "window.Lane = class {}; /** @typedef {number} */ window.LaneId;",
+                "applied",
+            ),
             (
                 "/** @type {number} */ Element.prototype.onlane;",
                 "/** @type {string} */ window.location.lane = ''; alert(window.location.lane);",

@@ -485,6 +485,7 @@ impl JSTypeRegistry {
             ..ExternWatch::default()
         };
         self.extern_ids = None;
+        self.extern_type_names = (self.scoped_name_table.len(), false);
         self.extern_changes_start();
     }
 
