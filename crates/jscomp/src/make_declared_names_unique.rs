@@ -3418,6 +3418,7 @@ impl LocalScopeContext {
         &self,
         parents: &[LocalScopeContext],
         variable_infos: &mut [LocalVariableInfo],
+        name_roots: &[u32],
         referenced_variable: VariableInfoId,
         fast: bool,
     ) {
@@ -3432,6 +3433,7 @@ impl LocalScopeContext {
         if fast && !ref_renamable && !self.any_renamable_in_chain {
             return;
         }
+        let ref_root = name_roots[referenced_variable.0];
         for ctx in std::iter::once(self).chain(parents.iter().rev()) {
             if ctx.scope_depth < referenced_decl_depth {
                 break;
@@ -3439,20 +3441,24 @@ impl LocalScopeContext {
             if fast {
                 if ref_renamable {
                     for &declared_variable_info in &ctx.declared_variable_infos {
-                        local_add_potential_conflict(
-                            variable_infos,
-                            referenced_variable,
-                            declared_variable_info,
-                        );
+                        if name_roots[declared_variable_info.0] == ref_root {
+                            local_add_potential_conflict(
+                                variable_infos,
+                                referenced_variable,
+                                declared_variable_info,
+                            );
+                        }
                     }
                 }
                 if !ctx.renamable_declared_variable_infos.is_empty() {
                     for &declared_variable_info in &ctx.renamable_declared_variable_infos {
-                        local_add_potential_conflict(
-                            variable_infos,
-                            declared_variable_info,
-                            referenced_variable,
-                        );
+                        if name_roots[declared_variable_info.0] == ref_root {
+                            local_add_potential_conflict(
+                                variable_infos,
+                                declared_variable_info,
+                                referenced_variable,
+                            );
+                        }
                     }
                 }
             } else if ref_renamable || ctx.has_renamable_declared {
@@ -3490,6 +3496,33 @@ fn local_add_potential_conflict(
     }
 }
 
+/// Rust-only (performance divergence): a hash of `name` up to the first `"$jscomp"` in it but not
+/// at its start. ContextualRenameInverter renames a variable to the part of its name before the
+/// last `"$jscomp$"`, or to that with a `"$jscomp$"` and a number behind it, neither of which
+/// changes this. Java remembers for a variable to be renamed all variables its new name could
+/// shadow or be shadowed by, only to compare their names with the new one; those of another root
+/// are never equal to it.
+fn name_root(name: &JsString) -> u32 {
+    const SEPARATOR_START: [u16; 7] = [
+        b'$' as u16,
+        b'j' as u16,
+        b's' as u16,
+        b'c' as u16,
+        b'o' as u16,
+        b'm' as u16,
+        b'p' as u16,
+    ];
+    let units = name.as_units();
+    let mut hash = 0x811c_9dc5u32;
+    for (i, &unit) in units.iter().enumerate() {
+        if unit == SEPARATOR_START[0] && i > 0 && units[i..].starts_with(&SEPARATOR_START) {
+            break;
+        }
+        hash = (hash ^ u32::from(unit)).wrapping_mul(0x0100_0193);
+    }
+    hash
+}
+
 struct LocalInverter<'h> {
     fast: bool,
     base_depth: i32,
@@ -3500,6 +3533,8 @@ struct LocalInverter<'h> {
     scope_context_stack: Vec<LocalScopeContext>,
     variables_stacked_by_name: VariableInfoStackMap,
     variable_infos: Vec<LocalVariableInfo>,
+    /// `name_root` of each of `variable_infos`.
+    name_roots: Vec<u32>,
     pending_renames: Vec<(Vec<NodeId>, JsString)>,
 }
 
@@ -3515,6 +3550,7 @@ impl<'h> LocalInverter<'h> {
             scope_context_stack: Vec::new(),
             variables_stacked_by_name: VariableInfoStackMap::new(),
             variable_infos: Vec::new(),
+            name_roots: Vec::new(),
             pending_renames: Vec::new(),
         }
     }
@@ -3594,6 +3630,7 @@ impl<'h> LocalInverter<'h> {
     }
 
     fn new_variable_info(&mut self, info: LocalVariableInfo) -> VariableInfoId {
+        self.name_roots.push(name_root(info.get_name()));
         self.variable_infos.push(info);
         VariableInfoId(self.variable_infos.len() - 1)
     }
@@ -3976,6 +4013,7 @@ impl<'h> LocalInverter<'h> {
             scope_context.record_potential_conflicts(
                 &self.scope_context_stack,
                 &mut self.variable_infos,
+                &self.name_roots,
                 referenced_variable,
                 fast,
             );
@@ -3999,6 +4037,7 @@ impl<'h> LocalInverter<'h> {
         if self.base_depth == 0 && self.scope_context_stack.is_empty() {
             self.variables_stacked_by_name.clear();
             self.variable_infos.clear();
+            self.name_roots.clear();
         }
     }
 
@@ -4231,5 +4270,33 @@ fn deferred_names_are_reserved_when_a_numbered_name_appears() {
             );
             assert_eq!(renamer.name_usage_len(), usage.len());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inverted_names_keep_the_root_of_a_name() {
+        for name in [
+            "a$jscomp$1",
+            "ab$jscomp$12$jscomp$3",
+            "a$jscomp$jscomp$0",
+            "a$jscomp$b$jscomp$0",
+            "$jscomp$1$jscomp$2",
+            "$$jscomp$1",
+        ] {
+            let name = JsString::from(name);
+            let preferred = ContextualRenameInverter::get_original_name(&name);
+            assert_ne!(preferred, name);
+            assert_eq!(name_root(&preferred), name_root(&name));
+            let numbered = preferred.concat(&JsString::from("$jscomp$7"));
+            assert_eq!(name_root(&numbered), name_root(&name));
+        }
+        assert_ne!(
+            name_root(&JsString::from("a")),
+            name_root(&JsString::from("b$jscomp$a"))
+        );
     }
 }
