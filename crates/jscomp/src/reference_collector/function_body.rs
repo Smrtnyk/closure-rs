@@ -3324,6 +3324,8 @@ fn compute_vrc_fn(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::compiler_options::CompilerOptions;
+    use crate::source_file::SourceFile;
     use closure_rhino::token::Token;
 
     fn block(ast: &mut Ast, left: &str, right: &str) -> (NodeId, NodeId) {
@@ -3356,6 +3358,64 @@ mod tests {
             }
             table.clear();
         }
+    }
+
+    #[test]
+    fn spellings_of_a_block_with_kept_sites_are_those_of_a_walk() {
+        fn walk(ast: &Ast, n: NodeId, out: &mut Vec<String>) {
+            if n.is_name(ast) {
+                out.push(n.get_string_ref(ast).to_string_lossy());
+            }
+            for child in n.children(ast) {
+                walk(ast, child, out);
+            }
+        }
+        let mut compiler = AbstractCompiler::new();
+        let file = SourceFile::from_code(
+            "input.js",
+            "function f(p) {
+                a(p); { let b = c; b(b); }
+                function g(q) { d(q); return function h() { e; }; }
+                var [i, j = k] = l; class M extends n { o() { r; } }
+                try { s; } catch (t) { u; }
+            }",
+        );
+        compiler.init(&[], &[Arc::new(file)], CompilerOptions::new());
+        compiler.parse_inputs();
+        let script = compiler.get_script_node("input.js").unwrap();
+        let function = script.get_first_child(&compiler).unwrap();
+        let body = function.get_last_child(&compiler).unwrap();
+        let nested = body
+            .children(&compiler)
+            .find(|n| n.is_function(&compiler))
+            .and_then(|g| g.get_last_child(&compiler))
+            .unwrap();
+        let check = |compiler: &mut AbstractCompiler, name: &str| {
+            SyntacticScopeCache::drain_changes(compiler);
+            let mut expected = Vec::new();
+            walk(compiler, function, &mut expected);
+            let mut found = Vec::new();
+            FunctionReferenceCache::for_each_spelling(compiler, function, &mut |n| {
+                found.push(n.get_string_ref(compiler).to_string_lossy());
+            });
+            for names in [&mut expected, &mut found] {
+                names.sort_unstable();
+                names.dedup();
+            }
+            assert_eq!(found, expected);
+            assert!(found.iter().any(|n| n == name));
+        };
+        // Without sites, with those of the outer body, and with those of the nested one too.
+        check(&mut compiler, "e");
+        assert!(FunctionReferenceCache::sites_or_delegating(&mut compiler, body).is_some());
+        check(&mut compiler, "e");
+        assert!(FunctionReferenceCache::sites_or_delegating(&mut compiler, nested).is_some());
+        check(&mut compiler, "e");
+        // A name added to the nested function: its sites are stale, those of the outer body not.
+        let name = compiler.ast.new_string_with_token(Token::NAME, "fresh");
+        let statement = compiler.ast.new_node_with_child(Token::EXPR_RESULT, name);
+        nested.add_child_to_front(&mut compiler.ast, statement);
+        check(&mut compiler, "fresh");
     }
 
     #[test]
