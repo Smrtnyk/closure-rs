@@ -839,3 +839,191 @@ fn dependency_keywords_require_the_whole_spelling() {
         assert_eq!(scan(&format!("{word} goog.")), (true, true));
     }
 }
+
+/// Rust-only: texts made of the pieces that comments, module lines and `goog.` are made of.
+fn for_random_texts(mut check: impl FnMut(&[u16])) {
+    const PIECES: [&str; 40] = [
+        "import",
+        "export",
+        " x from './y';",
+        " {a} from \"goog:b\";",
+        " * from 'z'",
+        ";",
+        "\n",
+        "\n",
+        "\n",
+        "\r\n",
+        "\r",
+        "/*",
+        "/**",
+        "*/",
+        "*/",
+        "//",
+        "/",
+        "*",
+        "'",
+        "\"",
+        "\\",
+        " ",
+        "g",
+        "o",
+        "oo",
+        "og.",
+        "goo",
+        ".",
+        "goog.",
+        "goog.require('a');",
+        "goog.provide(\"b\");",
+        "require",
+        "('c');",
+        "@externs",
+        "@nocompile",
+        "@provideGoog",
+        "@param",
+        "a long run of text that fills most of a block of sixty-four units",
+        "\u{2028}\u{0167}\u{012f}\u{0140}",
+        "module",
+    ];
+    let mut state = 0x2545_f491_4f6c_dd1d_u64;
+    let mut random = |below: usize| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state >> 33) as usize % below
+    };
+    for round in 0..60_000 {
+        // Without the pieces of `goog.` and the annotations most of the time.
+        let rare = round % 4 == 0;
+        let text: String = (0..random(24))
+            .map(|_| {
+                loop {
+                    let piece = random(PIECES.len());
+                    if rare || !(22..=36).contains(&piece) || random(40) == 0 {
+                        break PIECES[piece];
+                    }
+                }
+            })
+            .collect();
+        check(&text.encode_utf16().collect::<Vec<_>>());
+    }
+}
+
+// Rust-only: `module_lines::find` leaves out only lines that do nothing.
+#[test]
+fn module_lines_are_the_lines_that_matter() {
+    let (mut texts_found, mut lines_that_matter) = (0, 0);
+    for_random_texts(|text| {
+        let Some(found) = module_lines::find(text) else {
+            return;
+        };
+        texts_found += 1;
+        let mut comments = Comments::default();
+        let mut stripped: Vec<u16> = Vec::new();
+        let (mut start, mut line_count) = (0, 0);
+        let mut found_lines = found.lines.iter();
+        while start < text.len() {
+            let end = text[start..]
+                .iter()
+                .position(|&c| c == 10 || c == 13)
+                .map_or(text.len(), |len| start + len);
+            let in_comment = comments.in_multiline_comment();
+            let (mut scratch, mut doc_scratch) = (Vec::new(), Vec::new());
+            let line = comments
+                .strip_units(&text[start..end], &mut scratch, &mut doc_scratch, |doc| {
+                    for annotation in [&b"@externs"[..], b"@nocompile", b"@provideGoog"] {
+                        assert_eq!(find_ascii_units(doc, annotation), None);
+                    }
+                    true
+                })
+                .unwrap();
+            stripped.extend_from_slice(line);
+            let matters = starts_with_ascii(line, b"import") || starts_with_ascii(line, b"export");
+            let is_found = found_lines
+                .as_slice()
+                .first()
+                .is_some_and(|line| line.lines_before == line_count);
+            assert!(is_found || !matters, "{}", String::from_utf16_lossy(text));
+            lines_that_matter += usize::from(matters);
+            if is_found {
+                let line = found_lines.next().unwrap();
+                assert_eq!((line.start, line.end), (start, end));
+                assert_eq!(line.in_comment, in_comment);
+            }
+            line_count += 1;
+            start = match text[end..] {
+                [13, 10, ..] => end + 2,
+                _ => end + 1,
+            };
+        }
+        assert_eq!(found.line_count, line_count);
+        assert!(found_lines.next().is_none());
+        assert_eq!(find_ascii_units(&stripped, b"goog."), None);
+    });
+    // About 47,000 of the texts have neither `goog.` nor an annotation, and those have about 9,400
+    // such lines.
+    assert!(texts_found > 40_000, "{texts_found}");
+    assert!(lines_that_matter > 8_000, "{lines_that_matter}");
+}
+
+// Rust-only: with and without `module_lines`, the parser gives what the port of Java's loop gives.
+#[test]
+fn parse_file_equals_the_loop_over_all_lines() {
+    let run = |text: &[u16], reference: bool| {
+        let (mut parser, manager) = set_up();
+        parser.set_shortcut_mode(false);
+        parser.set_include_goog_base(true);
+        let text = JsString::from_slice(text);
+        let info = if reference {
+            parser.parse_reader_with(SRC_PATH, CLOSURE_PATH, |parser| {
+                JsFileLineParser::do_parse(parser, SRC_PATH, text);
+            })
+        } else {
+            parser.parse_file(SRC_PATH, CLOSURE_PATH, text)
+        };
+        let manager = manager.lock().unwrap();
+        let reports: Vec<String> = (manager.get_errors().iter())
+            .chain(manager.get_warnings().iter())
+            .map(|error| format!("{error:?}"))
+            .collect();
+        (info, reports, parser.base.line_num)
+    };
+    for_random_texts(|text| {
+        assert_eq!(
+            run(text, false),
+            run(text, true),
+            "{}",
+            String::from_utf16_lossy(text)
+        );
+    });
+}
+
+#[test]
+fn files_with_goog_or_annotations_have_no_module_lines() {
+    let find = |text: &str| module_lines::find(&text.encode_utf16().collect::<Vec<_>>()).is_some();
+    let filler = "x".repeat(63);
+    for text in [
+        "goog.require('a')",
+        "goo/* c */g.require('a')",
+        "module; goo\ng.require('a')",
+        "module; goog\r.require('a')",
+        "/** @externs */",
+        "/** @nocompile */",
+        "/** @provideGoog */",
+    ] {
+        assert!(!find(text), "{text}");
+        // Across the end of a block.
+        for skipped in 0..60 {
+            assert!(!find(&format!("{}{text}", &filler[skipped..])), "{text}");
+        }
+    }
+    for text in [
+        "",
+        "a.b\nlog.c",
+        "/* google.com, x/.y */",
+        "/** @export */",
+        "g.a",
+    ] {
+        assert!(find(text), "{text}");
+    }
+    assert!(!find("x\ng.a"));
+}

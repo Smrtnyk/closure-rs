@@ -27,6 +27,21 @@ pub(crate) struct Comments {
 }
 
 impl Comments {
+    /// Rust-only: the state at the start of a line, in a block comment or not. (Whether it is JSDoc
+    /// matters only to what `strip` shows its caller.)
+    #[allow(dead_code)] // Not used by crates/jscomp/build.rs which includes this file via #[path].
+    pub(crate) fn resumed(in_multiline_comment: bool) -> Self {
+        Self {
+            in_multiline_comment,
+            in_js_doc_comment: false,
+        }
+    }
+
+    #[allow(dead_code)] // Not used by crates/jscomp/build.rs.
+    pub(crate) fn in_multiline_comment(&self) -> bool {
+        self.in_multiline_comment
+    }
+
     /// Rust-only (performance divergence): comment stripping directly on `&[u16]` slices, reusing
     /// caller scratch buffers instead of allocating `JsString` (and computing `java_hash`) per line.
     /// Produces slices identical to `Comments::strip`.

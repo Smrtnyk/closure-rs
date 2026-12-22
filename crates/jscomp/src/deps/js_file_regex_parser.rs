@@ -37,7 +37,10 @@ use closure_rhino::{
     },
     js_string::JsString,
 };
+use module_lines::ModuleLines;
 use std::{io::Read, sync::LazyLock};
+
+mod module_lines;
 
 /// Rust-only (performance divergence): controls the zero-allocation UTF-16 slice scanner in
 /// `JsFileRegexParser::parse_file` (`CLOSURE_RS_FAST_DEP_SCAN=off|verify`).
@@ -335,6 +338,29 @@ impl JsFileRegexParser {
         let mut comments = Comments::default();
         let mut comment_scratch = std::mem::take(&mut self.comment_scratch);
         let mut doc_scratch = std::mem::take(&mut self.doc_scratch);
+        // Rust-only (performance divergence): most files have few lines that matter
+        // (`module_lines`). The shortcut mode would have to stop at the first other one.
+        let found = if self.base.shortcut_mode {
+            None
+        } else {
+            module_lines::find(units)
+        };
+        if let Some(ModuleLines { lines, line_count }) = found {
+            for line in lines {
+                self.base.line_num = line.lines_before;
+                self.process_raw_line_units(
+                    file_path,
+                    &units[line.start..line.end],
+                    &mut Comments::resumed(line.in_comment),
+                    &mut comment_scratch,
+                    &mut doc_scratch,
+                );
+            }
+            self.base.line_num = line_count;
+            self.comment_scratch = comment_scratch;
+            self.doc_scratch = doc_scratch;
+            return;
+        }
         let mut rest = units;
         while !rest.is_empty() {
             let end = LineNumberScanner::find_cr_or_lf(rest).unwrap_or(rest.len());
