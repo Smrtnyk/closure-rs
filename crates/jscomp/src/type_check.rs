@@ -1654,7 +1654,7 @@ impl TypeCheck {
                 JSTypeClass::FUNCTION
                 | JSTypeClass::INSTANCE_OBJECT
                 | JSTypeClass::PROTOTYPE_OBJECT => {
-                    Some(receiver.get_property_type(reg, ast, &PropertyKey::String(name)))
+                    Some(receiver.get_property_type(reg, ast, PropertyKey::String(name)))
                 }
                 _ => None,
             };
