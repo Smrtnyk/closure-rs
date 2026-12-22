@@ -25,23 +25,60 @@
 use crate::abstract_compiler::AbstractCompiler;
 use crate::compiler_pass::CompilerPass;
 use crate::node_util::NodeUtil;
+use crate::source_file::bundled_script::BundledScript;
 use closure_jstype::js_type::Nullability;
 use closure_jstype::prelude::*;
 use closure_jstype::{JSTypeRegistry, TypeId};
 use closure_parsing::parser::feature_set::{Feature, FeatureSet};
 use closure_rhino::js_string::JsString;
 use closure_rhino::jscomp_base::tri::Tri;
-use closure_rhino::node::{Ast, NodeId};
+use closure_rhino::jsdoc_info::Bit;
+use closure_rhino::node::{Ast, NodeId, SnapshotUse};
 use closure_rhino::token::Token;
 use closure_rhino::{check_argument, check_not_null, check_state};
 use std::marker::PhantomData;
 use std::ops::Deref;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::LazyLock;
 
 // Possible enhancements:
 // * verify NAME, LABEL_NAME, GETPROP property name and unquoted
 // object-literal keys are valid JavaScript identifiers.
 // * optionally verify every node has source location information.
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ExternsMode {
+    Skip,
+    Verify,
+    Off,
+}
+
+/// `CLOSURE_RS_AST_VALIDATOR_EXTERNS=off` validates the unchanged bundled externs too, `=verify`
+/// does so and panics on a violation.
+static EXTERNS_MODE: LazyLock<ExternsMode> =
+    LazyLock::new(
+        || match std::env::var("CLOSURE_RS_AST_VALIDATOR_EXTERNS").as_deref() {
+            Ok("off") => ExternsMode::Off,
+            Ok("verify") => ExternsMode::Verify,
+            _ => ExternsMode::Skip,
+        },
+    );
+
+/// Rust-only (performance divergence): Java validates every node of the externs after the
+/// optimizations. The parsed statements of a bundled extern script are valid (a test validates
+/// them all), and so are those DeclaredGlobalExternsOnWindow appends. Without the validation of
+/// types, of SCRIPT feature sets and of required inlinings, validity depends on the tokens, the
+/// children, the strings, the validated properties and, for code that is not extern, the
+/// compiler's features. While none of these changed (Normalize may have renamed parameters, not
+/// to the empty name), this returns the first statement that has to be validated.
+fn parsed_statements_are_valid(ast: &Ast, script: NodeId) -> Option<Option<NodeId>> {
+    let record = ast.parsed_script_record_with_generated::<BundledScript>(
+        script,
+        SnapshotUse::SyntaxAndNonParamNames,
+    )?;
+    (script.is_from_externs(ast) && ast.parsed_nodes_have_no_validated_props(script))
+        .then_some(record.rest)
+}
 
 /// Violation handler
 pub trait ViolationHandler {
@@ -286,6 +323,16 @@ impl<'h> AstValidator<'h> {
         self.run_with(|r| r.validate_code_root(compiler, n));
     }
 
+    /// Rust-only: `validate_script` in order; returns true.
+    fn validate_scripts(&mut self, compiler: &mut AbstractCompiler, scripts: &[NodeId]) -> bool {
+        self.run_with(|r| {
+            for &script in scripts {
+                r.validate_script(compiler, script);
+            }
+        });
+        true
+    }
+
     /// Rust-only (performance divergence): validates scripts (or top-level statement chunks of a
     /// large single non-module script) concurrently on `&Ast` when `type_validation_mode == NONE`,
     /// replaying any collected violations (or falling back on worker panic) in exact AST order.
@@ -294,10 +341,20 @@ impl<'h> AstValidator<'h> {
         compiler: &mut AbstractCompiler,
         n: NodeId,
     ) -> bool {
+        let skip_externs = *EXTERNS_MODE == ExternsMode::Skip
+            && !self.is_script_feature_validation_enabled
+            && !self.should_validate_required_inlinings;
         let mut scripts = Vec::new();
         let mut c = n.get_first_child(compiler);
         while let Some(cur) = c {
-            scripts.push(cur);
+            // `validate_script` then only checks the SCRIPT itself.
+            if !(skip_externs
+                && parsed_statements_are_valid(compiler, cur) == Some(None)
+                && cur.get_source_file_name(compiler).is_some()
+                && cur.get_input_id(compiler).is_some())
+            {
+                scripts.push(cur);
+            }
             c = cur.get_next(compiler);
         }
         if scripts.is_empty() {
@@ -321,7 +378,7 @@ impl<'h> AstValidator<'h> {
                     .get_first_child(compiler)
                     .is_none_or(|first| first.is_module_body(compiler))
             {
-                return false;
+                return self.validate_scripts(compiler, &scripts);
             }
             let mut stmts = Vec::new();
             let mut st = script.get_first_child(compiler);
@@ -333,7 +390,7 @@ impl<'h> AstValidator<'h> {
             let chunk_count = stmts.len().div_ceil(STMT_CHUNK);
             let threads = crate::parallel_parse::parallel_thread_count(chunk_count, 2, 8);
             if threads < 2 {
-                return false;
+                return self.validate_scripts(compiler, &scripts);
             }
             let mut ranges = Vec::with_capacity(chunk_count);
             let mut offset = 0;
@@ -410,7 +467,7 @@ impl<'h> AstValidator<'h> {
 
         let threads = crate::parallel_parse::parallel_thread_count(scripts.len(), 2, 8);
         if threads < 2 {
-            return false;
+            return self.validate_scripts(compiler, &scripts);
         }
         let ast = &compiler.ast;
         let batches = crate::parallel_parse::run_scoped_indexed(
@@ -541,7 +598,18 @@ impl<C: ValidatorTarget + ?Sized> ValidatorRunner<'_, C> {
             let first = n.get_first_child(compiler).unwrap();
             self.validate_module_contents(compiler, first);
         } else {
-            let first = n.get_first_child(compiler);
+            let mut first = n.get_first_child(compiler);
+            if *EXTERNS_MODE != ExternsMode::Off
+                && self.type_validation_mode == TypeInfoValidation::NONE
+                && !self.is_script_feature_validation_enabled
+                && !self.should_validate_required_inlinings
+                && let Some(rest) = parsed_statements_are_valid(compiler, n)
+            {
+                if *EXTERNS_MODE == ExternsMode::Verify {
+                    self.verify_statements_before(compiler, first, rest);
+                }
+                first = rest;
+            }
             self.validate_statements(compiler, first);
         }
         if self.is_script_feature_validation_enabled {
@@ -590,6 +658,36 @@ impl<C: ValidatorTarget + ?Sized> ValidatorRunner<'_, C> {
                 self.violation(compiler, &message, current_script);
             }
         }
+    }
+
+    /// Rust-only: panics on a violation in the statements that `parsed_statements_are_valid` left
+    /// out.
+    fn verify_statements_before(
+        &mut self,
+        compiler: &mut C,
+        mut statement: Option<NodeId>,
+        end: Option<NodeId>,
+    ) {
+        let mut handler = CollectingViolationHandler::default();
+        let mut runner = ValidatorRunner {
+            violation_handler: &mut handler,
+            current_script: self.current_script,
+            type_validation_mode: self.type_validation_mode,
+            is_script_feature_validation_enabled: self.is_script_feature_validation_enabled,
+            should_validate_required_inlinings: self.should_validate_required_inlinings,
+            _target: PhantomData::<fn(&mut C)>,
+        };
+        while statement != end
+            && let Some(s) = statement
+        {
+            runner.validate_statement(compiler, s);
+            statement = s.get_next(compiler);
+        }
+        assert!(
+            handler.violations.is_empty(),
+            "CLOSURE_RS_AST_VALIDATOR_EXTERNS=verify: {:?}",
+            handler.violations
+        );
     }
 
     // port: AstValidator#validateModuleContents
@@ -3145,7 +3243,13 @@ impl CompilerPass for AstValidator<'_> {
     // port: AstValidator#process
     fn process(&mut self, compiler: &mut AbstractCompiler, externs: NodeId, root: NodeId) {
         // Java checks externs != null and root != null; NodeId is never null.
+        // Rust-only (performance divergence): no node can violate a required inlining when no
+        // JSDoc of the arena ever had `@requireInlining`.
+        let validate_required_inlinings = self.should_validate_required_inlinings;
+        self.should_validate_required_inlinings &=
+            compiler.has_seen_jsdoc_bit(Bit::REQUIRE_INLINING);
         self.validate_code_root(compiler, externs);
         self.validate_code_root(compiler, root);
+        self.should_validate_required_inlinings = validate_required_inlinings;
     }
 }
