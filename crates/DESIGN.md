@@ -3225,8 +3225,10 @@ named by crate and file: `jstype/property_map.rs` is `crates/jstype/src/property
   manager depends on the order), each map file is in memory or a regular file, and a helper
   thread is to be had (`CLOSURE_RS_PARALLEL=off` decodes in place). A decode that panics is done
   again by the first user of the map, and panics there. The decoder's memory adds to the parser's,
-  so the runner's maps are deferred only from 1 MiB of text on (2 MiB with type checking): below, the
-  peak memory of some programs grew by 5% for 2 to 5% of the compiler thread's work.
+  so the runner's maps are deferred only from 1 MiB of text on (below, the peak memory of some
+  programs grew by 5% for 2 to 5% of the compiler thread's work) and never with type checking (3%
+  with 3.7 MiB of text). A source waits only if it cannot fail to be read by then: under the runner's
+  promise it is read when the map is written, else its code is in memory and came from no file.
   `CLOSURE_RS_DEFER_INPUT_MAPS=off` never defers, `all` defers maps of any size.
 - `sourcemap/source_map_generator_v3.rs` (`source_content_pieces`), `sourcemap/util.rs`
   (`escape_part`): the helpers that escape `sourcesContent` share a long text in memory (256 Ki code

@@ -1269,8 +1269,9 @@ impl Compiler {
     }
     /// Rust-only (performance divergence): whether `maps` may be decoded after Java does it, on a
     /// helper thread. The text of a map and what the parser needs are then in memory together, so
-    /// that is done only for so much text that it is worth it. `CLOSURE_RS_DEFER_INPUT_MAPS=off`
-    /// decodes every map in place, `all` defers maps of any size.
+    /// that is done only for so much text that it is worth it, and not when types are checked: the
+    /// peak of the memory grew by 3%. `CLOSURE_RS_DEFER_INPUT_MAPS=off` decodes every map in place,
+    /// `all` defers maps of any size, with types too.
     fn may_decode_input_maps_later<'m>(
         &self,
         maps: impl Iterator<Item = &'m crate::source_map_input::SourceMapInput> + Clone,
@@ -1288,12 +1289,8 @@ impl Compiler {
             && (self.defer_input_source_maps
                 || *MODE == Some(true)
                 || !self.source_map_additions.lock().unwrap().is_empty()
-                || maps.map(|map| map.size()).sum::<u64>()
-                    >= if self.get_options().get_check_types() {
-                        2 << 20
-                    } else {
-                        1 << 20
-                    })
+                || !self.get_options().get_check_types()
+                    && maps.map(|map| map.size()).sum::<u64>() >= 1 << 20)
             && *self
                 .has_input_map_decoder
                 .get_or_init(crate::parallel_parse::can_spawn_background_worker)
