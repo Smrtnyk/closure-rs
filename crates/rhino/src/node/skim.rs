@@ -95,11 +95,35 @@ impl NodeId {
     /// of a node before it, and in a class the computed names of all members before the members.
     /// (The name of a class counts as the child before its `extends`; it has no children itself.)
     pub fn skim_visits(self, ast: &Ast, tokens: &TokenSet, found: &mut impl FnMut(NodeId, Token)) {
+        self.skim_after_children::<true>(ast, tokens, found);
+    }
+
+    /// `skim_visits`, but the members of a class come in their order like all other siblings: the
+    /// order of a recursion that visits a node after its children.
+    pub fn skim_postorder(
+        self,
+        ast: &Ast,
+        tokens: &TokenSet,
+        found: &mut impl FnMut(NodeId, Token),
+    ) {
+        self.skim_after_children::<false>(ast, tokens, found);
+    }
+
+    #[inline]
+    fn skim_after_children<const COMPUTED_MEMBERS_FIRST: bool>(
+        self,
+        ast: &Ast,
+        tokens: &TokenSet,
+        found: &mut impl FnMut(NodeId, Token),
+    ) {
         let links = &ast.links[..];
         let mut n = self;
         let mut link = &links[n.arena_index()];
         loop {
-            if link.token == Token::CLASS_MEMBERS && n.has_computed_member(ast) {
+            if COMPUTED_MEMBERS_FIRST
+                && link.token == Token::CLASS_MEMBERS
+                && n.has_computed_member(ast)
+            {
                 n.skim_visits_of_computed_members(ast, tokens, found);
             } else if let Some(first) = link.first {
                 n = first;
@@ -257,6 +281,21 @@ mod tests {
         assert_eq!(collect(root, &TokenSet::ALL), expected);
         assert_eq!(collect(members, &TokenSet::ALL), expected[2..10]);
         assert_eq!(collect(n[3], &TokenSet::ALL), [n[3]]);
+        let mut in_order = Vec::new();
+        members.skim_postorder(&ast, &TokenSet::ALL, &mut |n, _| in_order.push(n));
+        assert_eq!(
+            in_order,
+            [
+                n[4],
+                plain,
+                n[2],
+                n[3],
+                with_value,
+                n[5],
+                without_value,
+                members
+            ]
+        );
         assert_eq!(
             collect(
                 root,

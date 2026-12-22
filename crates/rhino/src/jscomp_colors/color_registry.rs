@@ -288,6 +288,19 @@ mod tests {
             fn has_own_property(&self, (a, b): (u32, u32), name: &JsString) -> bool {
                 [a, b].iter().any(|i| *name == format!("p{i}").as_str())
             }
+            fn visit_own_properties(
+                &self,
+                (a, b): (u32, u32),
+                wanted: &dyn Fn(&JsString) -> bool,
+                visit: &mut dyn FnMut(&JsString),
+            ) {
+                for i in [a, b] {
+                    let name = JsString::from(format!("p{i}").as_str());
+                    if wanted(&name) {
+                        visit(&name);
+                    }
+                }
+            }
         }
         let source = Arc::new(Source(AtomicU32::new(0)));
         let make = |name: &str, index| {
@@ -308,6 +321,12 @@ mod tests {
         assert!(x.is_constructor() && !x.is_invalidating() && x != y);
         let union = Color::create_union(&[x.clone(), y.clone()].into_iter().collect());
         assert!(union.has_own_property(&p3) && !x.has_own_property(&p3));
+        let visited = |color: &Color| {
+            let mut names = Vec::new();
+            color.visit_own_properties(&|name| *name != p1, &mut |name| names.push(name.clone()));
+            names
+        };
+        assert_eq!(visited(&x), std::slice::from_ref(&p2));
         assert_eq!(source.0.load(Ordering::Relaxed), 0);
         let names =
             |color: &Color| -> Vec<_> { color.get_own_properties().iter().cloned().collect() };
@@ -315,6 +334,9 @@ mod tests {
         assert_eq!(names(&x), [p1.clone(), p2.clone()]);
         assert_eq!(source.0.load(Ordering::Relaxed), 2);
         assert!(x.has_own_property(&p2) && !x.has_own_property(&p3));
+        // The names are collected now, and those of a union are those of its elements.
+        assert_eq!(visited(&x), std::slice::from_ref(&p2));
+        assert_eq!(visited(&union), [p2.clone(), p3.clone()]);
         // A color built from the same fields is equal, one with other properties is not.
         let built = |own: [&JsString; 2]| {
             Color::single_builder()

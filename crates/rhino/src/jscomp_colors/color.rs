@@ -38,6 +38,14 @@ pub trait OwnPropertySource: Send + Sync + RefUnwindSafe {
     fn own_properties(&self, index: (u32, u32)) -> IndexSet<JsString>;
     /// Whether `own_properties(index)` contains `name`.
     fn has_own_property(&self, index: (u32, u32), name: &JsString) -> bool;
+    /// Calls `visit` for the names of `own_properties(index)` that `wanted` accepts, in any order
+    /// and maybe more than once. `wanted` may see names that are not among them.
+    fn visit_own_properties(
+        &self,
+        index: (u32, u32),
+        wanted: &dyn Fn(&JsString) -> bool,
+        visit: &mut dyn FnMut(&JsString),
+    );
 }
 
 enum OwnProperties {
@@ -141,6 +149,28 @@ impl Color {
                     .iter()
                     .any(|element| element.has_own_property(name)),
             },
+        }
+    }
+    /// Rust-only (performance divergence): calls `visit` for the own properties that `wanted`
+    /// accepts, in any order and maybe more than once, without collecting the names.
+    pub fn visit_own_properties(
+        &self,
+        wanted: &dyn Fn(&JsString) -> bool,
+        visit: &mut dyn FnMut(&JsString),
+    ) {
+        match &self.0.own_properties {
+            OwnProperties::Lazy {
+                names,
+                source,
+                index,
+            } if names.get().is_none() => source.visit_own_properties(*index, wanted, visit),
+            _ => {
+                for name in self.get_own_properties() {
+                    if wanted(name) {
+                        visit(name);
+                    }
+                }
+            }
         }
     }
     // port: Color#getBoxId

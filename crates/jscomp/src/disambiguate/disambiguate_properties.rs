@@ -37,7 +37,8 @@
 use super::{
     cluster_propagator::{ClusterPropagator, RenamePropagation},
     color_find_property_references::{
-        ColorFindPropertyReferences, CompactExternCollector, JsPropStatus,
+        ColorFindPropertyReferences, CompactExternCollector, ExternOnlyTracker, JsPropStatus,
+        WELL_KNOWN_PROPERTIES,
     },
     color_graph_builder::{ColorGraph, ColorGraphBuilder, EdgeReason},
     color_graph_node::{
@@ -678,13 +679,9 @@ impl DisambiguateProperties {
             Arc::clone(&self.registry),
         );
 
-        let extern_names = compiler
-            .get_extern_property_set_js()
-            .map_or(0, |names| names.len());
-        let (prop_index, mut extern_tracker) = if standard_layout {
+        let (prop_index, extern_only_uses) = if standard_layout {
             let (mut collector, js_events) = CompactExternCollector::new(
                 js_scan,
-                extern_names + 256,
                 &mut flattener,
                 &mut arena,
                 &is_property_reflector,
@@ -694,6 +691,9 @@ impl DisambiguateProperties {
             collector.finish()
         } else {
             // Non-standard AST root layout fallback: run standard full traversal.
+            let extern_names = compiler
+                .get_extern_property_set_js()
+                .map_or(0, |names| names.len());
             let mut prop_index = {
                 let mut find_refs = ColorFindPropertyReferences::new(
                     &mut flattener,
@@ -710,10 +710,7 @@ impl DisambiguateProperties {
                 find_refs.get_property_index()
             };
             Self::invalidate_well_known_properties(&mut arena, &mut prop_index);
-            (
-                prop_index,
-                super::color_find_property_references::ExternOnlyTracker::with_capacity(0, 0),
-            )
+            (prop_index, Vec::new())
         };
 
         let mut cand_props: Vec<PropertyClusteringId> = prop_index
@@ -752,6 +749,12 @@ impl DisambiguateProperties {
         //     non-union type (matching `register_own_declared_properties` + `invalidate_based_on_type`).
         let cand_set: LookupSet<PropertyClusteringId> = cand_props.iter().copied().collect();
         let mut props_scratch = Vec::new();
+        // Rust-only (performance divergence): of the own properties of the colors, which are not
+        // collected (`Color::visit_own_properties`), only those that the program refers to matter:
+        // `declared_props[declared_ranges[i]]` are those of the i-th node of `dfs_order`, if it has
+        // subtypes and is not a union, in any order and maybe more than once.
+        let mut declared_props: Vec<PropertyClusteringId> = Vec::new();
+        let mut declared_ranges = Vec::with_capacity(discovery.dfs_order.len());
         for &v in &discovery.dfs_order {
             if !v.get_associated_props(&arena).is_empty() && !v.get_color(&arena).is_invalidating()
             {
@@ -779,27 +782,20 @@ impl DisambiguateProperties {
                     }
                 }
             }
-            if !v.get_color(&arena).is_union()
-                && discovery.has_out_edge[v.0 as usize]
-                && v.get_color(&arena).is_invalidating()
-                && !v.get_color(&arena).get_own_properties().is_empty()
-            {
-                props_scratch.clear();
-                for prop_name in v.get_color(&arena).get_own_properties() {
-                    if let Some(&prop) = prop_index.get(prop_name)
-                        && !prop.is_invalidated(&arena)
-                    {
-                        props_scratch.push(prop);
+            let first_declared = declared_props.len();
+            if !v.get_color(&arena).is_union() && discovery.has_out_edge[v.0 as usize] {
+                v.get_color(&arena)
+                    .visit_own_properties(&|name| prop_index.contains_key(name), &mut |name| {
+                        declared_props.push(prop_index[name])
+                    });
+                if v.get_color(&arena).is_invalidating() {
+                    let index = v.get_index(&arena);
+                    for &prop in &declared_props[first_declared..] {
+                        prop.invalidate(&mut arena, Invalidation::invalidating_type(index));
                     }
-                    if let Some(&ext_id) = extern_tracker.name_to_id.get(prop_name) {
-                        extern_tracker.invalidated[ext_id as usize] = true;
-                    }
-                }
-                let index = v.get_index(&arena);
-                for &prop in &props_scratch {
-                    prop.invalidate(&mut arena, Invalidation::invalidating_type(index));
                 }
             }
+            declared_ranges.push(first_declared..declared_props.len());
         }
 
         cand_props.retain(|&p| !p.is_invalidated(&arena));
@@ -823,27 +819,15 @@ impl DisambiguateProperties {
         let node_count = arena.nodes.len();
         let mut reach = vec![false; node_count];
         let mut queue = VecDeque::new();
-        for &v in &discovery.dfs_order {
+        for (&v, declared) in discovery.dfs_order.iter().zip(&declared_ranges) {
             let vi = v.0 as usize;
             let has_ast_cand = v
                 .get_associated_props(&arena)
                 .keys()
                 .any(|&p| !p.is_invalidated(&arena) && !p.is_extern_only(&arena));
-            let has_own_cand =
-                !has_ast_cand && !v.get_color(&arena).is_union() && discovery.has_out_edge[vi] && {
-                    let own = v.get_color(&arena).get_own_properties();
-                    if own.is_empty() {
-                        false
-                    } else if own.len() <= cand_props.len() {
-                        own.iter().any(|name| {
-                            prop_index.get(name).is_some_and(|&p| {
-                                !p.is_invalidated(&arena) && !p.is_extern_only(&arena)
-                            })
-                        })
-                    } else {
-                        cand_props.iter().any(|&p| own.contains(p.get_name(&arena)))
-                    }
-                };
+            let has_own_cand = declared_props[declared.clone()]
+                .iter()
+                .any(|&p| !p.is_invalidated(&arena) && !p.is_extern_only(&arena));
             if has_ast_cand || has_own_cand {
                 reach[vi] = true;
                 queue.push_back(v);
@@ -905,29 +889,27 @@ impl DisambiguateProperties {
         let mut graph =
             graph_builder.add_targeted_and_build(&mut flattener, &mut arena, &discovery, &needed);
 
-        let mut own_scratch = Vec::new();
-        for &v in &discovery.dfs_order {
-            let vi = v.0 as usize;
-            if needed[vi] && discovery.has_out_edge[vi] && !v.get_color(&arena).is_union() {
-                Self::register_own_declared_properties(
+        for (&v, declared) in discovery.dfs_order.iter().zip(&declared_ranges) {
+            if needed[v.0 as usize] {
+                Self::register_declared_properties(
                     &mut arena,
                     v,
-                    &prop_index,
-                    &mut own_scratch,
+                    &declared_props[declared.clone()],
                 );
-                if !extern_tracker.name_to_id.is_empty() {
-                    for prop_name in v.get_color(&arena).get_own_properties() {
-                        if let Some(&ext_id) = extern_tracker.name_to_id.get(prop_name) {
-                            extern_tracker.add_to_node(v, ext_id);
-                        }
-                    }
-                }
             }
         }
+        let mut extern_tracker = ExternOnlyTracker::new(
+            compiler,
+            &arena,
+            &extern_only_uses,
+            &discovery.dfs_order,
+            &needed,
+            &discovery.has_out_edge,
+        );
 
         // Ensure extern-only / all-keep-original properties present on active graph nodes are
         // invalidated identically to full `invalidate_based_on_type` (for exact FIFO order).
-        if !extern_tracker.names.is_empty() {
+        if standard_layout {
             let mut active_extern_mask = vec![false; extern_tracker.names.len()];
             let mut has_active_extern = false;
             for &v in &discovery.dfs_order {
@@ -1027,7 +1009,7 @@ impl DisambiguateProperties {
             }
         }
 
-        let (mut rename_propagation, active_entries) = if extern_tracker.names.is_empty() {
+        let (mut rename_propagation, active_entries) = if !standard_layout {
             RenamePropagation::new_for_graph(&mut arena, &graph)
         } else {
             RenamePropagation::new_for_graph_with_externs(
@@ -1184,8 +1166,7 @@ impl DisambiguateProperties {
          * <p>TODO(b/169899789): consider instead omitting these properties entirely from the
          * serialized colors format.
          */
-        let names = ["prototype", "constructor", "then"];
-        for name in names {
+        for name in WELL_KNOWN_PROPERTIES {
             let name = JsString::from(name);
             let prop = match prop_index.get(&name) {
                 Some(prop) => *prop,
@@ -1293,12 +1274,20 @@ impl DisambiguateProperties {
                 // Ignore declared properties without any visible references to rename.
                 continue;
             };
+            scratch.push(prop);
+        }
+        Self::register_declared_properties(arena, color_graph_node, scratch);
+    }
+
+    fn register_declared_properties(
+        arena: &mut DisambiguateArena,
+        color_graph_node: ColorGraphNodeId,
+        declared: &[PropertyClusteringId],
+    ) {
+        for &prop in declared {
             if prop.is_invalidated(arena) {
                 continue;
             }
-            scratch.push(prop);
-        }
-        for &prop in scratch.iter() {
             if !prop.is_extern_only(arena) {
                 prop.get_clusters_mut(arena).add(color_graph_node);
             }

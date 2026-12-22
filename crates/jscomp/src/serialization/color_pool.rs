@@ -459,6 +459,25 @@ impl OwnPropertySource for PoolOwnProperties {
             && self.ast_properties.contains(name))
             || self.runtime_names(runtime).any(|other| other == *name)
     }
+    fn visit_own_properties(
+        &self,
+        (direct, runtime): (u32, u32),
+        wanted: &dyn Fn(&JsString) -> bool,
+        visit: &mut dyn FnMut(&JsString),
+    ) {
+        for name in self.runtime_names(runtime) {
+            if wanted(&name) {
+                visit(&name);
+            }
+        }
+        for of_type in self.direct_names(direct) {
+            of_type.for_each_unordered(|name| {
+                if wanted(name) && self.ast_properties.contains(name) {
+                    visit(name);
+                }
+            });
+        }
+    }
 }
 
 /// Rust-only (performance divergence): the supertype edges of a pool made of at most one

@@ -564,6 +564,13 @@ impl OwnPropertyNames {
     pub fn contains(&self, name: &JsString) -> bool {
         (self.prototype_slot && name == "prototype") || self.names.get(name).is_some()
     }
+    /// Visits the names in any order.
+    pub fn for_each_unordered(&self, mut visit: impl FnMut(&JsString)) {
+        if self.prototype_slot {
+            visit(&JsString::from("prototype"));
+        }
+        self.names.for_each_key(visit);
+    }
     /// Visits the names that `pred` accepts, in Java's order, without sorting the others.
     pub fn for_each_filtered(
         &self,

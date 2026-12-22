@@ -6388,6 +6388,15 @@ impl NodeId {
             }
         }
     }
+    /// Rust-only: the slot of this node's color (`Ast::color_slot_of`), equal for all nodes that got
+    /// the same color object. `None` when the node has no color.
+    #[inline]
+    pub fn get_color_slot(self, ast: &Ast) -> Option<u32> {
+        match ast.node_type_slot(self) {
+            Some(NodeType::Color(slot)) => Some(slot),
+            _ => None,
+        }
+    }
     // port: Node#setColor
     pub fn set_color(self, ast: &mut Ast, x: Option<Color>) -> Self {
         self.set_color_ref(ast, x.as_ref())
