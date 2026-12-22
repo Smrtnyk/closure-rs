@@ -33,12 +33,13 @@ use crate::{
     syntactic_scope_cache::SyntacticScopeCache,
 };
 use closure_rhino::fast_hash::IndexSet;
-use closure_rhino::node::{Ast, SnapshotUse};
+use closure_rhino::node::{Ast, SnapshotUse, TokenSet};
 use closure_rhino::{
     check_state,
     ir::IR,
     js_string::JsString,
     node::{NodeId, Prop},
+    token::Token,
 };
 use std::sync::LazyLock;
 
@@ -555,28 +556,24 @@ impl StripProtection {
         check_j2cl: bool,
         out: &mut Vec<(NodeId, bool)>,
     ) {
-        let mut child = root.get_first_child(ast);
-        while let Some(c) = child {
-            Self::collect_protector_calls(ast, c, check_j2cl, out);
-            child = c.get_next(ast);
-        }
-        if root.is_call(ast)
-            && let Some(target) = root.get_first_child(ast)
-            && target.is_name(ast)
-        {
+        static CALL: TokenSet = TokenSet::of(&[Token::CALL]);
+        root.skim_visits(ast, &CALL, &mut |call, _| {
+            let Some(target) = call.get_first_child(ast).filter(|c| c.is_name(ast)) else {
+                return;
+            };
             let name = target.get_string_ref(ast);
             let len = name.length();
             if check_j2cl
                 && len == CheckSideEffects::J2CL_PROTECTOR_FN.len()
                 && name == CheckSideEffects::J2CL_PROTECTOR_FN
             {
-                out.push((root, true));
+                out.push((call, true));
             } else if len == CheckSideEffects::PROTECTOR_FN.len()
                 && name == CheckSideEffects::PROTECTOR_FN
             {
-                out.push((root, false));
+                out.push((call, false));
             }
-        }
+        });
     }
 
     /// Rust-only (performance divergence): collects all protector calls under `root` in exact

@@ -33,7 +33,7 @@ use crate::{
     node_util::NodeUtil,
     parallel_parse,
 };
-use closure_rhino::node::{Ast, NodeId};
+use closure_rhino::node::{Ast, NodeId, TokenSet};
 use closure_rhino::token::Token;
 use std::sync::LazyLock;
 
@@ -136,29 +136,12 @@ fn collect_property_renaming_calls(compiler: &AbstractCompiler, root: NodeId) ->
 }
 
 fn collect_in_subtree(ast: &Ast, cc: &dyn CodingConvention, root: NodeId, out: &mut Vec<NodeId>) {
-    let mut stack = vec![(root, false)];
-    while let Some((n, visited)) = stack.pop() {
-        if visited {
-            let fn_ = n.get_first_child(ast).unwrap();
-            if cc.is_property_rename_function(ast, fn_) {
-                out.push(n);
-            }
-            continue;
+    static CALL: TokenSet = TokenSet::of(&[Token::CALL]);
+    root.skim_visits(ast, &CALL, &mut |n, _| {
+        if cc.is_property_rename_function(ast, n.get_first_child(ast).unwrap()) {
+            out.push(n);
         }
-        let mut child = n.get_first_child(ast);
-        if child.is_none() {
-            continue;
-        }
-        if n.is_call(ast) {
-            stack.push((n, true));
-        }
-        let start = stack.len();
-        while let Some(c) = child {
-            stack.push((c, false));
-            child = c.get_next(ast);
-        }
-        stack[start..].reverse();
-    }
+    });
 }
 
 impl Default for RemovePropertyRenamingCalls {

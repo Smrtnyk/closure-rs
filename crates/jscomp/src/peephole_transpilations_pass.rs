@@ -29,7 +29,7 @@ use crate::{
 use closure_parsing::parser::feature_set::{Feature, FeatureSet};
 use closure_rhino::{
     check_state,
-    node::{Ast, NodeId},
+    node::{Ast, NodeId, TokenSet},
     token::Token,
 };
 use std::sync::LazyLock;
@@ -66,6 +66,19 @@ impl TokenMask {
     const CATCH: u16 = 1 << 6;
     const STRING_KEY: u16 = 1 << 7;
     const NEW_TARGET: u16 = 1 << 8;
+
+    /// The tokens that `matches` knows.
+    const TOKENS: &[Token] = &[
+        Token::REGEXP,
+        Token::BIGINT,
+        Token::GETTER_DEF,
+        Token::SETTER_DEF,
+        Token::AWAIT,
+        Token::FOR_AWAIT_OF,
+        Token::CATCH,
+        Token::STRING_KEY,
+        Token::NEW_TARGET,
+    ];
 
     #[inline]
     fn is_empty(self) -> bool {
@@ -233,31 +246,8 @@ impl PeepholeTranspilationsPass {
 }
 
 fn collect_matching_tokens(ast: &Ast, root: NodeId, mask: TokenMask, out: &mut Vec<NodeId>) {
-    let mut stack = vec![(root, false)];
-    while let Some((n, visited)) = stack.pop() {
-        if visited {
-            out.push(n);
-            continue;
-        }
-        let tok = n.get_token(ast);
-        let matches = mask.matches(tok);
-        let mut child = n.get_first_child(ast);
-        if child.is_none() {
-            if matches {
-                out.push(n);
-            }
-            continue;
-        }
-        if matches {
-            stack.push((n, true));
-        }
-        let start = stack.len();
-        while let Some(c) = child {
-            stack.push((c, false));
-            child = c.get_next(ast);
-        }
-        stack[start..].reverse();
-    }
+    let tokens = TokenSet::new(|token| mask.matches(token), TokenMask::TOKENS);
+    root.skim_visits(ast, &tokens, &mut |n, _| out.push(n));
 }
 
 impl CompilerPass for PeepholeTranspilationsPass {
