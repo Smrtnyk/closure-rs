@@ -1,0 +1,5 @@
+a.js:1:39: WARNING - [JSC_INEXISTENT_PROPERTY] Property ext never defined on Window
+  1| window.f = function(x) { x.PP = window.ext.PP.PP; x.PP = 1; };
+                                            ^^^
+
+0 error(s), 1 warning(s), 44.4% typed

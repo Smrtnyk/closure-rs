@@ -838,11 +838,10 @@ impl<'a> FindCandidateAssignmentTraversal<'a> {
         let gen_id = self.visit_gen;
         self.properties[this].seen_gen = gen_id;
         self.worklist.clear();
-        for &child in self.properties[this].children.as_slice() {
-            if child != this {
-                self.worklist.push(child);
-            }
-        }
+        // `this` too if it is a child of its own (`x.p.p`): Java queues the children before it
+        // adds the property itself to the set of those not to be queued again.
+        self.worklist
+            .extend_from_slice(self.properties[this].children.as_slice());
         for &child in &self.worklist {
             self.properties[child].seen_gen = gen_id;
         }
