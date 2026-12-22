@@ -2122,6 +2122,7 @@ impl InlineObjectLiterals {
             scope_frames: Vec::new(),
             active_var_counts: LookupMap::default(),
             active_var_names_stack: Vec::new(),
+            active_vars: LookupSet::default(),
             active_hoisted_counts: LookupMap::default(),
             pending_hoisted_index: LookupMap::default(),
             pending_candidate_local_hoisted_total: 0,
@@ -2202,6 +2203,10 @@ struct InliningBehavior {
     /// variables declared in currently open non-global scopes.
     active_var_counts: LookupMap<JsString, u32>,
     active_var_names_stack: Vec<JsString>,
+    /// Rust-only (performance divergence): the variables whose spelling `active_var_counts` holds
+    /// from the entry of their scope to its exit, so that `needs_name` accepts every reference to
+    /// them. The references to any other variable may be incomplete (`needs_variable`).
+    active_vars: LookupSet<VarId>,
     /// Rust-only (performance divergence): reference-counted spellings of still-pending local
     /// hoisted function declarations in currently open non-global scopes.
     active_hoisted_counts: LookupMap<JsString, u32>,
@@ -2513,6 +2518,7 @@ impl Behavior for InliningBehavior {
             }
             *self.active_var_counts.entry(name.clone()).or_insert(0) += 1;
             self.active_var_names_stack.push(name);
+            self.active_vars.insert(v);
             var_names_pushed += 1;
         }
         if var_names_pushed > 0 || !pending_hoisted.is_empty() {
@@ -2659,13 +2665,18 @@ impl Behavior for InliningBehavior {
             let is_generated =
                 name.as_units().first() == Some(&(b'J' as u16)) && CandidateNames::generated(&name);
             if !is_generated {
+                // Java never splits the variable of a function declaration, whose name is one of its
+                // references. That reference must not be relied on here: a skipped function does
+                // not record it, and `needs_name` accepts the spelling only until the function is
+                // collected, so the references would be a part of Java's. `active_vars` leaves out
+                // these variables, and the others whose declaration keeps Java from splitting them.
                 let keep = if *SCOPED_SKIP_MODE == ScopedSkipMode::On {
-                    names
-                        .scope_candidate_vars
-                        .get(&scope_root)
-                        .is_some_and(|set| set.contains(&name))
+                    self.active_vars.contains(&var)
                 } else {
                     names.assigned_objects.contains(&name)
+                        && !var
+                            .get_parent_node(compiler)
+                            .is_some_and(|p| p.is_function(compiler))
                 };
                 if !keep {
                     return false;
@@ -3490,6 +3501,27 @@ mod candidate_tests {
         let mut pass = InlineObjectLiterals::new(compiler.get_unique_name_id_supplier());
         CompilerPass::process(&mut pass, &mut compiler, externs, root);
         compiler.to_source_for_node(root)
+    }
+
+    #[test]
+    fn object_assigned_to_a_hoisted_function_is_not_split() {
+        // The name of the declaration of `n` is a reference that forbids the split. The traversal
+        // jumps to `n` at its first reference; the ones after it must not be judged alone.
+        for (read, rest) in [
+            ("use(n.b);", ""),
+            ("use(function() { return n; });", ", o"),
+            ("", ""),
+        ] {
+            let js = format!(
+                "function f() {{ var o = {{a: 1}}; use(o); \
+                 use(function() {{ function n() {{}} n = {{b: 2}}; {read} }}{rest}); }} f();"
+            );
+            let out = run_iol_with_ids(&js);
+            assert!(
+                out.contains("n={b:2}") && !out.contains("JSCompiler_object_inline"),
+                "unexpected split: {out}"
+            );
+        }
     }
 
     #[test]
