@@ -22,10 +22,15 @@ use crate::{
     abstract_compiler::AbstractCompiler,
     compiler_pass::CompilerPass,
     diagnostic_type::DiagnosticType,
+    focused_traversal::PathMarks,
     node_traversal::{Callback, NodeTraversal},
 };
 use closure_rhino::fast_hash::IndexSet;
-use closure_rhino::{js_string::JsString, node::NodeId};
+use closure_rhino::{
+    js_string::JsString,
+    node::{Ast, NodeId, TokenSet},
+    token::Token,
+};
 
 // port: CheckDuplicateCase#DUPLICATE_CASE
 pub static DUPLICATE_CASE: DiagnosticType = DiagnosticType::warning(
@@ -87,5 +92,20 @@ impl Callback for CheckDuplicateCase {
                 curr = c.get_next(t);
             }
         }
+    }
+
+    fn mark_paths(
+        &mut self,
+        compiler: &mut AbstractCompiler,
+        root: NodeId,
+        marks: &mut PathMarks,
+    ) -> bool {
+        static SWITCHES: TokenSet = TokenSet::of(&[Token::SWITCH]);
+        let ast: &Ast = compiler;
+        root.skim_subtree(ast, &SWITCHES, |n, _| {
+            marks.mark_path(ast, n);
+            true
+        });
+        true
     }
 }

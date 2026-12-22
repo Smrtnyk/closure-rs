@@ -19,13 +19,20 @@
 //   src/com/google/javascript/jscomp/NodeTraversal.java.
 
 use crate::{
+    AbstractCompiler,
     diagnostic_type::DiagnosticType,
+    focused_traversal::PathMarks,
     js_error::JSError,
     node_traversal::{Callback, NodeTraversal},
     node_util::NodeUtil,
 };
 use closure_jstype::prelude::JSType;
-use closure_rhino::{check_state, jscomp_base::tri::Tri, node::NodeId, token::Token};
+use closure_rhino::{
+    check_state,
+    jscomp_base::tri::Tri,
+    node::{Ast, NodeId, TokenSet},
+    token::Token,
+};
 
 // port: CheckSuspiciousCode#SUSPICIOUS_SEMICOLON
 pub static SUSPICIOUS_SEMICOLON: DiagnosticType = DiagnosticType::warning(
@@ -200,7 +207,7 @@ impl CheckSuspiciousCode {
         if n.is_or(t) || n.is_and(t) {
             let operator = if n.is_or(t) { "||" } else { "&&" };
             let first = n.get_first_child(t).unwrap();
-            let v = self.get_boolean_value_with_types(t, first);
+            let v = self.get_boolean_value_with_types(t.get_compiler(), first);
             if v != Tri::UNKNOWN {
                 let result = if v == Tri::TRUE { "truthy" } else { "falsy" };
                 t.report(
@@ -249,35 +256,35 @@ impl CheckSuspiciousCode {
     /// not back off from always-falsy function call results, since it provides a valuable check
     /// and lies in this direction are much less common.
     // port: CheckSuspiciousCode#getBooleanValueWithTypes
-    fn get_boolean_value_with_types(&self, t: &mut NodeTraversal<'_>, n: NodeId) -> Tri {
-        match n.get_token(t) {
+    fn get_boolean_value_with_types(&self, compiler: &mut AbstractCompiler, n: NodeId) -> Tri {
+        match n.get_token(compiler) {
             Token::ASSIGN | Token::COMMA => {
-                let last = n.get_last_child(t).unwrap();
-                return self.get_boolean_value_with_types(t, last);
+                let last = n.get_last_child(compiler).unwrap();
+                return self.get_boolean_value_with_types(compiler, last);
             }
             Token::NOT => {
-                let last = n.get_last_child(t).unwrap();
-                return self.get_boolean_value_with_types(t, last).not();
+                let last = n.get_last_child(compiler).unwrap();
+                return self.get_boolean_value_with_types(compiler, last).not();
             }
             Token::AND => {
                 // Assume the left-hand side is unknown. If it's not then we'll report it
                 // elsewhere. This prevents revisiting deeper nodes repeatedly, which would result
                 // in O(n^2) performance.
-                let last = n.get_last_child(t).unwrap();
-                return Tri::UNKNOWN.and(self.get_boolean_value_with_types(t, last));
+                let last = n.get_last_child(compiler).unwrap();
+                return Tri::UNKNOWN.and(self.get_boolean_value_with_types(compiler, last));
             }
             Token::OR => {
                 // Assume the left-hand side is unknown. If it's not then we'll report it
                 // elsewhere. This prevents revisiting deeper nodes repeatedly, which would result
                 // in O(n^2) performance.
-                let last = n.get_last_child(t).unwrap();
-                return Tri::UNKNOWN.or(self.get_boolean_value_with_types(t, last));
+                let last = n.get_last_child(compiler).unwrap();
+                return Tri::UNKNOWN.or(self.get_boolean_value_with_types(compiler, last));
             }
             Token::HOOK => {
-                let second = n.get_second_child(t).unwrap();
-                let true_value = self.get_boolean_value_with_types(t, second);
-                let last = n.get_last_child(t).unwrap();
-                let false_value = self.get_boolean_value_with_types(t, last);
+                let second = n.get_second_child(compiler).unwrap();
+                let true_value = self.get_boolean_value_with_types(compiler, second);
+                let last = n.get_last_child(compiler).unwrap();
+                let false_value = self.get_boolean_value_with_types(compiler, last);
                 return if true_value == false_value {
                     true_value
                 } else {
@@ -310,21 +317,21 @@ impl CheckSuspiciousCode {
         // syntax-based and type-based checks to work when more deeply nested (i.e. recursively).
         // These differences rely on assumptions that are very specific to this use case, so it
         // does not make sense to upstream them.
-        let literal_value = NodeUtil::get_boolean_value(t, n);
-        if literal_value != Tri::UNKNOWN || n.is_name(t) {
+        let literal_value = NodeUtil::get_boolean_value(compiler, n);
+        if literal_value != Tri::UNKNOWN || n.is_name(compiler) {
             // If the truthiness is determinstic from the syntax then return that immediately.
             // Alternatively, NAME nodes also get a pass since we don't trust the type
             // information.
             return literal_value;
         }
-        let type_ = n.get_jstype(t);
+        let type_ = n.get_jstype(compiler);
         if let Some(type_) = type_ {
             // Distrust types we think are always truthy, since sometimes the types lie, even for
             // results of function calls (e.g. Map.prototype.get), so it's still important to
             // check.  But always-falsy values are a little more obviously wrong and there should
             // be no reason for those type annotations to be lies.  ANDing with UNKNOWN ensures we
             // never return TRUE.
-            let registry = t.get_compiler().get_type_registry();
+            let registry = compiler.get_type_registry();
             return Tri::UNKNOWN.and(type_.get_possible_to_boolean_outcomes(registry).to_tri());
         }
         Tri::UNKNOWN
@@ -357,5 +364,77 @@ impl Callback for CheckSuspiciousCode {
         self.check_negated_left_operand_of_in_operator(t, n);
         self.check_left_operand_of_logical_operator(t, n);
         Self::check_suspicious_breaking_out_of_optional_chain(t, n);
+    }
+
+    /// Marks the nodes `visit` reports something at or needs a closer look for: the conditions of
+    /// the checks above, read from the tree alone.
+    fn mark_paths(
+        &mut self,
+        compiler: &mut AbstractCompiler,
+        root: NodeId,
+        marks: &mut PathMarks,
+    ) -> bool {
+        static CHECKED: TokenSet = TokenSet::of(&[
+            // checkMissingSemicolon: an empty statement as the body
+            Token::BLOCK,
+            // checkNaN
+            Token::EQ,
+            Token::GE,
+            Token::GT,
+            Token::LE,
+            Token::LT,
+            Token::NE,
+            Token::SHEQ,
+            Token::SHNE,
+            // checkInvalidIn, checkNegatedLeftOperandOfInOperator, checkNonObjectInstanceOf
+            Token::IN,
+            Token::INSTANCEOF,
+            // checkLeftOperandOfLogicalOperator
+            Token::OR,
+            Token::AND,
+            // checkSuspiciousBreakingOutOfOptionalChain
+            Token::OPTCHAIN_GETPROP,
+            Token::OPTCHAIN_GETELEM,
+            Token::OPTCHAIN_CALL,
+        ]);
+        let mut logical_operators = Vec::new();
+        let ast: &Ast = compiler;
+        root.skim_subtree(ast, &CHECKED, |n, token| {
+            let checked = match token {
+                Token::BLOCK => !n.has_children(ast) && n.is_added_block(ast),
+                Token::IN | Token::INSTANCEOF => true,
+                Token::OR | Token::AND => {
+                    let first = n.get_first_child(ast).unwrap();
+                    match first.get_token(ast) {
+                        Token::GETPROP
+                        | Token::GETELEM
+                        | Token::OPTCHAIN_GETELEM
+                        | Token::OPTCHAIN_GETPROP => {}
+                        Token::NAME if NodeUtil::get_boolean_value(ast, first) == Tri::UNKNOWN => {}
+                        _ => logical_operators.push(n),
+                    }
+                    false
+                }
+                Token::OPTCHAIN_GETPROP | Token::OPTCHAIN_GETELEM | Token::OPTCHAIN_CALL => {
+                    let parent = n.get_parent(ast).unwrap();
+                    parent.is_get_prop(ast) || parent.is_get_elem(ast) || parent.is_call(ast)
+                }
+                _ => {
+                    NodeUtil::is_nan(ast, n.get_first_child(ast).unwrap())
+                        || NodeUtil::is_nan(ast, n.get_last_child(ast).unwrap())
+                }
+            };
+            if checked {
+                marks.mark_path(ast, n);
+            }
+            true
+        });
+        for n in logical_operators {
+            let first = n.get_first_child(compiler).unwrap();
+            if self.get_boolean_value_with_types(compiler, first) != Tri::UNKNOWN {
+                marks.mark_path(compiler, n);
+            }
+        }
+        true
     }
 }

@@ -27,6 +27,7 @@ use crate::{
     control_flow_graph::ControlFlowGraph,
     diagnostic_type::DiagnosticType,
     evaluation_order::EvaluationOrder,
+    focused_traversal::PathMarks,
     js_chunk::JSChunk,
     js_error::JSError,
     memoized_scope_creator::MemoizedScopeCreator,
@@ -157,6 +158,18 @@ pub trait Callback: WalkBranch {
         _t: &mut NodeTraversal<'_>,
         _block: NodeId,
         _parent: Option<NodeId>,
+    ) -> bool {
+        false
+    }
+
+    /// Rust-only (performance divergence, `focused_traversal`): marks every node of `root`'s
+    /// subtree at which this callback does anything, scope hooks included, with the nodes it is in,
+    /// and returns true; or returns false when the callback cannot tell without a traversal.
+    fn mark_paths(
+        &mut self,
+        _compiler: &mut AbstractCompiler,
+        _root: NodeId,
+        _marks: &mut PathMarks,
     ) -> bool {
         false
     }

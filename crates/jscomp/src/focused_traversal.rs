@@ -23,12 +23,15 @@
 //! at a small part of the cost of a traversal; [`Focused`] then keeps the ordinary traversal on
 //! the marked nodes. Order, scopes and change scopes are those of the full traversal, and a node
 //! made during the traversal counts as marked, so that the callback sees it as in Java.
+//! [`traverse_combined`] does the same for the checks that share one traversal, when all of them
+//! know where they act (`Callback::mark_paths`).
 //!
 //! `CLOSURE_RS_FOCUSED_TRAVERSAL=off` traverses everything, `=verify` traverses everything and
 //! checks that no callback did anything at an unmarked node.
 
 use crate::{
     AbstractCompiler,
+    combined_compiler_pass::CombinedCompilerPass,
     node_traversal::{Callback, NodeTraversal, ScopedCallback},
 };
 use closure_rhino::{
@@ -66,6 +69,13 @@ pub struct PathMarks {
 }
 
 impl PathMarks {
+    /// No marks, for the nodes `ast` has now.
+    pub(crate) fn new(ast: &Ast) -> Self {
+        let mut marks = Self::default();
+        marks.restart(ast);
+        marks
+    }
+
     /// Removes all marks and starts anew for the nodes `ast` has now.
     pub(crate) fn restart(&mut self, ast: &Ast) {
         self.marked.clear();
@@ -114,6 +124,11 @@ impl PathMarks {
         }
     }
 
+    /// Whether nothing is marked.
+    fn is_empty(&self) -> bool {
+        self.marked.is_empty()
+    }
+
     /// Marks `n` and the nodes it is in, up to one that is marked.
     pub fn mark_path(&mut self, ast: &Ast, n: NodeId) {
         let mut next = Some(n);
@@ -143,6 +158,16 @@ impl PathMarks {
         n.skim_subtree(ast, &ALL, |n, _| {
             self.mark(n);
             true
+        });
+    }
+
+    /// Marks `n`, the nodes it is in and everything below it but what is in a function below it.
+    pub fn mark_subtree_without_functions(&mut self, ast: &Ast, n: NodeId) {
+        static ALL: TokenSet = TokenSet::ALL;
+        self.mark_path(ast, n);
+        n.skim_subtree(ast, &ALL, |c, token| {
+            self.mark(c);
+            c == n || token != Token::FUNCTION
         });
     }
 }
@@ -298,6 +323,48 @@ impl<C: FocusedCallback> Callback for Focused<'_, C> {
     }
 }
 
+impl FocusedCallback for CombinedCompilerPass<'_> {
+    fn mark_script(&mut self, _ast: &Ast, _script: NodeId, _marks: &mut PathMarks) {
+        unreachable!("traverse_combined marks the paths of all scripts");
+    }
+}
+
+/// `new CombinedCompilerPass(compiler, callbacks).process(externs, root)`, which only traverses
+/// `root`: when every callback can mark where it acts (`Callback::mark_paths`), the traversal
+/// enters nothing else, and there is none when nothing is marked.
+pub(crate) fn traverse_combined(
+    compiler: &mut AbstractCompiler,
+    root: NodeId,
+    callbacks: &mut [Box<dyn Callback>],
+) {
+    let mode = *FOCUS_MODE;
+    let mut marks = PathMarks::new(compiler);
+    let marked = mode != FocusMode::Off
+        && callbacks
+            .iter_mut()
+            .all(|callback| callback.mark_paths(compiler, root, &mut marks));
+    let mut pass = CombinedCompilerPass::new(
+        compiler,
+        callbacks
+            .iter_mut()
+            .map(|callback| callback.as_mut() as &mut dyn Callback)
+            .collect(),
+    );
+    if !marked {
+        pass.process(compiler, None, root);
+    } else if mode == FocusMode::Verify || !marks.is_empty() {
+        marks.mark_path(compiler, root);
+        let mut focused = Focused {
+            callback: &mut pass,
+            marks,
+            has_marks: true,
+            marks_scripts: false,
+            mode,
+        };
+        NodeTraversal::traverse(compiler, root, &mut focused);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -318,9 +385,8 @@ mod tests {
             .collect();
         let root = IR::block_with_children(&mut ast, &blocks);
 
-        let mut marks = PathMarks::default();
-        marks.restart(&ast);
-        assert!(!marks.contains(root));
+        let mut marks = PathMarks::new(&ast);
+        assert!(marks.is_empty() && !marks.contains(root));
         // From the middle of the arena to both ends.
         for i in [500, 501, 499, 900, 0, 999] {
             marks.mark_path(&ast, names[i]);
@@ -332,7 +398,7 @@ mod tests {
         assert!(marks.contains(root));
 
         marks.restart(&ast);
-        assert!(!marks.contains(names[500]));
+        assert!(marks.is_empty() && !marks.contains(names[500]));
         marks.mark(blocks[7]);
         marks.mark_path(&ast, names[7]);
         assert!(marks.contains(names[7]) && !marks.contains(root) && !marks.contains(names[8]));

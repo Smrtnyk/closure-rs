@@ -21,6 +21,7 @@ use crate::{
     control_flow_analysis::ControlFlowAnalysis,
     control_flow_graph::{Branch, ControlFlowGraph},
     diagnostic_type::DiagnosticType,
+    focused_traversal::PathMarks,
     graph::{
         check_paths_between_nodes::CheckPathsBetweenNodes, di_graph::DiGraphEdge, graph::GraphEdge,
         graph_node::GraphNode,
@@ -34,7 +35,8 @@ use crate::{
 use closure_jstype::prelude::{FunctionType, JSType, JSTypeNative, TypeId};
 use closure_rhino::{
     jscomp_base::tri::Tri,
-    node::{Ast, NodeId},
+    node::{Ast, NodeId, TokenSet},
+    token::Token,
 };
 
 // port: CheckMissingReturn#MISSING_RETURN_STATEMENT
@@ -290,6 +292,35 @@ impl Callback for CheckMissingReturn<'_> {
 
     // port: CheckMissingReturn#visit
     fn visit(&mut self, _t: &mut NodeTraversal<'_>, _n: NodeId, _parent: Option<NodeId>) {}
+
+    /// The check runs when a function that is expected to return something is entered.
+    fn mark_paths(
+        &mut self,
+        compiler: &mut AbstractCompiler,
+        root: NodeId,
+        marks: &mut PathMarks,
+    ) -> bool {
+        static FUNCTIONS: TokenSet = TokenSet::of(&[Token::FUNCTION]);
+        let ast: &Ast = compiler;
+        let mut functions = Vec::new();
+        root.skim_subtree(ast, &FUNCTIONS, |n, _| {
+            if n.get_jstype(ast).is_some() {
+                functions.push(n);
+            }
+            true
+        });
+        for n in functions {
+            // The return types of async functions and generators are looked into only once, when
+            // the function is entered.
+            if n.is_async_function(compiler)
+                || n.is_generator_function(compiler)
+                || Self::get_explicit_return_type_if_expected(compiler, n).is_some()
+            {
+                marks.mark_path(compiler, n);
+            }
+        }
+        true
+    }
 
     fn as_scoped_callback(&mut self) -> Option<&mut dyn ScopedCallback> {
         Some(&mut self.base)
