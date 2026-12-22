@@ -19,7 +19,7 @@
 #
 # The profile changes how fast the compiler runs, never what it writes (crates/DESIGN.md,
 # "Performance divergences"): on the benchmark bundles the profile-guided binary takes about 8%
-# less CPU time; --bolt takes about 5% off the rest and adds about 14 MB to the stripped binary.
+# less CPU time; --bolt takes about 5% off the rest.
 # Exit code: 0 = built with the profile; non-zero = a step failed (the caller may build without).
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -133,11 +133,14 @@ if [ -n "$BOLT" ]; then
     || { tail -n 20 "$PGO/stderr.txt" >&2; exit 1; }
 
   echo "== pgo_build: BOLT layout"
+  # The new code takes the place of the old. It fits only with functions aligned to 16 bytes and
+  # pages of 4 KiB; when it does not, BOLT says so and keeps both, which adds 20 MB to the file.
   "$LLVM_BOLT" "$INPUT" -o "$PGO/closure-rs.bolted" -data="$PGO/closure-rs.fdata" \
     -reorder-blocks=ext-tsp -reorder-functions=cdsort -split-functions -split-all-cold -split-eh \
-    -icf=safe -use-gnu-stack > "$PGO/bolt-layout.txt" 2>&1 \
+    -icf=safe -use-gnu-stack -use-old-text -align-functions=16 -align-text=4096 -no-huge-pages \
+    > "$PGO/bolt-layout.txt" 2>&1 \
     || { tail -n 20 "$PGO/bolt-layout.txt" >&2; exit 1; }
-  grep -E "non-empty execution profile|modified layout" "$PGO/bolt-layout.txt" || true
+  grep -E "non-empty execution profile|modified layout|use-old-text" "$PGO/bolt-layout.txt" || true
   # Replaced, not written in place: cargo hard-links this file to target/.../deps.
   rm -f "$BUILT"
   cp "$PGO/closure-rs.bolted" "$BUILT"
