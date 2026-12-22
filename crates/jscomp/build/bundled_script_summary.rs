@@ -16,6 +16,59 @@
 
 use crate::{bundled_script, declarations};
 
+/// The name `CheckSideEffects.GetNoSideEffectExterns` collects from a statement, for the shapes in
+/// which it can only be this one: `/** @nosideeffects */ function f() {}`, `a.b = function() {};`
+/// and `var f = function() {};` with one function, whose JSDoc is on it or on what it is assigned
+/// or declared with.
+fn no_side_effect_function(
+    ast: &closure_rhino::node::Ast,
+    statement: closure_rhino::node::NodeId,
+) -> Option<String> {
+    let only_child = |n: closure_rhino::node::NodeId| {
+        n.get_first_child(ast)
+            .filter(|child| child.get_next(ast).is_none())
+    };
+    // From the function outwards, as `NodeUtil.getBestJSDocInfo` looks for the JSDoc.
+    let (documented, name) = if statement.is_function(ast) {
+        (vec![statement], statement.get_first_child(ast)?)
+    } else if statement.is_expr_result(ast) {
+        let assign = only_child(statement).filter(|n| n.is_assign(ast))?;
+        (
+            vec![assign.get_last_child(ast)?, assign],
+            assign.get_first_child(ast)?,
+        )
+    } else if statement.is_var(ast) {
+        let name = only_child(statement).filter(|n| n.is_name(ast))?;
+        (vec![only_child(name)?, name, statement], name)
+    } else {
+        return None;
+    };
+    if !declarations::is_plain_function_stub(ast, documented[0]) || !name.is_qualified_name(ast) {
+        return None;
+    }
+    // Neither parameters nor a name may be the protector's, which the pass looks for.
+    let protector = |n: closure_rhino::node::NodeId| {
+        n.is_name(ast) && n.get_string_ref(ast) == "JSCOMPILER_PRESERVE"
+    };
+    let function_name = documented[0].get_first_child(ast)?;
+    let params = function_name.get_next(ast)?;
+    let mut root = name;
+    while let Some(child) = root.get_first_child(ast).filter(|_| root.is_get_prop(ast)) {
+        root = child;
+    }
+    if protector(function_name) || protector(root) || params.children(ast).any(protector) {
+        return None;
+    }
+    documented
+        .iter()
+        .find_map(|n| n.get_jsdoc_info_ref(ast))
+        .filter(|doc| doc.is_no_side_effects())?;
+    let name = name.get_qualified_name(ast)?;
+    String::from_utf16(name.as_units())
+        .ok()
+        .filter(|name| !name.is_empty())
+}
+
 /// Record JavaScript and JSDoc fields independently, in the same postorder as
 /// GatherExternProperties. A class or destructuring traversal can visit children in a
 /// specialized order. Leave those scripts to the ordinary walk.
@@ -36,6 +89,8 @@ pub(super) fn generate(
         fields: IndexSet<String>,
         check_statement: bool,
         side_effect_statements: Vec<usize>,
+        no_side_effect_functions: Vec<String>,
+        other_side_effect_statements: Vec<usize>,
         goog: bool,
         global_property_roots: IndexSet<String>,
         other_name_reference: bool,
@@ -156,6 +211,10 @@ pub(super) fn generate(
                 // come from an enclosing declaration, but never from another statement.
                 if token == Token::SCRIPT && std::mem::take(&mut self.check_statement) {
                     self.side_effect_statements.push(index);
+                    match no_side_effect_function(ast, child) {
+                        Some(name) => self.no_side_effect_functions.push(name),
+                        None => self.other_side_effect_statements.push(index),
+                    }
                 }
             }
             if let Some(name) = bundled_script::property(ast, n, n.get_parent(ast)) {
@@ -318,12 +377,14 @@ pub(super) fn generate(
         )
     };
     let side_effect_statements = records.side_effect_statements;
+    let no_side_effect_functions = records.no_side_effect_functions;
+    let other_side_effect_statements = records.other_side_effect_statements;
     let normalize_clean = records.normalize_clean;
     let name_hash_mask = records.name_hash_mask;
     Some((
         properties,
         format!(
-            "declarations: include_bytes!({declaration_file:?}), type_fields: &{fields:?}, side_effect_statements: &{side_effect_statements:?}, may_have_calls: {may_have_calls}, may_have_module_syntax: {may_have_module_syntax}, global_property_roots: {global_property_roots}, declared_var_names: {declared_var_names}, extern_referenced_names: {extern_referenced_names}, normalize_clean: {normalize_clean}, name_hash_mask: {name_hash_mask:#x}u64"
+            "declarations: include_bytes!({declaration_file:?}), type_fields: &{fields:?}, side_effect_statements: &{side_effect_statements:?}, no_side_effect_functions: &{no_side_effect_functions:?}, other_side_effect_statements: &{other_side_effect_statements:?}, may_have_calls: {may_have_calls}, may_have_module_syntax: {may_have_module_syntax}, global_property_roots: {global_property_roots}, declared_var_names: {declared_var_names}, extern_referenced_names: {extern_referenced_names}, normalize_clean: {normalize_clean}, name_hash_mask: {name_hash_mask:#x}u64"
         ),
     ))
 }

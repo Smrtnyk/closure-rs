@@ -34,6 +34,11 @@ pub(crate) struct BundledScript {
     pub(crate) property_ids: Option<&'static [u32]>,
     pub(crate) type_fields: &'static [&'static str],
     pub(crate) side_effect_statements: &'static [usize],
+    /// The functions without side effects in those of `side_effect_statements` that declare or
+    /// assign just one function, and the other `side_effect_statements`
+    /// (`no_side_effect_function` in `build/bundled_script_summary.rs`).
+    pub(crate) no_side_effect_functions: &'static [&'static str],
+    pub(crate) other_side_effect_statements: &'static [usize],
     pub(crate) may_have_calls: bool,
     pub(crate) may_have_module_syntax: bool,
     pub(crate) global_property_roots: Option<&'static [&'static str]>,

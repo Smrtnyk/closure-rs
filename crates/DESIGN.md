@@ -3205,6 +3205,16 @@ named by crate and file: `jstype/property_map.rs` is `crates/jstype/src/property
   changes nothing. Only if no extern script changed since or declares a Closure namespace, and if
   the scan of the externs is known to call no redeclaration handler. `CLOSURE_RS_GLOBAL_SCOPE_COPY=off`
   scans instead; `CLOSURE_RS_SCOPE_CACHE=verify` compares each copy with a scan.
+- `CheckSideEffects.GetNoSideEffectExterns` walks the externs for the names of the functions
+  marked `@nosideeffects`. For a bundled extern script the build records the names of those that a
+  statement of one of three shapes declares (`/** @nosideeffects */ function f() {}`,
+  `a.b = function() {};`, `var f = function() {};` with one plain empty function and without
+  `JSCOMPILER_PRESERVE`): there the function's best JSDoc and its name can only be the recorded ones.
+  The pass takes the names while the script's syntax, names and JSDoc are those of the build
+  (`SnapshotUse::SyntaxNamesAndJsDoc`), and visits the script's other marked statements and all that
+  was appended to it. The names go into the set when a call whose result is unused first asks for
+  one. `CLOSURE_RS_NO_SIDE_EFFECT_NAMES=off` visits all marked statements; a unit test compares the
+  names of every bundled script with those of a fresh parse.
 - `scripts/pgo_build.sh --bolt`, `.github/workflows/release.yml`: the released Linux x64 binary is
   laid out again by LLVM BOLT after the profile-guided build: the training compiles of an
   instrumented copy count its branches, and the blocks and functions that run together are put next
