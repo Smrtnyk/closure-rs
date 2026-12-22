@@ -268,6 +268,10 @@ struct LeafFunctionSummary {
     outer_vars: Box<[(NodeId, u8)]>,
     pinned_props: Box<[u32]>,
     required_pinned_props: Box<[u32]>,
+    /// Those of `required_pinned_props` that the function also pins itself. A replay finds them
+    /// pinned; only `RemoveUnusedCode::try_skip_clean_run` asks, as it must not take a function
+    /// that has lost its read of such a property for one that contributes what it did.
+    pinned_required_props: Box<[u32]>,
     /// Rust-only (performance divergence): optional property-gated branch summary for top-level
     /// functions with non-empty `required_pinned_props` (such as module IIFEs), allowing
     /// unconditional and already-pinned prototype/property branches to fire incrementally across
@@ -3106,7 +3110,7 @@ impl RemoveUnusedCode {
     /// before the last polyfill was registered) contributes the same now: traversed and recorded
     /// again, it must make a summary that passes the checks of `commit_leaf_summaries` (no local
     /// var removable, nothing that ends a recording) and has the same outer vars with the same
-    /// marks, the same pinned and required properties, and the same name flags and parent
+    /// marks, the same pinned and required properties (and pins those required ones it pinned), and the same name flags and parent
     /// (`verify_contribution`). Everything outside these functions is the same tree, traversed
     /// from the same state up to them, all polyfills registered by then, and the run then ends
     /// in the end state of the previous one. A change at the top level of a script, in the
@@ -3383,17 +3387,19 @@ impl RemoveUnusedCode {
             .copied()
             .filter(|id| !direct.contains(id))
             .collect();
-        let pinned: IndexSet<u32> = rec
+        let (pinned_required, pinned): (IndexSet<u32>, IndexSet<u32>) = rec
             .pinned_props
             .iter()
-            .copied()
-            .filter(|id| !required.contains(id))
-            .collect();
+            .partition(|&id| required.contains(id));
         let old_pinned: IndexSet<u32> = old.pinned_props.iter().copied().collect();
         let old_required: IndexSet<u32> = old.required_pinned_props.iter().copied().collect();
         if rec.name_non_local != old.name_non_local
             || pinned != old_pinned
             || required != old_required
+            || !old
+                .pinned_required_props
+                .iter()
+                .all(|id| pinned_required.contains(id))
         {
             return false;
         }
@@ -3421,6 +3427,7 @@ impl RemoveUnusedCode {
         if now.name_non_local != old.name_non_local
             || set(&now.pinned_props) != set(&old.pinned_props)
             || set(&now.required_pinned_props) != set(&old.required_pinned_props)
+            || !set(&old.pinned_required_props).is_subset(&set(&now.pinned_required_props))
         {
             return false;
         }
@@ -3992,8 +3999,12 @@ impl RemoveUnusedCode {
             // whenever this summary hits, so keeping it in `pinned_props` is redundant and would
             // diverge between direct traversal and nested summary replay/prefill.
             let req_len = dedup.len();
+            let mut pinned_required_props: IndexSet<u32> = IndexSet::default();
             for prop_id in rec.pinned_props {
-                dedup.insert(prop_id);
+                let (index, _) = dedup.insert_full(prop_id);
+                if index < req_len {
+                    pinned_required_props.insert(prop_id);
+                }
             }
             let pinned_props: Box<[u32]> = dedup.drain(req_len..).collect();
             let polyfill_mask = if verify
@@ -4052,6 +4063,7 @@ impl RemoveUnusedCode {
                 outer_vars,
                 pinned_props,
                 required_pinned_props,
+                pinned_required_props: pinned_required_props.into_iter().collect(),
                 staged,
             };
             if *STAGED_MODE == StagedMode::Verify
@@ -7062,7 +7074,11 @@ impl RemoveUnusedCode {
                             }
                         }
                         if !overflowed_polyfill_refs {
-                            for &prop_id in &summary.pinned_props {
+                            for &prop_id in summary
+                                .pinned_props
+                                .iter()
+                                .chain(&summary.pinned_required_props)
+                            {
                                 rec.record_pinned(prop_id);
                             }
                             if let Some(staged) = rec.staged.as_mut() {

@@ -246,6 +246,14 @@ impl PinnedIdSet {
         self.set.clear();
     }
 
+    fn contains(&self, id: u32) -> bool {
+        if self.set.is_empty() {
+            self.vec.contains(&id)
+        } else {
+            self.set.contains_key(&id)
+        }
+    }
+
     #[inline]
     fn has_any_direct(&self) -> bool {
         self.direct_bits != 0 || !self.direct_extra.is_empty()
@@ -365,6 +373,7 @@ struct PrecomputedLeaf {
     /// the enclosing [`PrecomputedBatch::new_props`] table (`id | NEW_PROP_BIT`).
     pinned_props: Box<[u32]>,
     required_pinned_props: Box<[u32]>,
+    pinned_required_props: Box<[u32]>,
 }
 
 struct PrecomputedBatch {
@@ -600,6 +609,7 @@ fn commit_precomputed_batches(
         for leaf in batch.leaves {
             let pinned_props = resolve_prop_ids(leaf.pinned_props, &remapped);
             let required_pinned_props = resolve_prop_ids(leaf.required_pinned_props, &remapped);
+            let pinned_required_props = resolve_prop_ids(leaf.pinned_required_props, &remapped);
             let has_req_non_removable_outer = leaf
                 .outer_vars
                 .iter()
@@ -627,6 +637,7 @@ fn commit_precomputed_batches(
                 outer_vars: leaf.outer_vars,
                 pinned_props,
                 required_pinned_props,
+                pinned_required_props,
                 staged: None,
             });
             compiler
@@ -1411,6 +1422,7 @@ impl RemoveUnusedCode {
                         outer_vars: leaf.outer_vars,
                         pinned_props: leaf.pinned_props,
                         required_pinned_props: leaf.required_pinned_props,
+                        pinned_required_props: leaf.pinned_required_props,
                         staged: None,
                     });
                     clean.covered.insert(leaf.function, Arc::clone(&summary));
@@ -1474,6 +1486,13 @@ fn leaf_matches_clean_old(
         .required_pinned_props
         .iter()
         .all(|&id| id & NEW_PROP_BIT == 0 && clean_pinned.contains(&prop_universe[id as usize]))
+    {
+        return false;
+    }
+    if !old
+        .pinned_required_props
+        .iter()
+        .all(|id| leaf.pinned_required_props.contains(id))
     {
         return false;
     }
@@ -2229,6 +2248,7 @@ impl<'a, 'b, 'c> LeafSim<'a, 'b, 'c> {
             outer_vars,
             pinned_props,
             required_pinned_props,
+            pinned_required_props,
         ) = match nested {
             NestedSummaryRef::Local(leaf) => (
                 leaf.reads_flags,
@@ -2241,6 +2261,7 @@ impl<'a, 'b, 'c> LeafSim<'a, 'b, 'c> {
                 &leaf.outer_vars[..],
                 &leaf.pinned_props[..],
                 &leaf.required_pinned_props[..],
+                &leaf.pinned_required_props[..],
             ),
             NestedSummaryRef::Cached(s) => (
                 s.reads_flags,
@@ -2253,6 +2274,7 @@ impl<'a, 'b, 'c> LeafSim<'a, 'b, 'c> {
                 &s.outer_vars[..],
                 &s.pinned_props[..],
                 &s.required_pinned_props[..],
+                &s.pinned_required_props[..],
             ),
         };
         if reads_flags {
@@ -2298,7 +2320,7 @@ impl<'a, 'b, 'c> LeafSim<'a, 'b, 'c> {
             }
         }
         self.in_body = prev_in_body;
-        for &prop_id in pinned_props {
+        for &prop_id in pinned_props.iter().chain(pinned_required_props) {
             self.pin_prop_id(prop_id);
         }
         for &prop_id in required_pinned_props {
@@ -3416,6 +3438,12 @@ fn summarize_leaf<'a, 'c>(
             .collect()
     };
 
+    let pinned_required_props: Box<[u32]> = required_pinned_props
+        .iter()
+        .copied()
+        .filter(|&id| sim.scratch.pinned_props.contains(id))
+        .collect();
+
     Some(PrecomputedLeaf {
         function,
         stamp,
@@ -3439,6 +3467,7 @@ fn summarize_leaf<'a, 'c>(
             .collect(),
         pinned_props,
         required_pinned_props,
+        pinned_required_props,
     })
 }
 
