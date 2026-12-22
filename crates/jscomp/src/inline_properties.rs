@@ -33,7 +33,11 @@ use crate::{
 };
 use closure_rhino::fast_hash::{IndexMap, IndexSet, LookupMap, LookupSet};
 use closure_rhino::{
-    check_not_null, check_state, ir::IR, js_string::JsString, node::Ast, node::NodeId, token::Token,
+    check_not_null, check_state,
+    ir::IR,
+    js_string::JsString,
+    node::{Ast, NodeId, TokenSet},
+    token::Token,
 };
 use std::sync::Arc;
 
@@ -168,7 +172,8 @@ enum GatherCacheMode {
 }
 
 /// `CLOSURE_RS_INLINE_PROPERTIES_CACHE=off` traverses every top-level statement in every run;
-/// `=verify` traverses them all and compares the log of each one the cache would have replayed.
+/// `=verify` traverses them all and compares the log of each one the cache would have replayed,
+/// and that of the walk over the tree links (`GatherCandidates::walk_unit`) for every one.
 static GATHER_CACHE_MODE: std::sync::LazyLock<GatherCacheMode> = std::sync::LazyLock::new(|| {
     match std::env::var("CLOSURE_RS_INLINE_PROPERTIES_CACHE").as_deref() {
         Ok("off") => GatherCacheMode::Off,
@@ -519,6 +524,122 @@ struct GatherCandidates<'a> {
 /// map yet (its color and value), or `None`.
 type Definition = Option<(Color, NodeId)>;
 
+/// Rust-only: what `GatherCandidates` asks of the traversal at a GETPROP it visits.
+trait GatherPlace {
+    fn compiler(&mut self) -> &AbstractCompiler;
+
+    /// `NodeTraversal#inGlobalHoistScope`
+    fn in_global_hoist_scope(&self, n: NodeId) -> bool;
+
+    /// `NodeTraversal#getEnclosingFunction`
+    fn enclosing_function(&self, n: NodeId) -> Option<NodeId>;
+
+    /// `NodeUtil#isConstructor`, recorded for the log.
+    fn is_constructor(&mut self, function: NodeId, recording: Option<&mut GatherRecording>)
+    -> bool;
+}
+
+impl GatherPlace for NodeTraversal<'_> {
+    fn compiler(&mut self) -> &AbstractCompiler {
+        self.get_compiler()
+    }
+
+    fn in_global_hoist_scope(&self, _n: NodeId) -> bool {
+        NodeTraversal::in_global_hoist_scope(self)
+    }
+
+    fn enclosing_function(&self, _n: NodeId) -> Option<NodeId> {
+        self.get_enclosing_function()
+    }
+
+    fn is_constructor(
+        &mut self,
+        function: NodeId,
+        recording: Option<&mut GatherRecording>,
+    ) -> bool {
+        let (types, ast) = self.get_compiler().get_type_registry_field_and_ast();
+        match types {
+            Some(types) => NodeUtil::is_constructor(ast, Some(function), types),
+            None => is_recorded_constructor(ast, function, recording),
+        }
+    }
+}
+
+fn is_recorded_constructor(
+    ast: &Ast,
+    function: NodeId,
+    recording: Option<&mut GatherRecording>,
+) -> bool {
+    if let Some(recording) = recording {
+        recording.colors.push((function, function.get_color(ast)));
+    }
+    is_constructor_without_type_registry(ast, function)
+}
+
+/// Rust-only (performance divergence): a statement walked over the tree links, in place of the
+/// `NodeTraversal` (`GatherCandidates::walk_unit`). What the traversal would keep track of on its
+/// way to a node is read from the nodes around it, which only a GETPROP that is assigned needs.
+struct UnitPlace<'a> {
+    compiler: &'a AbstractCompiler,
+    unit: NodeId,
+    /// The state of the traversal at the statement.
+    in_global_hoist: bool,
+    enclosing_function: Option<NodeId>,
+}
+
+impl GatherPlace for UnitPlace<'_> {
+    fn compiler(&mut self) -> &AbstractCompiler {
+        self.compiler
+    }
+
+    fn in_global_hoist_scope(&self, n: NodeId) -> bool {
+        self.in_global_hoist && !is_in_nested_hoist_scope(self.compiler, n, self.unit)
+    }
+
+    fn enclosing_function(&self, n: NodeId) -> Option<NodeId> {
+        let ast: &Ast = self.compiler;
+        let mut child = n;
+        while child != self.unit {
+            let parent = child.get_parent(ast).unwrap();
+            // A traversal enters the function before its parameters and its body; its name has no
+            // GETPROP.
+            if parent.is_function(ast) {
+                return Some(parent);
+            }
+            child = parent;
+        }
+        self.enclosing_function
+    }
+
+    fn is_constructor(
+        &mut self,
+        function: NodeId,
+        recording: Option<&mut GatherRecording>,
+    ) -> bool {
+        is_recorded_constructor(self.compiler, function, recording)
+    }
+}
+
+/// Whether a `NodeTraversal` at `n`, a node that is no function's or class's name, has entered a
+/// hoist scope since it was at `unit`, a node around it: a function, a module, a field with its
+/// value (the computed name of a field is outside of it) or a static block.
+fn is_in_nested_hoist_scope(ast: &Ast, n: NodeId, unit: NodeId) -> bool {
+    let mut child = n;
+    while child != unit {
+        let parent = child.get_parent(ast).unwrap();
+        match parent.get_token(ast) {
+            Token::FUNCTION | Token::MODULE_BODY | Token::MEMBER_FIELD_DEF => return true,
+            Token::COMPUTED_FIELD_DEF if parent.get_first_child(ast) != Some(child) => {
+                return true;
+            }
+            Token::CLASS_MEMBERS if child.is_block(ast) => return true,
+            _ => {}
+        }
+        child = parent;
+    }
+    false
+}
+
 impl GatherCandidates<'_> {
     /// `InlineProperties#getColor`, recorded for the log.
     fn color(&mut self, ast: &Ast, n: NodeId) -> Color {
@@ -564,42 +685,45 @@ impl GatherCandidates<'_> {
     /// Rust-only shape: returns the definition, which the caller stores or invalidates.
     fn maybe_record_candidate_getprop_definition(
         &mut self,
-        t: &mut NodeTraversal<'_>,
+        place: &mut impl GatherPlace,
         n: NodeId,
         parent: NodeId,
     ) -> Definition {
+        let ast: &Ast = place.compiler();
         check_state!(
-            n.is_get_prop(t) && parent.is_assign(t),
+            n.is_get_prop(ast) && parent.is_assign(ast),
             "%s",
-            n.to_string(t)
+            n.to_string(ast)
         );
-        let src = n.get_first_child(t).unwrap();
-        let value = parent.get_last_child(t);
+        let src = n.get_first_child(ast).unwrap();
+        let value = parent.get_last_child(ast);
 
-        if src.is_this(t) {
+        if src.is_this(ast) {
             // This is a simple assignment like:
             //    this.foo = 1;
-            if self.in_constructor(t) {
+            if self.in_constructor(place, n) {
                 // This may be a valid assignment.
-                let color = self.color(t, src);
-                return Self::candidate_value(t, color, value);
+                let ast: &Ast = place.compiler();
+                let color = self.color(ast, src);
+                return Self::candidate_value(ast, color, value);
             }
             return None;
-        } else if t.in_global_hoist_scope()
-            && src.is_get_prop(t)
-            && src.get_string_ref(t) == "prototype"
-        {
+        }
+        if !place.in_global_hoist_scope(n) {
+            return None;
+        }
+        let ast: &Ast = place.compiler();
+        if src.is_get_prop(ast) && src.get_string_ref(ast) == "prototype" {
             // This is a prototype assignment like:
             //    x.prototype.foo = 1;
-            let instance_type = self.color(t, src);
-            return Self::candidate_value(t, instance_type, value);
-        } else if t.in_global_hoist_scope() {
-            // This is a static assignment like:
-            //    x.foo = 1;
-            let target_type = self.color(t, src);
-            if target_type.is_constructor() {
-                return Self::candidate_value(t, target_type, value);
-            }
+            let instance_type = self.color(ast, src);
+            return Self::candidate_value(ast, instance_type, value);
+        }
+        // This is a static assignment like:
+        //    x.foo = 1;
+        let target_type = self.color(ast, src);
+        if target_type.is_constructor() {
+            return Self::candidate_value(ast, target_type, value);
         }
         None
     }
@@ -700,24 +824,89 @@ impl GatherCandidates<'_> {
     /// executed. In the future, we could special case arrow fn IIFEs in this pass if it becomes
     /// useful.
     // port: InlineProperties.GatherCandidates#inConstructor
-    fn in_constructor(&mut self, t: &mut NodeTraversal<'_>) -> bool {
-        let root = t.get_enclosing_function();
-        if root.is_none() {
+    fn in_constructor(&mut self, place: &mut impl GatherPlace, n: NodeId) -> bool {
+        let Some(root) = place.enclosing_function(n) else {
             // we might be in the global scope
             return false;
-        }
-        let (types, ast) = t.get_compiler().get_type_registry_field_and_ast();
-        match types {
-            Some(types) => NodeUtil::is_constructor(ast, root, types),
-            None => {
-                if let Some(recording) = &mut self.recording {
-                    recording
-                        .colors
-                        .push((root.unwrap(), root.unwrap().get_color(ast)));
-                }
-                is_constructor_without_type_registry(ast, root.unwrap())
+        };
+        place.is_constructor(root, self.recording.as_mut())
+    }
+
+    /// Rust-only (performance divergence): visits what a `NodeTraversal` of `place.unit` visits
+    /// that `visit_node` acts on, in the same order, reading only the tree links of the other
+    /// nodes. The statement's recording has begun, and is finished here.
+    fn walk_unit(&mut self, mut place: UnitPlace<'_>) {
+        static VISITED: TokenSet = TokenSet::of(&[
+            Token::GETPROP,
+            Token::STRING_KEY,
+            Token::GETTER_DEF,
+            Token::SETTER_DEF,
+            Token::MEMBER_FUNCTION_DEF,
+            Token::MEMBER_FIELD_DEF,
+            Token::CALL,
+            Token::FUNCTION,
+        ]);
+        let compiler = place.compiler;
+        place.unit.skim_visits(compiler, &VISITED, &mut |n, token| {
+            if token == Token::FUNCTION {
+                self.recording.as_mut().unwrap().functions.push(n);
+            } else {
+                self.visit_node(&mut place, n, n.get_parent(compiler));
             }
-        }
+        });
+        self.finish_recording(compiler);
+    }
+
+    /// Rust-only: under `=verify`, checks that `walk_unit` makes the log the traversal just made.
+    fn verify_walk(&mut self, compiler: &AbstractCompiler, unit: NodeId) {
+        let log = self.fresh.get(&unit).unwrap().clone();
+        let props = std::mem::take(&mut self.outer.props);
+        let candidate_count = std::mem::take(&mut self.outer.candidate_count);
+        let get_props_len = self.get_props.as_ref().unwrap().len();
+        self.begin_recording(unit, log.in_global_hoist, log.enclosing_non_ctor);
+        self.walk_unit(UnitPlace {
+            compiler,
+            unit,
+            in_global_hoist: log.in_global_hoist,
+            enclosing_function: log.enclosing_non_ctor,
+        });
+        self.get_props.as_mut().unwrap().truncate(get_props_len);
+        self.outer.props = props;
+        self.outer.candidate_count = candidate_count;
+        let walked = self.fresh.insert(unit, log.clone()).unwrap();
+        let sorted = |log: &GatherLog| {
+            let mut stamps = log.stamps.clone();
+            stamps.sort_unstable_by_key(|(n, _)| n.arena_index());
+            stamps
+        };
+        assert!(
+            walked.updates == log.updates
+                && walked.get_props == log.get_props
+                && walked.colors == log.colors
+                && walked.statics == log.statics
+                && sorted(&walked) == sorted(&log),
+            "CLOSURE_RS_INLINE_PROPERTIES_CACHE=verify: the walk of {} differs from a \
+             traversal;\nwalk: {walked:?}\ntraversal: {log:?}",
+            unit.to_string(compiler),
+        );
+    }
+
+    fn begin_recording(
+        &mut self,
+        unit: NodeId,
+        in_global_hoist: bool,
+        enclosing_non_ctor: Option<NodeId>,
+    ) {
+        self.recording = Some(GatherRecording {
+            unit,
+            in_global_hoist,
+            enclosing_non_ctor,
+            functions: Vec::new(),
+            colors: Vec::new(),
+            statics: Vec::new(),
+            updates: Vec::new(),
+            get_props_start: self.get_props.as_ref().unwrap().len(),
+        });
     }
 }
 
@@ -760,16 +949,17 @@ impl Callback for GatherCandidates<'_> {
                 self.fresh.insert(n, log);
                 return false;
             }
-            self.recording = Some(GatherRecording {
-                unit: n,
-                in_global_hoist,
-                enclosing_non_ctor: enclosing_fn,
-                functions: Vec::new(),
-                colors: Vec::new(),
-                statics: Vec::new(),
-                updates: Vec::new(),
-                get_props_start: self.get_props.as_ref().unwrap().len(),
-            });
+            self.begin_recording(n, in_global_hoist, enclosing_fn);
+            // A synthetic block enters no scope, so that its place must come from the traversal.
+            if !self.verify && !t.may_contain_synthetic_blocks() {
+                self.walk_unit(UnitPlace {
+                    compiler: t.get_compiler(),
+                    unit: n,
+                    in_global_hoist,
+                    enclosing_function: enclosing_fn,
+                });
+                return false;
+            }
         }
         if n.is_function(t)
             && let Some(recording) = &mut self.recording
@@ -788,32 +978,37 @@ impl Callback for GatherCandidates<'_> {
             .is_some_and(|recording| recording.unit == n)
         {
             self.finish_recording(t.get_compiler());
+            if self.verify && !t.may_contain_synthetic_blocks() {
+                self.verify_walk(t.get_compiler(), n);
+            }
         }
     }
 }
 
 impl GatherCandidates<'_> {
     // port: InlineProperties.GatherCandidates#visit
-    fn visit_node(&mut self, t: &mut NodeTraversal<'_>, n: NodeId, parent: Option<NodeId>) {
+    fn visit_node(&mut self, place: &mut impl GatherPlace, n: NodeId, parent: Option<NodeId>) {
+        let compiler = place.compiler();
         // These are assigned at most once in the branches below
         // Rust-only shape: a definition, or none for an invalidating reference, replaces Java's
         // `invalidatingPropRef` (`update` makes Java's map update of both).
         let definition: Definition;
         let prop_name: JsString;
-        match n.get_token(t) {
+        match n.get_token(compiler) {
             Token::GETPROP => {
                 if let Some(get_props) = &mut self.get_props {
                     get_props.push(n);
                 }
                 let parent = parent.unwrap();
-                match parent.get_token(t) {
+                match parent.get_token(compiler) {
                     Token::ASSIGN => {
-                        prop_name = n.get_string(t);
-                        definition = self.maybe_record_candidate_getprop_definition(t, n, parent);
+                        prop_name = n.get_string(compiler);
+                        definition =
+                            self.maybe_record_candidate_getprop_definition(place, n, parent);
                     }
                     Token::DELPROP => {
                         // Deletes invalidate
-                        prop_name = n.get_string(t);
+                        prop_name = n.get_string(compiler);
                         definition = None;
                     }
                     Token::INC
@@ -843,11 +1038,11 @@ impl GatherCandidates<'_> {
                     | Token::ASSIGN_OR
                     | Token::ASSIGN_AND
                     | Token::ASSIGN_COALESCE
-                        if NodeUtil::is_l_value(t, n) =>
+                        if NodeUtil::is_l_value(compiler, n) =>
                     {
                         // Other LValue references invalidate
                         // e.g. in an enhanced for loop or a destructuring statement
-                        prop_name = n.get_string(t);
+                        prop_name = n.get_string(compiler);
                         definition = None;
                     }
                     _ => {
@@ -857,37 +1052,36 @@ impl GatherCandidates<'_> {
                 }
             }
             Token::STRING_KEY => {
-                if n.get_parent(t).unwrap().is_object_pattern(t) {
+                if n.get_parent(compiler).unwrap().is_object_pattern(compiler) {
                     return;
                 }
-                prop_name = n.get_string(t);
+                prop_name = n.get_string(compiler);
                 // Note that string keys in destructuring patterns are fine, since they just access
                 // the prop.
                 definition = None;
             }
             Token::GETTER_DEF | Token::SETTER_DEF | Token::MEMBER_FUNCTION_DEF => {
-                prop_name = n.get_string(t);
+                prop_name = n.get_string(compiler);
                 definition = None;
             }
             Token::MEMBER_FIELD_DEF => {
-                prop_name = n.get_string(t);
-                if n.has_children(t) {
+                prop_name = n.get_string(compiler);
+                if n.has_children(compiler) {
                     // class field with initialization
-                    definition = self.maybe_record_candidate_class_field_definition(t, n);
+                    definition = self.maybe_record_candidate_class_field_definition(compiler, n);
                 } else {
                     // class field with no initialization
                     definition = None;
                 }
             }
             Token::CALL => {
-                if !n.has_more_than_one_child(t) {
+                if !n.has_more_than_one_child(compiler) {
                     return;
                 }
-                let second = n.get_second_child(t).unwrap();
-                if !second.is_string_lit(t) {
+                let second = n.get_second_child(compiler).unwrap();
+                if !second.is_string_lit(compiler) {
                     return;
                 }
-                let compiler = t.get_compiler();
                 if !compiler
                     .get_coding_convention()
                     .is_property_rename_function(compiler, n.get_first_child(compiler).unwrap())
@@ -897,7 +1091,7 @@ impl GatherCandidates<'_> {
                 // JSCompiler_renameProperty('foo', obj) and goog.reflect.objectProperty name `foo`
                 // for reflective access, so `foo` may be written without a GETPROP, e.g. by
                 // `obj[JSCompiler_renameProperty('foo', obj)] = value`.
-                prop_name = second.get_string(t);
+                prop_name = second.get_string(compiler);
                 definition = None;
             }
             _ => return,
@@ -1130,4 +1324,93 @@ fn is_constructor_without_type_registry(ast: &closure_rhino::node::Ast, fn_node:
     js_doc_info.is_some_and(|info| info.is_constructor())
         || color.is_some_and(|color| color.is_constructor())
         || NodeUtil::is_es6_constructor(ast, fn_node)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Compiler, compiler_options::CompilerOptions};
+
+    /// Compares the place that is read from the tree with the state of a traversal, with every
+    /// statement of a script, of a block and of a function as the unit.
+    #[derive(Default)]
+    struct ComparePlaces {
+        /// The statements around the current node, and the state of the traversal at them.
+        units: Vec<(NodeId, bool, Option<NodeId>)>,
+        visited: Vec<NodeId>,
+        nested: usize,
+    }
+
+    impl Callback for ComparePlaces {
+        fn should_traverse(
+            &mut self,
+            t: &mut NodeTraversal<'_>,
+            n: NodeId,
+            parent: Option<NodeId>,
+        ) -> bool {
+            if parent.is_some_and(|parent| {
+                parent.is_script(t) || parent.is_module_body(t) || parent.is_block(t)
+            }) {
+                self.units
+                    .push((n, t.in_global_hoist_scope(), t.get_enclosing_function()));
+            }
+            true
+        }
+
+        fn visit(&mut self, t: &mut NodeTraversal<'_>, n: NodeId, _parent: Option<NodeId>) {
+            if n.is_get_prop(t) {
+                self.visited.push(n);
+                let state = (t.in_global_hoist_scope(), t.get_enclosing_function());
+                for &(unit, in_global_hoist, enclosing_function) in &self.units {
+                    let place = UnitPlace {
+                        compiler: t.get_compiler(),
+                        unit,
+                        in_global_hoist,
+                        enclosing_function,
+                    };
+                    assert_eq!(
+                        (place.in_global_hoist_scope(n), place.enclosing_function(n)),
+                        state,
+                        "{} in {}",
+                        n.get_string_ref(t),
+                        unit.to_string(t)
+                    );
+                    self.nested += usize::from(in_global_hoist && !state.0);
+                }
+            }
+            if self.units.last().is_some_and(|&(unit, ..)| unit == n) {
+                self.units.pop();
+            }
+        }
+    }
+
+    #[test]
+    fn the_place_of_a_node_is_that_of_a_traversal() {
+        let mut nested = 0;
+        for source in [
+            "a.b = 1; { a.c; } x: for (const y of a.d) { a.e; }",
+            "function f(p = a.b) { a.c = () => a.d; { a.e; } }",
+            "var f = function() { a.b; }, g = (x = a.c) => a.d;",
+            "class C extends a.b { static c = a.c; d = a.d; [a.e] = a.f; static [a.g] = a.h; }",
+            "class C { e() { a.b; } get [a.c]() { return a.d; } [a.e](x = a.f) {} static g() {} }",
+            "class C { static { a.b; { a.c; } (() => a.d)(); } e = () => a.f; [a.g]; h; }",
+            "var C = class extends a.b { static c = class { d = a.d; [a.e] = a.f; }; };",
+            "export {}; a.b = 1; function f() { a.c; }",
+        ] {
+            let mut compiler = Compiler::new();
+            compiler.init_options(CompilerOptions::new());
+            let script = compiler.parse_test_code(source);
+            let mut callback = ComparePlaces::default();
+            NodeTraversal::traverse(&mut compiler, script, &mut callback);
+            assert!(callback.visited.len() > 1, "{source}");
+            nested += callback.nested;
+
+            // The order of the visits.
+            static GETPROPS: TokenSet = TokenSet::of(&[Token::GETPROP]);
+            let mut skimmed = Vec::new();
+            script.skim_visits(&compiler, &GETPROPS, &mut |n, _| skimmed.push(n));
+            assert_eq!(skimmed, callback.visited, "{source}");
+        }
+        assert!(nested > 15);
+    }
 }
