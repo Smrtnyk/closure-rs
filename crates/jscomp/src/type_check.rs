@@ -1298,11 +1298,15 @@ impl TypeCheck {
                     return false;
                 }
                 // Fast path when `typed_externs` restored cleanly and the root type was not
-                // mutated by any user extern or JS.
+                // mutated by any user extern or JS. A property that the externs give no type may
+                // have a type of the program: one declared for its qualified name, which
+                // `TypeInference#getPropertyType` looks up.
                 if typed_externs_restored
                     && self.is_bundled_type_clean(t.get_compiler(), root_ty)
                     && self.has_bundled_types(t, root_name, &spine[1..len])
-                    && spine[..len].iter().all(|&gp| gp.get_jstype(t).is_some())
+                    && leaf_gp
+                        .get_jstype(t)
+                        .is_some_and(|ty| self.is_bundled_type(ty))
                     && spine[1..len]
                         .iter()
                         .all(|&gp| gp.get_jsdoc_info_ref(t).is_none())
@@ -1671,6 +1675,14 @@ impl TypeCheck {
                 .last_bundled_name = Some((name, root_type, prototype));
         }
         true
+    }
+
+    /// Rust-only (performance divergence): whether `ty` is a type of the bundled externs.
+    fn is_bundled_type(&self, ty: TypeId) -> bool {
+        self.bundled_extern_state
+            .as_ref()
+            .and_then(|state| state.extern_types.as_ref())
+            .is_some_and(|types| types.contains(ty))
     }
 
     /// Rust-only (performance divergence): whether `ty` is a type of the bundled externs and

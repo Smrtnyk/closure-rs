@@ -1,0 +1,16 @@
+{
+ "argv": [
+  "--js",
+  "a.js",
+  "-O",
+  "ADVANCED",
+  "--js_output_file",
+  "out/out.js",
+  "--jscomp_warning=*"
+ ],
+ "origin": "The appended extern statement window.opera gets a type of the program while no type of the externs changes: TypeCheck must look at the type of the property node itself (review of the performance work of 20261216.1.0, right in earlier releases)",
+ "exit_code": 0,
+ "outputs": [
+  "out/out.js"
+ ]
+}

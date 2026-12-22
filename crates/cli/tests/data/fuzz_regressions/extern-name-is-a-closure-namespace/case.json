@@ -1,0 +1,16 @@
+{
+ "argv": [
+  "--js",
+  "a.js",
+  "-O",
+  "ADVANCED",
+  "--js_output_file",
+  "out/out.js",
+  "--jscomp_warning=*"
+ ],
+ "origin": "A goog.module has the name of an extern property of unknown type (Document.prototype.tooltipNode); TypeCheck must look at the type of the property node itself, too (review of the performance work of 20261216.1.0, wrong in earlier releases)",
+ "exit_code": 0,
+ "outputs": [
+  "out/out.js"
+ ]
+}

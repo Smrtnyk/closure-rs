@@ -85,10 +85,16 @@ pub struct ExternTypes {
 }
 
 impl ExternTypes {
+    /// Whether `t` is a type of the bundled externs. The program may have given it properties.
+    #[inline]
+    pub fn contains(&self, t: TypeId) -> bool {
+        t.0 < self.restored || self.resolved.contains(&t.0)
+    }
+
     /// Whether `t` is a type of the bundled externs that is as they made it.
     #[inline]
     pub fn unchanged(&self, t: TypeId) -> bool {
-        (t.0 < self.restored || self.resolved.contains(&t.0)) && !self.extended.contains(&t)
+        self.contains(t) && !self.extended.contains(&t)
     }
 
     /// Whether the new properties may change which types of the externs match a structural
