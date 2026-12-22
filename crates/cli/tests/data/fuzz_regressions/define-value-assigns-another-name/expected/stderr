@@ -1,0 +1,19 @@
+a.js:1:51: WARNING - [JSC_TYPE_MISMATCH] initializing variable
+found   : undefined
+required: number
+  1| var a = {}; var y; /** @define {number} */ var X = a.b = y; alert(X, a.b);
+                                                        ^^^^^^^
+
+a.js:1:60: WARNING - [JSC_WRONG_ARGUMENT_COUNT] Function alert: called with 2 argument(s). Function requires at least 1 argument(s) and no more than 1 argument(s).
+  1| var a = {}; var y; /** @define {number} */ var X = a.b = y; alert(X, a.b);
+                                                                 ^^^^^^^^^^^^^
+
+a.js:1:51: ERROR - [JSC_INVALID_DEFINE_VALUE] invalid initialization value for @define X
+  1| var a = {}; var y; /** @define {number} */ var X = a.b = y; alert(X, a.b);
+                                                        ^^^^^^^
+
+a.js:1:57: ERROR - [JSC_INVALID_DEFINE_VALUE] invalid initialization value for @define a.b
+  1| var a = {}; var y; /** @define {number} */ var X = a.b = y; alert(X, a.b);
+                                                              ^
+
+2 error(s), 2 warning(s), 100.0% typed

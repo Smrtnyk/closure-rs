@@ -1,0 +1,13 @@
+{
+ "argv": [
+  "--js",
+  "a.js",
+  "-O",
+  "ADVANCED",
+  "--js_output_file",
+  "out/out.js"
+ ],
+ "origin": "The target of an assignment in the value of a @define is a define as well: NodeUtil.getBestJSDocInfo finds the JSDoc for it (review of the performance work of 20261216.1.0, wrong in earlier releases)",
+ "exit_code": 2,
+ "outputs": []
+}

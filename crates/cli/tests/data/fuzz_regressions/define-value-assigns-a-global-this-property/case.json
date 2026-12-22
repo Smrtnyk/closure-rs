@@ -1,0 +1,14 @@
+{
+ "argv": [
+  "--js",
+  "a.js",
+  "-O",
+  "ADVANCED",
+  "--js_output_file",
+  "out/out.js",
+  "--jscomp_warning=*"
+ ],
+ "origin": "The target of an assignment in the value of a @define is a define as well (JSC_DEFINE_WITHOUT_GOOG_DEFINE for self.lane) (review of the performance work of 20261216.1.0, wrong in earlier releases)",
+ "exit_code": 1,
+ "outputs": []
+}
