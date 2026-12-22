@@ -3508,6 +3508,22 @@ impl CommandLineRunner {
             let _ = self.base.default_js_output.flush();
             return Ok(0);
         }
+        // Rust-only (performance divergence): see `closure_jscomp::head_start`.
+        if self.flags.environment == Environment::BROWSER
+            && let Some(
+                level @ (CompilationLevel::SIMPLE_OPTIMIZATIONS
+                | CompilationLevel::ADVANCED_OPTIMIZATIONS),
+            ) = self.flags.compilation_level_parsed
+        {
+            closure_jscomp::head_start::start(
+                level == CompilationLevel::ADVANCED_OPTIMIZATIONS,
+                self.base
+                    .config
+                    .mixed_js_sources
+                    .iter()
+                    .map(|source| source.value.as_str()),
+            );
+        }
         Compiler::set_logging_level(crate::java_util_logging_level::parse(
             &self.base.config.logging_level,
         )?);

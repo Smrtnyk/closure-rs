@@ -54,6 +54,7 @@ pub mod flow_sensitive_inline_variables;
 pub mod gather_module_metadata;
 pub mod graph;
 pub mod guava_ascii;
+pub mod head_start;
 pub mod inline_variables;
 pub mod js_chunk;
 pub mod js_chunk_graph;

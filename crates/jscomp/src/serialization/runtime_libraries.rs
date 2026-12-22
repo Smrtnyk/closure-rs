@@ -85,6 +85,28 @@ fn decode_or_cached_strings(index: &'static Index, bytes: &'static [u8]) -> Arc<
     ))
 }
 
+/// The types of the built-in shard, decoded once per process.
+fn cached_types(index: &'static Index, bytes: &'static [u8]) -> &'static Arc<TypePool> {
+    CACHED_TYPES
+        .get_or_init(|| Arc::new(TypePool::parse_from(&bytes[index.types.clone()]).unwrap()))
+}
+
+/// Rust-only (performance divergence): decodes what every compilation with types takes from the
+/// built-in shard, for `head_start`.
+pub(crate) fn prepare_types() {
+    if let Some(index) = &INDEX
+        && fast_types_to_colors_mode() != FastTypesToColorsMode::Off
+        && let Some(stream) = closure_resources::jar::get_resource_as_stream(
+            "com.google.javascript.jscomp.Compiler",
+            "/runtime_libs.typedast",
+        )
+    {
+        let bytes = stream.read_all_bytes();
+        decode_or_cached_strings(index, bytes);
+        cached_types(index, bytes);
+    }
+}
+
 pub(super) struct IndexedFiles {
     index: &'static Index,
     bytes: &'static [u8],
@@ -161,9 +183,7 @@ impl RuntimeLibraries {
                 colors.map(|builder| {
                     let s = decode_or_cached_strings(index, bytes);
                     let _ = strings.set(Arc::clone(&s));
-                    let pool = CACHED_TYPES.get_or_init(|| {
-                        Arc::new(TypePool::parse_from(&bytes[index.types.clone()]).unwrap())
-                    });
+                    let pool = cached_types(index, bytes);
                     if fast_mode == FastTypesToColorsMode::Verify {
                         let fresh_pool = TypePool::parse_from(&bytes[index.types.clone()]).unwrap();
                         let fresh_ids = compute_trimmed_offset_to_id(&fresh_pool);

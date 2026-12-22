@@ -254,6 +254,19 @@ impl ParserRunner {
         &Self::init_resource_config().suppression_names
     }
 
+    /// Rust-only (performance divergence): makes the tables of annotation names, which the first
+    /// configuration makes otherwise.
+    pub fn prepare_tables() {
+        Self::create_config_full(
+            LanguageMode::ECMASCRIPT_2015,
+            JsDocParsing::TYPES_ONLY,
+            RunMode::STOP_AFTER_ERROR,
+            None,
+            true,
+            StrictMode::SLOPPY,
+        );
+    }
+
     // port: ParserRunner#initResourceConfig
     fn init_resource_config() -> &'static ResourceConfig {
         RESOURCE_CONFIG.get_or_init(|| ResourceConfig {

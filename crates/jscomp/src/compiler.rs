@@ -5139,6 +5139,8 @@ impl Compiler {
     /// compile of only the bundled externs), so that the arena's columns, about 88 bytes per node,
     /// are not copied each time they double. Takes no decision: only capacity changes.
     fn reserve_node_arena(&mut self) {
+        // Rust-only (performance divergence): the memory for it may be on its way.
+        crate::head_start::wait_for_memory();
         let parsed: usize = self
             .externs
             .iter()

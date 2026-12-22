@@ -141,6 +141,35 @@ impl Drop for ActivePreparseGuard {
     }
 }
 
+/// Rust-only (performance divergence): threads of `head_start` that may be running; the
+/// busy-machine check of the compiler thread does not take them for other programs.
+static HEAD_START_THREADS: AtomicUsize = AtomicUsize::new(0);
+
+/// Counts the threads of `head_start` while it exists.
+pub(crate) struct OwnHelpers(usize);
+impl OwnHelpers {
+    pub(crate) fn enter(threads: usize) -> Self {
+        HEAD_START_THREADS.fetch_add(threads, Ordering::Relaxed);
+        Self(threads)
+    }
+}
+impl Drop for OwnHelpers {
+    fn drop(&mut self) {
+        HEAD_START_THREADS.fetch_sub(self.0, Ordering::Relaxed);
+    }
+}
+
+/// Rust-only (performance divergence): how many CPUs `head_start` and the compiler thread, which is
+/// running already, may use together.
+pub(crate) fn head_start_cpus() -> usize {
+    let cpus = available_cpus();
+    if !*PARALLEL_ENABLED || cpus < 2 || machine_is_busy_excluding(cpus, 1) {
+        0
+    } else {
+        cpus
+    }
+}
+
 /// Rust-only (performance divergence): whether spawning one background helper thread is permitted
 /// by `CLOSURE_RS_PARALLEL`, CPU count, and the busy-machine guard.
 pub(crate) fn can_spawn_background_worker() -> bool {
@@ -1034,6 +1063,7 @@ fn machine_is_busy(cpus: usize) -> bool {
 }
 
 fn machine_is_busy_excluding(cpus: usize, own_active: usize) -> bool {
+    let own_active = own_active + HEAD_START_THREADS.load(Ordering::Relaxed);
     !*PARALLEL_FORCED
         && runnable_threads()
             .is_some_and(|running| running.saturating_sub(1 + own_active) * 2 >= cpus)

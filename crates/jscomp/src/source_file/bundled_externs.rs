@@ -47,6 +47,12 @@ static FAST_EXTERN_BUNDLE_BYTES: &[u8] =
 static FAST_EXTERN_BUNDLE: OnceLock<closure_parsing::extern_snapshot::FastExternBundle> =
     OnceLock::new();
 
+/// Rust-only (performance divergence): makes the table of the bundled externs' strings, for
+/// `head_start`.
+pub(crate) fn prepare_tables() {
+    fast_extern_bundle();
+}
+
 fn fast_extern_bundle() -> &'static closure_parsing::extern_snapshot::FastExternBundle {
     FAST_EXTERN_BUNDLE.get_or_init(|| {
         closure_parsing::extern_snapshot::FastExternBundle::parse(FAST_EXTERN_BUNDLE_BYTES)
