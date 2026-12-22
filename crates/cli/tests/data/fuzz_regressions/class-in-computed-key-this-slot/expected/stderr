@@ -1,0 +1,31 @@
+a.js:1:12: WARNING - [JSC_CONFLICTING_EXTENDED_TYPE] <anonymous@a.js:1> cannot extend this type; constructors can only extend constructors
+  1| class L { [(class extends (x = 1) { static a = (class extends (this) { static [this.a.b] = 1; }); })]; }
+                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+a.js:1:12: WARNING - [JSC_ILLEGAL_PROPERTY_ACCESS] Cannot do '[]' access on a struct
+  1| class L { [(class extends (x = 1) { static a = (class extends (this) { static [this.a.b] = 1; }); })]; }
+                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+a.js:1:27: WARNING - [JSC_DYNAMIC_EXTENDS_WITHOUT_JSDOC] The right-hand side of an extends clause must be a qualified name, or else @extends must be specified in JSDoc
+  1| class L { [(class extends (x = 1) { static a = (class extends (this) { static [this.a.b] = 1; }); })]; }
+                                ^^^^^
+
+a.js:1:27: WARNING - [JSC_UNDEFINED_VARIABLE] variable x is undeclared
+  1| class L { [(class extends (x = 1) { static a = (class extends (this) { static [this.a.b] = 1; }); })]; }
+                                ^
+
+a.js:1:48: WARNING - [JSC_TYPE_MISMATCH] mismatch in declaration of superclass type
+found   : 
+required: 
+  1| class L { [(class extends (x = 1) { static a = (class extends (this) { static [this.a.b] = 1; }); })]; }
+                                                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+a.js:1:86: WARNING - [JSC_ILLEGAL_PROPERTY_ACCESS] Cannot do '[]' access on a struct
+  1| class L { [(class extends (x = 1) { static a = (class extends (this) { static [this.a.b] = 1; }); })]; }
+                                                                                           ^
+
+a.js:1:86: WARNING - [JSC_INEXISTENT_PROPERTY] Property b never defined on this.a
+  1| class L { [(class extends (x = 1) { static a = (class extends (this) { static [this.a.b] = 1; }); })]; }
+                                                                                           ^
+
+0 error(s), 7 warning(s), 90.9% typed
