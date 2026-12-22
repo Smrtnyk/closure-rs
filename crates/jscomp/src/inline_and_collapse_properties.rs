@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 256ac6a:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 9e36fe5:
 //   src/com/google/javascript/jscomp/InlineAndCollapseProperties.java.
 
 //! Port of `InlineAndCollapseProperties.java`.
@@ -2726,14 +2726,6 @@ impl AbstractPostOrderCallbackInterface for AliasesInliner<'_> {
                     // If n is get_prop like "obj.foo" then newNode should use only location of
                     // foo, not obj.foo.
                     new_node.srcref_tree(t, n);
-                    // Similarly if n is get_prop like "obj.foo" we should index only foo. obj
-                    // should not be indexed as it's invisible to users.
-                    if new_node.is_get_prop(t) {
-                        new_node
-                            .get_first_child(t)
-                            .unwrap()
-                            .make_non_indexable_recursive(t);
-                    }
                     n.replace_with(t, new_node);
                     t.report_code_change();
                 }

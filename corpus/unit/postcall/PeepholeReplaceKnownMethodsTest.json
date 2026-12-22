@@ -1,0 +1,20 @@
+{
+ "v": 1,
+ "class": "com.google.javascript.jscomp.PeepholeReplaceKnownMethodsTest",
+ "methods": [
+  {
+   "method": "testFoldStringFromCharCodeLoneSurrogate",
+   "status": "rust_unit_test",
+   "reason": "the hooked call is the fold(...) at the start of assertFoldedStringSurvivesCompilerState; after it the test saves the state of getLastCompiler() into its own byte stream, restores it into a second Compiler that the test creates and initializes, and asserts toSource() of that second compiler, so the folded string (an unpaired surrogate, U+D800) must survive the TypedAST string pool. The record holds the first compiler only: it has no postCall.pass key, and its postCall.compiler keys (externProperties, accessorSummary, allowableFeatures) describe that compiler",
+   "fragment": "corpus/unit/rust_unit_tests/PeepholeReplaceKnownMethodsTest.md",
+   "category": "test-local-object"
+  },
+  {
+   "method": "testFoldStringFromCharCodeNul",
+   "status": "rust_unit_test",
+   "reason": "the hooked call is the fold(...) at the start of assertFoldedStringSurvivesCompilerState; after it the test saves the state of getLastCompiler() into its own byte stream, restores it into a second Compiler that the test creates and initializes, and asserts toSource() of that second compiler, so the folded string (U+0000) must survive the TypedAST string pool. The record holds the first compiler only: it has no postCall.pass key, and its postCall.compiler keys (externProperties, accessorSummary, allowableFeatures) describe that compiler",
+   "fragment": "corpus/unit/rust_unit_tests/PeepholeReplaceKnownMethodsTest.md",
+   "category": "test-local-object"
+  }
+ ]
+}

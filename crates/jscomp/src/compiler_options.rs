@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 256ac6a:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 9e36fe5:
 //   src/com/google/javascript/jscomp/CompilerOptions.java.
 
 use crate::{
@@ -275,6 +275,7 @@ pub struct CompilerOptions {
     output_charset: Option<Charset>,
     protect_hidden_side_effects: bool,
     assume_getters_are_pure: bool,
+    assume_private_reads_are_pure: bool,
     assume_properties_are_statically_analyzable: bool,
     assume_static_inheritance_is_not_used: bool,
     assume_for_of_iterator_close_is_not_needed: bool,
@@ -964,6 +965,7 @@ impl CompilerOptions {
         let source_map_include_sources_content = false;
         let source_map_merge_identical_segments = true;
         let assume_getters_are_pure = true;
+        let assume_private_reads_are_pure = true;
         let assume_properties_are_statically_analyzable = true;
         let assume_static_inheritance_is_not_used = true;
         let assume_for_of_iterator_close_is_not_needed = false;
@@ -1269,6 +1271,7 @@ impl CompilerOptions {
             output_charset: None,
             protect_hidden_side_effects: false,
             assume_getters_are_pure,
+            assume_private_reads_are_pure,
             assume_properties_are_statically_analyzable,
             assume_static_inheritance_is_not_used,
             assume_for_of_iterator_close_is_not_needed,
@@ -1621,6 +1624,19 @@ impl CompilerOptions {
     // port: CompilerOptions#getAssumeGettersArePure
     pub fn get_assume_getters_are_pure(&self) -> bool {
         self.assume_getters_are_pure
+    }
+    /// When `true`, the compiler assumes that non-accessor private property reads (`o.#x`,
+    /// `o?.#x`, `this.#x`) do not throw a `TypeError` on an unbranded receiver, matching how
+    /// normal property reads (`o.x`) are treated for dead-code removal and inlining.
+    ///
+    /// When `false`, private property reads are treated as potentially side-effectful.
+    // port: CompilerOptions#setAssumePrivateReadsArePure
+    pub fn set_assume_private_reads_are_pure(&mut self, x: bool) {
+        self.assume_private_reads_are_pure = x;
+    }
+    // port: CompilerOptions#getAssumePrivateReadsArePure
+    pub fn get_assume_private_reads_are_pure(&self) -> bool {
+        self.assume_private_reads_are_pure
     }
     // port: CompilerOptions#setAssumePropertiesAreStaticallyAnalyzable
     pub fn set_assume_properties_are_statically_analyzable(&mut self, x: bool) {
@@ -2100,8 +2116,14 @@ impl CompilerOptions {
     pub fn get_extra_annotation_names(&self) -> &Option<IndexSet<String>> {
         &self.extra_annotation_names
     }
+    /// Sets the output charset. Only `US-ASCII` and `UTF-8` are supported.
     // port: CompilerOptions#setOutputCharset
     pub fn set_output_charset(&mut self, charset: Charset) {
+        check_argument!(
+            matches!(charset, Charset::US_ASCII | Charset::UTF_8),
+            "Unsupported output charset: %s. Only US-ASCII and UTF-8 are supported.",
+            charset.name()
+        );
         self.output_charset = Some(charset);
     }
     // port: CompilerOptions#getOutputCharset
@@ -3590,6 +3612,8 @@ impl fmt::Display for CompilerOptions {
         entries.push(format!("assumeForOfIteratorCloseIsNotNeeded={displayed}"));
         let displayed = self.assume_getters_are_pure.to_string();
         entries.push(format!("assumeGettersArePure={displayed}"));
+        let displayed = self.assume_private_reads_are_pure.to_string();
+        entries.push(format!("assumePrivateReadsArePure={displayed}"));
         let displayed = self.assume_properties_are_statically_analyzable.to_string();
         entries.push(format!(
             "assumePropertiesAreStaticallyAnalyzable={displayed}"
@@ -4513,6 +4537,7 @@ replay_compiler_options_fields!(
     output_charset: Option<Charset>,
     protect_hidden_side_effects: bool,
     assume_getters_are_pure: bool,
+    assume_private_reads_are_pure: bool,
     assume_properties_are_statically_analyzable: bool,
     assume_static_inheritance_is_not_used: bool,
     assume_for_of_iterator_close_is_not_needed: bool,

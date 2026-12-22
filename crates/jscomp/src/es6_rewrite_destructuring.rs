@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 256ac6a:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 9e36fe5:
 //   src/com/google/javascript/jscomp/Es6RewriteDestructuring.java.
 
 //! Port of `Es6RewriteDestructuring.java`.
@@ -1349,7 +1349,6 @@ impl Es6RewriteDestructuring {
         default_value: NodeId,
     ) -> NodeId {
         let undefined = self.ast_factory.create_undefined_value(compiler);
-        undefined.make_non_indexable(compiler);
         let getprop_clone = getprop.clone_tree(compiler);
         let sheq = self.ast_factory.create_sheq(compiler, getprop, undefined);
         self.ast_factory

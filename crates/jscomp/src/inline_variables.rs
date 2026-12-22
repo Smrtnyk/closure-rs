@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 256ac6a:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 9e36fe5:
 //   src/com/google/javascript/jscomp/InlineVariables.java.
 
 //! Port of `InlineVariables.java`.
@@ -260,6 +260,7 @@ const MAX_MOTION_MEMO_UNITS: usize = 6000;
 pub(crate) struct InlineVarsEnvKey {
     mode_tag: u8,
     assume_getters_are_pure: bool,
+    assume_private_reads_are_pure: bool,
     has_reg_exp_global_references: bool,
     accessor_summary: Option<Arc<AccessorSummary>>,
     has_goog_weak_usage: bool,
@@ -288,6 +289,7 @@ impl InlineVarsEnvKey {
         // reads the accessor summary (`AstAnalyzer::get_property_kind`), which changes between
         // the runs of the pass (`GatherGetterAndSetterProperties`).
         self.assume_getters_are_pure == other.assume_getters_are_pure
+            && self.assume_private_reads_are_pure == other.assume_private_reads_are_pure
             && self.has_reg_exp_global_references == other.has_reg_exp_global_references
             && (self.assume_getters_are_pure || accessor_same)
     }
@@ -415,6 +417,9 @@ impl CompilerPass for InlineVariables {
                 assume_getters_are_pure: compiler
                     .get_options_opt()
                     .is_some_and(|o| o.get_assume_getters_are_pure()),
+                assume_private_reads_are_pure: compiler
+                    .get_options_opt()
+                    .is_some_and(|o| o.get_assume_private_reads_are_pure()),
                 has_reg_exp_global_references: compiler.has_reg_exp_global_references(),
                 accessor_summary: compiler.get_accessor_summary().cloned(),
                 has_goog_weak_usage: compiler.has_seen_name(WatchedName::Goog),

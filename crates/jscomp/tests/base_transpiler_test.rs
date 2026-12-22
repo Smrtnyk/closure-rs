@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 256ac6a:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 9e36fe5:
 //   src/com/google/javascript/jscomp/transpile/BaseTranspiler.java,
 //   test/com/google/javascript/jscomp/transpile/BaseTranspilerTest.java.
 
@@ -155,6 +155,20 @@ fn test_compiler_supplier_compile_no_change() {
     assert_eq!(result.source, JsString::from("var x = 42;\n"));
     assert!(!result.transpiled);
     assert!(result.source_map.is_empty());
+}
+
+// port: BaseTranspilerTest#testCompilerSupplier_stripsTrailingCommas
+#[test]
+fn test_compiler_supplier_strips_trailing_commas() {
+    let t = set_up(MockCompilerSupplier::default());
+    let result = t
+        .compiler
+        .compile(&source_js(), &JsString::from("const f = (a,) => [1,];"));
+    assert_eq!(
+        result.source,
+        JsString::from("var f = function(a) {\n  return [1];\n};\n")
+    );
+    assert!(result.transpiled);
 }
 
 // port: BaseTranspilerTest#testCompilerSupplier_error

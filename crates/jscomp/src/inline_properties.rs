@@ -14,7 +14,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 256ac6a:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 9e36fe5:
 //   src/com/google/javascript/jscomp/InlineProperties.java,
 //   src/com/google/javascript/jscomp/NodeTraversal.java.
 
@@ -1007,7 +1007,13 @@ impl ReplaceCandidates<'_> {
 
     // port: InlineProperties.ReplaceCandidates#visit
     fn replace_if_candidate(&mut self, compiler: &mut AbstractCompiler, n: NodeId) {
-        if n.is_get_prop(compiler) && !NodeUtil::is_l_value(compiler, n) {
+        // Property reads (public and #private when assumePrivateReadsArePure is true) are assumed
+        // not to throw; see AstAnalyzer.
+        if n.is_get_prop(compiler)
+            && !NodeUtil::is_l_value(compiler, n)
+            && (compiler.get_options().get_assume_private_reads_are_pure()
+                || !n.is_private_identifier(compiler))
+        {
             let info = match self.outer.props.get(n.get_string_ref(compiler)) {
                 Some(Some(info)) => Some((info.color.clone(), info.value)),
                 _ => None,

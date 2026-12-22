@@ -5,7 +5,7 @@ the same `outcome` and `observed` (FORMAT.md "Replay"). `outcome.status = normal
 stands for **every** assertion the harness makes inside the hooked call, not only the output
 comparison. This file states that pipeline as a function of the recorded harness fields, with
 line numbers in the reference checkout the corpus was recorded from (`$REF_SRC`,
-`reference/closure-compiler-v20261214` for the default reference; docs/PORTING.md §9):
+`reference/closure-compiler-v20261216` for the default reference; docs/PORTING.md §9):
 `CTC` = `test/com/google/javascript/jscomp/CompilerTestCase.java`,
 `ITC` = `.../jscomp/integration/IntegrationTestCase.java`, `TCTC` = `.../jscomp/TypeCheckTestCase.java`,
 `NS` = `src/com/google/javascript/rhino/testing/NodeSubject.java`,
@@ -101,7 +101,7 @@ step where it acts. Values are taken after `harness.fieldsAfterGetOptions` is ap
    checking; InferConsts (`inferConsts`); GatherExternProperties
    (`gatherExternPropertiesEnabled`); then **multistageCompilation** (CTC:1197-1209: the
    whole AST goes through TypedAST serialization and deserialization into a new compiler,
-   which becomes `lastCompiler`) or **replaceTypesWithColors** (RemoveCastNodes +
+   which becomes `lastCompiler`) or **replaceTypesWithColors** (RemoveCastNodesAndTrailingCommas +
    ConvertTypesToColors); library injection from TypedASTs; ProcessClosureProvidesAndRequires
    (`rewriteClosureProvides`); transpilation to ES5 (`transpileEnabled`) else normalization
    (`normalizeEnabled`); PureFunctionIdentifier.Driver (`computeSideEffects`). On every
@@ -142,7 +142,7 @@ step where it acts. Values are taken after `harness.fieldsAfterGetOptions` is ap
       expectedSources, getOptions())` (so `fieldsAfterGetOptions` is applied again), then
       `parseInputs()`, which must not fail ("Unexpected parse error(s)"); then, in this order,
       with `hasErrors` = the expected-side compiler's error state at that moment:
-      1. RemoveCastNodes if `removeCastsExpected` (= `replaceTypesWithColors || multistageCompilation`);
+      1. RemoveCastNodesAndTrailingCommas if `removeCastsExpected` (= `replaceTypesWithColors || multistageCompilation`);
       2. GatherModuleMetadata(processCommonJs=false, BROWSER) then ProcessClosurePrimitives, if
          `closurePassForExpected` (= `closurePassEnabled && closurePassEnabledForExpected`) and not `hasErrors`;
       3. ClosureRewriteModule(null, null) then ScopedAliases, if `closureRewriteModuleForExpected` (= `rewriteClosureCode`);

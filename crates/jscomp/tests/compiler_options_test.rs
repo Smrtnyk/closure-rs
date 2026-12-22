@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 256ac6a:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 9e36fe5:
 //   test/com/google/javascript/jscomp/CompilerOptionsTest.java.
 
 use closure_jscomp::abstract_compiler::AbstractCompiler;
@@ -381,6 +381,7 @@ fn test_to_string_deterministic_format() {
     let expected = concat!(
         "CompilerOptions{aliasStringsMode=NONE, ambiguateProperties=false, angularPass=false,",
         " assumeForOfIteratorCloseIsNotNeeded=false, assumeGettersArePure=true,",
+        " assumePrivateReadsArePure=true,",
         " assumePropertiesAreStaticallyAnalyzable=true, assumeStrictThis=false,",
         " browserResolverPrefixReplacements={}, checkDeterminism=false,",
         " checkSuspiciousCode=false, checkSymbols=false, checkTypes=false, checksOnly=false,",
@@ -536,4 +537,28 @@ fn test_default_name_generator_with_polymer_reserved_naming_chars() {
     }
     let zz_pos = generated.iter().position(|s| s == "zZ").unwrap();
     assert_eq!(generated[zz_pos + 1], "a0");
+}
+
+// port: CompilerOptionsTest#testSetOutputCharset. (Java's null charset is outside the setter's
+// type here.)
+#[test]
+fn test_set_output_charset() {
+    use closure_rhino::java_lang::charset::Charset;
+
+    for charset in [Charset::US_ASCII, Charset::UTF_8] {
+        let mut options = CompilerOptions::new();
+        options.set_output_charset(charset);
+        assert_eq!(options.get_output_charset(), Some(charset));
+    }
+    for charset in [Charset::ISO_8859_1, Charset::UTF_16] {
+        let error = std::panic::catch_unwind(|| {
+            CompilerOptions::new().set_output_charset(charset);
+        })
+        .unwrap_err();
+        let message = error.downcast_ref::<String>().unwrap();
+        assert!(
+            message.contains("Only US-ASCII and UTF-8 are supported."),
+            "{message}"
+        );
+    }
 }

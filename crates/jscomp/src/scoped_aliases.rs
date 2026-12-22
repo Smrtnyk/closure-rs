@@ -14,7 +14,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 256ac6a:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 9e36fe5:
 //   src/com/google/javascript/jscomp/NodeTraversal.java,
 //   src/com/google/javascript/jscomp/ScopedAliases.java.
 
@@ -409,7 +409,9 @@ impl AliasUsage {
         // Given that replacement is GETPROP node, prefix is first child. It's also possible that
         // replacement is single-part namespace. Like goog.provide('Foo') in that case replacement
         // won't have children.
-        if replacement.has_children(compiler) {
+        if replacement.has_children(compiler)
+            && compiler.get_options().preserves_detailed_source_info()
+        {
             replacement
                 .get_first_child(compiler)
                 .unwrap()

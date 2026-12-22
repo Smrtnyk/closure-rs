@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 256ac6a:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 9e36fe5:
 //   src/com/google/javascript/jscomp/PeepholeReplaceKnownMethods.java.
 
 //! Port of `PeepholeReplaceKnownMethods.java`.
@@ -25,6 +25,7 @@ use crate::{
     abstract_peephole_optimization::{
         AbstractPeepholeOptimization, AbstractPeepholeOptimizationFields,
     },
+    code_consumer::format_number,
     inline_cost_estimator::InlineCostEstimator,
     node_util::NodeUtil,
 };
@@ -121,7 +122,7 @@ impl PeepholeReplaceKnownMethods {
                     let receiver = call_target.get_first_child(compiler).unwrap();
                     let qualified_name = if receiver.is_name(compiler) {
                         let name = receiver.get_string_ref(compiler);
-                        ["Array", "Math", "Number"]
+                        ["Array", "Math", "Number", "String"]
                             .into_iter()
                             .find(|&known| name == known)
                     } else {
@@ -154,6 +155,13 @@ impl PeepholeReplaceKnownMethods {
                                 call_target,
                             );
                         }
+                        "String" => {
+                            return self.try_fold_string_from_char_code(
+                                compiler,
+                                subtree,
+                                call_target,
+                            );
+                        }
                         _ => {}
                     }
                 }
@@ -164,6 +172,48 @@ impl PeepholeReplaceKnownMethods {
         }
 
         subtree
+    }
+
+    // port: PeepholeReplaceKnownMethods#tryFoldStringFromCharCode
+    fn try_fold_string_from_char_code(
+        &self,
+        compiler: &mut AbstractCompiler,
+        subtree: NodeId,
+        call_target: NodeId,
+    ) -> NodeId {
+        if call_target.get_string_ref(compiler) != "fromCharCode" {
+            return subtree;
+        }
+
+        // InlineCostEstimator assumes shortened identifiers, so count the full call separately.
+        let mut call_size = "String.fromCharCode()".len();
+        let mut result: Vec<u16> = Vec::new();
+        let mut next = call_target.get_next(compiler);
+        while let Some(arg) = next {
+            if !NodeUtil::is_numeric_literal(compiler, Some(arg)) {
+                return subtree;
+            }
+            let value = NodeUtil::get_numeric_literal_value(compiler, Some(arg));
+            // Narrowing the ToInt32 result to char keeps the low 16 bits, as required by ToUint16.
+            result.push(JSCompDoubles::ecmascript_to_int32(value) as u16);
+            call_size += format_number(value.abs()).len();
+            if !arg.is_number(compiler) {
+                call_size += 1; // Unary sign.
+            }
+            next = arg.get_next(compiler);
+            if next.is_some() {
+                call_size += 1; // Comma.
+            }
+        }
+
+        let replacement =
+            IR::string(compiler, JsString::from_units(result)).srcref(compiler, subtree);
+        if InlineCostEstimator::get_cost(compiler, replacement) as usize > call_size {
+            return subtree;
+        }
+        subtree.replace_with(compiler, replacement);
+        self.report_change_to_enclosing_scope(compiler, replacement);
+        replacement
     }
 
     /// Tries to evaluate a method on the Array object

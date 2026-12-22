@@ -14,7 +14,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 256ac6a:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 9e36fe5:
 //   src/com/google/javascript/jscomp/Es6RewriteModules.java,
 //   src/com/google/javascript/jscomp/NodeTraversal.java.
 
@@ -500,7 +500,12 @@ impl Es6RewriteModules {
         let first = module_var.get_first_child(t).unwrap();
         let module_is_goog = module_name == "goog";
         first.set_string(t, module_name);
-        module_var.make_non_indexable_recursive(t);
+        if t.get_compiler()
+            .get_options()
+            .preserves_detailed_source_info()
+        {
+            module_var.make_non_indexable_recursive(t);
+        }
         self.declare_global_variable(first, t);
 
         // rewriteRequires is here (rather than being part of the main visit() method, because we

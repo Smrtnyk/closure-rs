@@ -1,0 +1,27 @@
+{
+ "v": 1,
+ "class": "com.google.javascript.jscomp.RemoveCastNodesAndTrailingCommasTest",
+ "methods": [
+  {
+   "method": "preservesCastsWhenRemoveCastsIsFalse",
+   "status": "rust_unit_test",
+   "reason": "after the hooked call, a NodeTraversal over getLastCompiler().getJsRoot() asserts that a CAST node is left and that no node has a trailing comma; Node.hasTrailingComma() is a flag of the Java Node objects that the output comparison ignores (Node.isEquivalentTo does not compare it). The record has no postCall.pass key; its postCall.compiler keys are accessorSummary and allowableFeatures, which hold no AST nodes",
+   "fragment": "corpus/unit/rust_unit_tests/RemoveCastNodesAndTrailingCommasTest.md",
+   "category": "node-identity"
+  },
+  {
+   "method": "preservesTrailingCommasWhenRemoveTrailingCommasIsFalse",
+   "status": "rust_unit_test",
+   "reason": "after the hooked call, a NodeTraversal over getLastCompiler().getJsRoot() asserts that no CAST node is left and that a node still has its trailing comma; Node.hasTrailingComma() is a flag of the Java Node objects that the output comparison ignores (Node.isEquivalentTo does not compare it). The record has no postCall.pass key; its postCall.compiler keys are accessorSummary and allowableFeatures, which hold no AST nodes",
+   "fragment": "corpus/unit/rust_unit_tests/RemoveCastNodesAndTrailingCommasTest.md",
+   "category": "node-identity"
+  },
+  {
+   "method": "stripsTrailingCommasByDefault",
+   "status": "rust_unit_test",
+   "reason": "after the hooked call, a NodeTraversal over getLastCompiler().getJsRoot() asserts that no node has a trailing comma; Node.hasTrailingComma() is a flag of the Java Node objects that the output comparison ignores (Node.isEquivalentTo does not compare it). The record has no postCall.pass key; its postCall.compiler keys are accessorSummary and allowableFeatures, which hold no AST nodes",
+   "fragment": "corpus/unit/rust_unit_tests/RemoveCastNodesAndTrailingCommasTest.md",
+   "category": "node-identity"
+  }
+ ]
+}

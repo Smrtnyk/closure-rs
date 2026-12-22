@@ -5,7 +5,7 @@ The recorder's `comparison.normalizeExpected` is `normalizeEnabled || normalizeE
 (oracle/patches/0002-recording-hooks.patch), which is NOT the condition under which Java normalizes
 the expected AST. Java's parseExpectedJs (CompilerTestCase.java:1599-1646, pinned bb8c8e7) applies,
 in this order, on a fresh compiler initialised with defaultExternsInputs and getOptions():
-  1. RemoveCastNodes                      if replaceTypesWithColors || multistageCompilation
+  1. RemoveCastNodesAndTrailingCommas     if replaceTypesWithColors || multistageCompilation
   2. GatherModuleMetadata(BROWSER) then ProcessClosurePrimitives
                                           if closurePassEnabled && closurePassEnabledForExpected && !hasErrors
   3. ClosureRewriteModule then ScopedAliases   if rewriteClosureCode

@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 256ac6a:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 9e36fe5:
 //   src/com/google/javascript/jscomp/CheckConformance.java,
 //   src/com/google/javascript/jscomp/ConformanceRules.java.
 
@@ -137,7 +137,12 @@ impl Precondition {
                 }
             }
             Precondition::BannedNameIsCandidateNode => match n.get_token(t) {
-                Token::GETPROP => n.get_first_child(t).unwrap().is_qualified_name(t),
+                Token::GETPROP | Token::OPTCHAIN_GETPROP => {
+                    conformance_rules::ConformanceUtil::is_normal_or_opt_chain_qualified_name(
+                        t,
+                        n.get_first_child(t).unwrap(),
+                    )
+                }
                 Token::NAME => !n.get_string_ref(t).is_empty(),
                 _ => false,
             },

@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 256ac6a:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 9e36fe5:
 //   src/com/google/javascript/jscomp/ProcessClosureProvidesAndRequires.java.
 
 #![allow(clippy::collapsible_match, clippy::collapsible_if)] // Keep Java's nested if statements.
@@ -1135,13 +1135,6 @@ impl ProvidedName {
         }
         check_state!(is_namespace_placeholder(compiler, decl));
         self.set_source_info(compiler, decl);
-        // This function introduces artifical nodes and we don't need them for indexing.
-        // Marking all but the last one as non-indexable. So if this function adds:
-        // foo.bar.baz = {};
-        // then we mark foo and bar as non-indexable.
-        lhs.get_first_child(compiler)
-            .unwrap()
-            .make_non_indexable_recursive(compiler);
         decl
     }
 

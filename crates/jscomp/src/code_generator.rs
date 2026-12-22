@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 256ac6a:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 9e36fe5:
 //   src/com/google/javascript/jscomp/CodeGenerator.java.
 
 #![allow(
@@ -33,7 +33,7 @@ use crate::{
     js_doc_info_printer::JSDocInfoPrinter, node_util::NodeUtil,
     output_charset_encoder::OutputCharsetEncoder,
 };
-use closure_parsing::parser::feature_set::{Feature, FeatureSet};
+use closure_parsing::parser::feature_set::Feature;
 use closure_rhino::{
     check_state,
     js_identifier::JSIdentifier,
@@ -93,7 +93,7 @@ pub struct CodeGenerator<'a, C: CodeConsumer + ?Sized = dyn CodeConsumer + 'a> {
     trusted_strings: bool,
     quote_keyword_properties: bool,
     use_original_name: bool,
-    output_feature_set: FeatureSet,
+    allow_unescaped_line_or_paragraph_separators: bool,
     js_doc_info_printer: JSDocInfoPrinter,
     /// Rust-only (performance divergence): reusable buffer for `add_js_string` so emitting string
     /// literals does not allocate a temporary `JsString` per literal.
@@ -268,7 +268,7 @@ impl<'a, C: CodeConsumer + ?Sized> CodeGenerator<'a, C> {
             gents_mode: false,
             quote_keyword_properties: false,
             use_original_name: false,
-            output_feature_set: FeatureSet::BARE_MINIMUM,
+            allow_unescaped_line_or_paragraph_separators: false,
             js_doc_info_printer: JSDocInfoPrinter::new(false),
             scratch_u16: Vec::new(),
         }
@@ -287,7 +287,9 @@ impl<'a, C: CodeConsumer + ?Sized> CodeGenerator<'a, C> {
             gents_mode: options.get_gents_mode(),
             quote_keyword_properties: options.should_quote_keyword_properties(),
             use_original_name,
-            output_feature_set: options.get_output_feature_set(),
+            allow_unescaped_line_or_paragraph_separators: options
+                .get_output_feature_set()
+                .has(Feature::UNESCAPED_UNICODE_LINE_OR_PARAGRAPH_SEP),
             js_doc_info_printer: JSDocInfoPrinter::new(use_original_name),
             scratch_u16: Vec::new(),
         }
@@ -1839,8 +1841,10 @@ pub trait CodeGeneration<'a, C: CodeConsumer + ?Sized + 'a = dyn CodeConsumer + 
                         );
                         self.add_node(ast, c);
                     }
-                    if (first.is_some() && node.has_trailing_comma(ast)) {
-                        self.code_generator_mut().cc.optional_list_separator();
+                    if first.is_some() {
+                        self.code_generator_mut()
+                            .cc
+                            .optional_list_separator(ast, node);
                     }
                     self.add_ascii("}");
                     if (needs_parens) {
@@ -2656,14 +2660,11 @@ pub trait CodeGeneration<'a, C: CodeConsumer + ?Sized + 'a = dyn CodeConsumer + 
             }
             n = cur.get_next(ast);
         }
-        if is_array_or_function_argument
-            && first_in_list
-                .unwrap()
-                .get_parent(ast)
-                .unwrap()
-                .has_trailing_comma(ast)
-        {
-            self.code_generator_mut().cc.optional_list_separator();
+        if is_array_or_function_argument {
+            let list_node = first_in_list.unwrap().get_parent(ast).unwrap();
+            self.code_generator_mut()
+                .cc
+                .optional_list_separator(ast, list_node);
         }
     }
 
@@ -2741,13 +2742,11 @@ pub trait CodeGeneration<'a, C: CodeConsumer + ?Sized + 'a = dyn CodeConsumer + 
         }
         if last_was_empty {
             self.code_generator_mut().cc.list_separator();
-        } else if first_in_list
-            .unwrap()
-            .get_parent(ast)
-            .unwrap()
-            .has_trailing_comma(ast)
-        {
-            self.code_generator_mut().cc.optional_list_separator();
+        } else {
+            let list_node = first_in_list.unwrap().get_parent(ast).unwrap();
+            self.code_generator_mut()
+                .cc
+                .optional_list_separator(ast, list_node);
         }
     }
 
@@ -2829,7 +2828,7 @@ pub trait CodeGeneration<'a, C: CodeConsumer + ?Sized + 'a = dyn CodeConsumer + 
             s,
             cg.prefer_single_quotes,
             cg.trusted_strings,
-            cg.output_feature_set,
+            cg.allow_unescaped_line_or_paragraph_separators,
             cg.output_charset_encoder.as_ref(),
             &mut cg.scratch_u16,
         );
@@ -2844,7 +2843,7 @@ pub trait CodeGeneration<'a, C: CodeConsumer + ?Sized + 'a = dyn CodeConsumer + 
             s,
             cg.prefer_single_quotes,
             cg.trusted_strings,
-            cg.output_feature_set,
+            cg.allow_unescaped_line_or_paragraph_separators,
             cg.output_charset_encoder.as_ref(),
             &mut out,
         );
@@ -2908,7 +2907,7 @@ pub trait CodeGeneration<'a, C: CodeConsumer + ?Sized + 'a = dyn CodeConsumer + 
             dollar_escape,
             is_regexp,
             cg.trusted_strings,
-            cg.output_feature_set,
+            cg.allow_unescaped_line_or_paragraph_separators,
             cg.output_charset_encoder.as_ref(),
             sb,
         );
@@ -3092,7 +3091,7 @@ fn js_string_into(
     s: &JsString,
     prefer_single_quotes: bool,
     trusted_strings: bool,
-    output_feature_set: FeatureSet,
+    allow_unescaped_line_or_paragraph_separators: bool,
     output_charset_encoder: Option<&OutputCharsetEncoder>,
     out: &mut Vec<u16>,
 ) {
@@ -3140,7 +3139,7 @@ fn js_string_into(
             "$",
             false,
             trusted_strings,
-            output_feature_set,
+            allow_unescaped_line_or_paragraph_separators,
             output_charset_encoder,
             out,
         );
@@ -3157,7 +3156,7 @@ fn str_escape_into_raw(
     dollar_escape: &str,
     is_regexp: bool,
     trusted_strings: bool,
-    output_feature_set: FeatureSet,
+    allow_unescaped_line_or_paragraph_separators: bool,
     output_charset_encoder: Option<&OutputCharsetEncoder>,
     sb: &mut Vec<u16>,
 ) {
@@ -3210,17 +3209,21 @@ fn str_escape_into_raw(
             AMPERSAND => append_escaped_amp_raw(sb, is_regexp, trusted_strings),
             GREATER_THAN => append_escaped_gt_raw(sb, s, i, is_regexp, trusted_strings),
             LESS_THAN => append_escaped_lt_raw(sb, s, i, is_regexp, trusted_strings),
-            _ => {
+            0x2028 | 0x2029 => {
                 // In 2019 these characters (line and paragraph separators) are valid in strings but
                 // not regular expressions.
                 // https://github.com/tc39/proposal-json-superset
-                if (is_regexp
-                    || !output_feature_set
-                        .contains(Feature::UNESCAPED_UNICODE_LINE_OR_PARAGRAPH_SEP))
-                    && (c == 0x2028 || c == 0x2029)
+                if !is_regexp
+                    && allow_unescaped_line_or_paragraph_separators
+                    && output_charset_encoder.is_some_and(|encoder| encoder.can_encode(c))
                 {
+                    sb.push(c);
+                } else {
                     sb.extend(if c == 0x2028 { "\\u2028" } else { "\\u2029" }.encode_utf16());
-                } else if output_charset_encoder.is_some_and(|encoder| encoder.can_encode(c))
+                }
+            }
+            _ => {
+                if output_charset_encoder.is_some_and(|encoder| encoder.can_encode(c))
                     || (c > 0x1f && c < 0x7f)
                 {
                     // If we're given an outputCharsetEncoder, then check if the character can be

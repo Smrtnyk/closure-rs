@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 256ac6a:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 9e36fe5:
 //   src/com/google/javascript/jscomp/Es6RewriteClass.java.
 
 //! Port of `Es6RewriteClass.java`: converts ES6 classes to valid ES5 or ES3 code.
@@ -629,7 +629,6 @@ impl Es6RewriteClass {
             metadata.class_prototype_node().clone_tree(compiler)
         };
 
-        context.make_non_indexable_recursive(compiler);
         if member.is_computed_prop(compiler) {
             let key = member.remove_first_child(compiler).unwrap();
             self.ast_factory

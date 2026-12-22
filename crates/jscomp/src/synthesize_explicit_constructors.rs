@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 256ac6a:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 9e36fe5:
 //   src/com/google/javascript/jscomp/SynthesizeExplicitConstructors.java.
 
 //! Port of `SynthesizeExplicitConstructors.java`.
@@ -120,7 +120,6 @@ impl SynthesizeExplicitConstructors {
             );
         }
         member_def.srcref_tree_if_missing(t, class_node);
-        member_def.make_non_indexable_recursive(t);
         class_members.add_child_to_front(t, member_def);
         let script = t.get_current_script().unwrap();
         NodeUtil::add_feature_to_script(t.get_compiler(), script, Feature::MEMBER_DECLARATIONS);

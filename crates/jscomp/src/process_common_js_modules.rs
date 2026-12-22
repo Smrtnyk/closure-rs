@@ -14,7 +14,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 256ac6a:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 9e36fe5:
 //   src/com/google/javascript/jscomp/NodeTraversal.java,
 //   src/com/google/javascript/jscomp/NodeUtil.java,
 //   src/com/google/javascript/jscomp/ProcessCommonJSModules.java.
@@ -1468,7 +1468,9 @@ impl FindImportsAndExports {
         let init_module = IR::var_with_value(compiler, name, objectlit);
         let init_module_name = init_module.get_first_child(compiler).unwrap();
         init_module_name.put_boolean_prop(compiler, Prop::MODULE_EXPORT, true);
-        init_module_name.make_non_indexable(compiler);
+        if compiler.get_options().preserves_detailed_source_info() {
+            init_module_name.make_non_indexable(compiler);
+        }
         init_module.set_jsdoc_info(compiler, const_jsdoc());
         if direct_assignments == 0 || (!self.exports.is_empty() && !self.module_exports.is_empty())
         {

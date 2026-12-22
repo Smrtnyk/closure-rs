@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 256ac6a:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 9e36fe5:
 //   src/com/google/javascript/jscomp/CodeConsumer.java.
 
 #![allow(clippy::if_same_then_else)] // Retain Java token-boundary branches.
@@ -470,7 +470,7 @@ pub trait CodeConsumer {
     }
     // port: CodeConsumer#optionalListSeparator
     #[inline]
-    fn optional_list_separator(&mut self) {}
+    fn optional_list_separator(&mut self, _ast: &Ast, _list_node: NodeId) {}
     /// Indicates the end of a statement and a ';' may need to be added. But we don't add it now, in
     /// case we're at the end of a block (in which case we don't have to add the ';'). See
     /// maybeEndStatement()

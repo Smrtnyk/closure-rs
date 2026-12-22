@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 256ac6a:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 9e36fe5:
 //   src/com/google/javascript/jscomp/ijs/ProcessConstJsdocCallback.java.
 
 #![allow(clippy::collapsible_match, clippy::needless_return)] // Retain the Java switches and statement order.
@@ -47,10 +47,6 @@ use std::sync::LazyLock;
 static GOOG_DEFINE: LazyLock<QualifiedName> = LazyLock::new(|| QualifiedName::of("goog.define"));
 // port: ProcessConstJsdocCallback#GOOG_PROVIDE
 static GOOG_PROVIDE: LazyLock<QualifiedName> = LazyLock::new(|| QualifiedName::of("goog.provide"));
-// port: ProcessConstJsdocCallback#GOOG_REQUIRE
-static GOOG_REQUIRE: LazyLock<QualifiedName> = LazyLock::new(|| QualifiedName::of("goog.require"));
-// port: ProcessConstJsdocCallback#CJS_REQUIRE
-static CJS_REQUIRE: LazyLock<QualifiedName> = LazyLock::new(|| QualifiedName::of("require"));
 
 pub trait ProcessConstJsdocCallback {
     /// Java's `private final FileInfo currentFile` field.
@@ -90,10 +86,6 @@ pub trait ProcessConstJsdocCallback {
                         if GOOG_PROVIDE.matches(t, callee) {
                             let provided = expr.get_last_child(t).unwrap().get_string(t);
                             self.current_file().mark_provided(Some(provided));
-                        } else if GOOG_REQUIRE.matches(t, callee) || CJS_REQUIRE.matches(t, callee)
-                        {
-                            let imported = expr.get_last_child(t).unwrap().get_string(t);
-                            self.current_file().record_import(imported);
                         } else if GOOG_DEFINE.matches(t, callee) {
                             self.current_file().record_define(t, expr);
                         }

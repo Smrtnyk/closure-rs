@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 256ac6a:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 9e36fe5:
 //   src/com/google/javascript/jscomp/LateEs6ToEs3Converter.java.
 
 //! Port of `LateEs6ToEs3Converter.java`.
@@ -26,12 +26,14 @@ use crate::{
     node_traversal::{Callback, NodeTraversal},
     node_util::NodeUtil,
     report_untranspilable_features,
+    transpilation_namespace::TranspilationNamespace,
     transpilation_passes::TranspilationPasses,
 };
 use closure_parsing::parser::feature_set::{Feature, FeatureSet};
 use closure_rhino::{
     check_argument, check_not_null, check_state,
     ir::IR,
+    js_string::JsString,
     jscomp_colors::standard_colors,
     node::{Ast, NodeId, Prop},
     qualified_name::QualifiedName,
@@ -58,6 +60,7 @@ const FRESH_COMP_PROP_VAR: &str = "$jscomp$compprop";
 /// Object.defineProperties.
 pub struct LateEs6ToEs3Converter {
     ast_factory: AstFactory,
+    namespace: TranspilationNamespace,
     template_literal_converter: Es6TemplateLiterals,
     // We want to insert the call to `var tagFnFirstArg = $jscomp.createTemplateTagFirstArg...`
     // just before this node. For the first script, this node is right after the runtime injected
@@ -67,11 +70,18 @@ pub struct LateEs6ToEs3Converter {
     template_lit_insertion_point: Option<NodeId>,
 }
 
+// port: LateEs6ToEs3Converter.LoweredProp
+struct LoweredProp {
+    propdef: NodeId,
+    needs_create_data_property: bool,
+}
+
 impl LateEs6ToEs3Converter {
     // port: LateEs6ToEs3Converter#LateEs6ToEs3Converter
     pub fn new(compiler: &mut AbstractCompiler) -> Self {
         Self {
             ast_factory: compiler.create_ast_factory(),
+            namespace: TranspilationNamespace::for_es2015_pass(compiler),
             template_literal_converter: Es6TemplateLiterals::new(compiler),
             template_lit_insertion_point: None,
         }
@@ -122,6 +132,38 @@ impl LateEs6ToEs3Converter {
         }
     }
 
+    // port: LateEs6ToEs3Converter#needsCreateDataProperty
+    fn needs_create_data_property(
+        ast: &Ast,
+        computed_prop: NodeId,
+        saw_proto_key: bool,
+        accessor_names: &[JsString],
+    ) -> bool {
+        if saw_proto_key {
+            return true;
+        }
+        let key_expr = computed_prop.get_first_child(ast).unwrap();
+        match Self::get_static_literal_property_key(ast, key_expr) {
+            None => true,
+            Some(static_key) => static_key == "__proto__" || accessor_names.contains(&static_key),
+        }
+    }
+
+    /// Returns the statically known property key string if `key_expr` is a side-effect-free
+    /// compile-time primitive literal, or `None` otherwise.
+    // port: LateEs6ToEs3Converter#getStaticLiteralPropertyKey
+    fn get_static_literal_property_key(ast: &Ast, key_expr: NodeId) -> Option<JsString> {
+        match key_expr.get_token(ast) {
+            Token::STRINGLIT => Some(key_expr.get_string(ast)),
+            Token::NUMBER => NodeUtil::get_string_value(ast, key_expr),
+            Token::BIGINT => Some(key_expr.get_big_int(ast).to_string().into()),
+            Token::TRUE => Some("true".into()),
+            Token::FALSE => Some("false".into()),
+            Token::NULL => Some("null".into()),
+            _ => None,
+        }
+    }
+
     /// Transpiles an object node with computed property, and add type information to the new
     /// nodes if this pass ran after type checking. For example,
     ///
@@ -129,8 +171,12 @@ impl LateEs6ToEs3Converter {
     /// var obj = {a: 1, [i++]: 2}
     /// is transpiled to
     /// var $jscomp$compprop0 = {};
-    /// var obj = ($jscomp$compprop0.a = 1, ($jscomp$compprop0[i++] = 2, $jscomp$compprop0));
+    /// var obj = ($jscomp$compprop0.a = 1,
+    ///     ((0, $jscomp.createDataProperty)($jscomp$compprop0, i++, 2), $jscomp$compprop0));
     /// ```
+    ///
+    /// Provably non-`__proto__` literal keys (with no colliding own accessor on the literal and
+    /// no prior `__proto__` property) take the plain `obj[key] = value` fast path.
     ///
     /// Note that when adding type information to the nodes, the NAME node $jscomp$compprop0 would
     /// always be assigned the type of the entire object (in the above example {a: number}). This
@@ -139,28 +185,47 @@ impl LateEs6ToEs3Converter {
     // port: LateEs6ToEs3Converter#visitObjectWithComputedProperty
     fn visit_object_with_computed_property(&self, t: &mut NodeTraversal<'_>, obj: NodeId) {
         check_argument!(obj.is_object_lit(t));
-        let mut props: Vec<NodeId> = Vec::new();
-        let mut curr_element = obj.get_first_child(t);
-        let object_type = AstFactory::type_node(obj);
-
-        while let Some(curr) = curr_element {
-            if curr.get_boolean_prop(t, Prop::COMPUTED_PROP_GETTER)
-                || curr.get_boolean_prop(t, Prop::COMPUTED_PROP_SETTER)
+        // Java's LinkedHashSet; object literals hold few accessors and only membership is asked.
+        let mut accessor_names: Vec<JsString> = Vec::new();
+        let mut child = obj.get_first_child(t);
+        while let Some(c) = child {
+            if c.get_boolean_prop(t, Prop::COMPUTED_PROP_GETTER)
+                || c.get_boolean_prop(t, Prop::COMPUTED_PROP_SETTER)
             {
                 let error = JSError::make(
                     t,
-                    curr,
+                    c,
                     &report_untranspilable_features::UNTRANSPILABLE_FEATURE_PRESENT,
                     &["computed getter/setter in an object literal", "ES2015", ""],
                 );
                 t.get_compiler().report(error);
                 return;
-            } else if curr.is_getter_def(t) || curr.is_setter_def(t) {
+            } else if c.is_getter_def(t) || c.is_setter_def(t) {
+                accessor_names.push(c.get_string(t));
+            }
+            child = c.get_next(t);
+        }
+
+        let mut props: Vec<LoweredProp> = Vec::new();
+        let mut curr_element = obj.get_first_child(t);
+        let object_type = AstFactory::type_node(obj);
+        let mut saw_proto_key = false;
+
+        while let Some(curr) = curr_element {
+            if curr.is_getter_def(t) || curr.is_setter_def(t) {
                 curr_element = curr.get_next(t);
             } else {
                 let next_node = curr.get_next(t);
+                let needs_helper = curr.is_computed_prop(t)
+                    && Self::needs_create_data_property(t, curr, saw_proto_key, &accessor_names);
+                if curr.is_string_key(t) && curr.get_string_ref(t) == "__proto__" {
+                    saw_proto_key = true;
+                }
                 curr.detach(t);
-                props.push(curr);
+                props.push(LoweredProp {
+                    propdef: curr,
+                    needs_create_data_property: needs_helper,
+                });
                 curr_element = next_node;
             }
         }
@@ -175,14 +240,30 @@ impl LateEs6ToEs3Converter {
         props.reverse();
         let af = &self.ast_factory;
         let mut result = af.create_name(t.get_compiler(), obj_name.as_str(), object_type.clone());
-        for propdef in props {
+        for lowered_prop in props {
+            let propdef = lowered_prop.propdef;
             if propdef.is_computed_prop(t) {
                 let property_expression = check_not_null!(propdef.remove_first_child(t));
                 let value = check_not_null!(propdef.remove_first_child(t));
                 let name = af.create_name(t.get_compiler(), obj_name.as_str(), object_type.clone());
-                let get_elem = af.create_get_elem(t.get_compiler(), name, property_expression);
-                let assign = af.create_assign(t.get_compiler(), get_elem, value);
-                result = af.create_comma(t.get_compiler(), assign, result);
+                let definition = if lowered_prop.needs_create_data_property {
+                    // A computed property is an own data property even when the key is `__proto__`
+                    // or names an accessor, so it cannot be lowered to `obj[key] = value`: that
+                    // assignment would invoke the inherited `__proto__` setter or an accessor on
+                    // the object/prototype.
+                    af.create_jscomp_create_data_property_call(
+                        t.get_compiler(),
+                        &self.namespace,
+                        object_type.clone(),
+                        name,
+                        property_expression,
+                        value,
+                    )
+                } else {
+                    let get_elem = af.create_get_elem(t.get_compiler(), name, property_expression);
+                    af.create_assign(t.get_compiler(), get_elem, value)
+                };
+                result = af.create_comma(t.get_compiler(), definition, result);
             } else {
                 let val = check_not_null!(propdef.remove_first_child(t));
                 let is_quoted_access = propdef.is_quoted_string_key(t);

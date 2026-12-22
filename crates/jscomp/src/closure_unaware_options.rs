@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 256ac6a:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 9e36fe5:
 //   src/com/google/javascript/jscomp/ClosureUnawareOptions.java.
 
 //! Port of `ClosureUnawareOptions.java`.
@@ -122,6 +122,7 @@ impl<'a> ClosureUnawareOptions<'a> {
 
         shadow_options.set_assume_for_of_iterator_close_is_not_needed(false);
         shadow_options.set_assume_getters_are_pure(false);
+        shadow_options.set_assume_private_reads_are_pure(false);
         shadow_options.set_assume_properties_are_statically_analyzable(false);
         shadow_options.set_assume_static_inheritance_is_not_used(false);
         shadow_options.set_assume_strict_this(false);

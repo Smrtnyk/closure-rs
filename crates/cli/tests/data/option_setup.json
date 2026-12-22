@@ -14501,7 +14501,7 @@
         "rewritePolyfills": true,
         "trustedStrings": true,
         "applyInputSourceMaps": true,
-        "outputCharset": "ISO-8859-1",
+        "outputCharset": "US-ASCII",
         "protectHiddenSideEffects": true,
         "isStrictModeInput": true,
         "allowDynamicImport": true,

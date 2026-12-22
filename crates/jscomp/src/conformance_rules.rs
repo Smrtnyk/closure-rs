@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 256ac6a:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 9e36fe5:
 //   src/com/google/javascript/jscomp/CheckConformance.java,
 //   src/com/google/javascript/jscomp/ConformanceRules.java.
 
@@ -54,7 +54,6 @@ use closure_rhino::{
     jscomp_base::LinkedIdentityHashSet,
     jsdoc_info::JSDocInfo,
     node::{Ast, NodeId, Prop},
-    qualified_name::QualifiedName,
     token::Token,
 };
 use std::collections::VecDeque;
@@ -815,7 +814,70 @@ impl ConformanceUtil {
     // port: ConformanceRules.ConformanceUtil#isCallTarget
     pub(crate) fn is_call_target(ast: &Ast, n: NodeId) -> bool {
         let parent = n.get_parent(ast).unwrap();
-        (parent.is_call(ast) || parent.is_new(ast)) && parent.get_first_child(ast) == Some(n)
+        (NodeUtil::is_normal_or_opt_chain_call(ast, parent) || parent.is_new(ast))
+            && parent.get_first_child(ast) == Some(n)
+    }
+
+    /// Gets the root node of a normal or optional-chain qualified name (e.g. `a` for `a?.b.c` or
+    /// `(a?.b).c`). Must end at `NAME`, `THIS`, or `SUPER`.
+    // port: ConformanceRules.ConformanceUtil#getRootOfNormalOrOptChainQualifiedName
+    pub(crate) fn get_root_of_normal_or_opt_chain_qualified_name(
+        ast: &Ast,
+        q_name: NodeId,
+    ) -> NodeId {
+        let mut current = q_name;
+        loop {
+            if current.is_name(ast) || current.is_this(ast) || current.is_super(ast) {
+                return current;
+            }
+            check_state!(
+                NodeUtil::is_normal_or_opt_chain_get_prop(ast, current),
+                "Not a getprop node: (%s)",
+                current.to_string(ast)
+            );
+            current = current.get_first_child(ast).unwrap();
+        }
+    }
+
+    /// Whether `n` would be a qualified name with any optional chaining removed, e.g. `a?.b.c` or
+    /// `(a?.b).c`.
+    // port: ConformanceRules.ConformanceUtil#isNormalOrOptChainQualifiedName
+    pub(crate) fn is_normal_or_opt_chain_qualified_name(ast: &Ast, mut n: NodeId) -> bool {
+        while NodeUtil::is_normal_or_opt_chain_get_prop(ast, n) {
+            n = n.get_first_child(ast).unwrap();
+        }
+        n.is_qualified_name(ast)
+    }
+
+    /// Returns whether `n` matches qualified name `qname`, looking through any optional chaining
+    /// (e.g. `a?.b.c` or `(a?.b).c` matches `a.b.c`).
+    // port: ConformanceRules.ConformanceUtil#matchesQualifiedName
+    pub(crate) fn matches_qualified_name(ast: &Ast, mut n: NodeId, mut qname: NodeId) -> bool {
+        while qname.is_get_prop(ast) {
+            if !NodeUtil::is_normal_or_opt_chain_get_prop(ast, n)
+                || n.get_string_ref(ast) != qname.get_string_ref(ast)
+            {
+                return false;
+            }
+            n = n.get_first_child(ast).unwrap();
+            qname = qname.get_first_child(ast).unwrap();
+        }
+        n.matches_qualified_name_node(ast, qname)
+    }
+
+    /// Rust-only shape of the above for the constants `GOOG_DOM` and `GOOG_DOM_TAGNAME`, which are
+    /// nodes in Java: `components` are the parts of the name, the root first.
+    fn matches_components(ast: &Ast, mut n: NodeId, components: &[&str]) -> bool {
+        let (root, properties) = components.split_first().unwrap();
+        for property in properties.iter().rev() {
+            if !NodeUtil::is_normal_or_opt_chain_get_prop(ast, n)
+                || n.get_string_ref(ast) != *property
+            {
+                return false;
+            }
+            n = n.get_first_child(ast).unwrap();
+        }
+        n.is_name(ast) && n.get_string_ref(ast) == *root
     }
 
     // port: ConformanceRules.ConformanceUtil#isLooseType
@@ -849,7 +911,10 @@ impl ConformanceUtil {
         function_type: TypeId,
         is_call_invocation: bool,
     ) -> bool {
-        check_state!(call_or_new.is_call(compiler) || call_or_new.is_new(compiler));
+        check_state!(
+            NodeUtil::is_normal_or_opt_chain_call(compiler, call_or_new)
+                || call_or_new.is_new(compiler)
+        );
 
         Self::validate_parameter_list(compiler, call_or_new, function_type, is_call_invocation)
             && Self::validate_this(compiler, call_or_new, function_type, is_call_invocation)
@@ -1135,7 +1200,12 @@ impl RequirementPrecondition {
         match self {
             RequirementPrecondition::BANNED_PROPERTY => matches!(
                 n.get_token(ast),
-                Token::STRING_KEY | Token::GETPROP | Token::GETELEM | Token::COMPUTED_PROP
+                Token::STRING_KEY
+                    | Token::GETPROP
+                    | Token::OPTCHAIN_GETPROP
+                    | Token::GETELEM
+                    | Token::OPTCHAIN_GETELEM
+                    | Token::COMPUTED_PROP
             ),
             RequirementPrecondition::BANNED_PROPERTY_WRITE => NodeUtil::is_l_value(ast, n),
             RequirementPrecondition::BANNED_PROPERTY_NON_CONSTANT_WRITE => {
@@ -1437,7 +1507,7 @@ impl BannedName {
 
     // port: ConformanceRules.BannedName#isRootOfQualifiedNameGlobal
     fn is_root_of_qualified_name_global(t: &mut NodeTraversal<'_>, n: NodeId) -> bool {
-        let root_name = NodeUtil::get_root_of_qualified_name(t, n)
+        let root_name = ConformanceUtil::get_root_of_normal_or_opt_chain_qualified_name(t, n)
             .get_qualified_name(t)
             .expect("NullPointerException");
         let scope = t.get_scope();
@@ -1483,7 +1553,7 @@ impl AbstractRuleImpl for BannedName {
         }
 
         for i in (0..self.qualified_names.len()).rev() {
-            if n.matches_qualified_name_node(t, self.qualified_names[i]) {
+            if ConformanceUtil::matches_qualified_name(t, n, self.qualified_names[i]) {
                 return ConformanceResult::violation();
             }
         }
@@ -1644,7 +1714,9 @@ impl BannedProperty {
     // port: ConformanceRules.BannedProperty#extractType
     fn extract_type(ast: &Ast, n: NodeId) -> Option<TypeId> {
         match n.get_token(ast) {
-            Token::GETELEM | Token::GETPROP => n.get_first_child(ast).unwrap().get_jstype(ast),
+            Token::GETELEM | Token::OPTCHAIN_GETELEM | Token::GETPROP | Token::OPTCHAIN_GETPROP => {
+                n.get_first_child(ast).unwrap().get_jstype(ast)
+            }
             Token::STRING_KEY | Token::COMPUTED_PROP => {
                 let parent = n.get_parent(ast).unwrap();
                 match parent.get_token(ast) {
@@ -1660,8 +1732,8 @@ impl BannedProperty {
     // port: ConformanceRules.BannedProperty#extractName
     fn extract_name(ast: &Ast, n: NodeId) -> Option<JsString> {
         match n.get_token(ast) {
-            Token::GETPROP | Token::STRING_KEY => Some(n.get_string(ast)),
-            Token::GETELEM => {
+            Token::GETPROP | Token::OPTCHAIN_GETPROP | Token::STRING_KEY => Some(n.get_string(ast)),
+            Token::GETELEM | Token::OPTCHAIN_GETELEM => {
                 let string = n.get_second_child(ast).unwrap();
                 if string.is_string_lit(ast) {
                     Some(string.get_string(ast))
@@ -1710,7 +1782,14 @@ impl AbstractRuleImpl for BannedProperty {
             return ConformanceResult::conformance();
         };
         let (registry, ast) = t.get_compiler().get_type_registry_and_ast();
-        let found_type = found_type.restrict_by_not_null_or_undefined(registry, ast);
+        let restricted_type = found_type.restrict_by_not_null_or_undefined(registry, ast);
+        if NodeUtil::is_opt_chain_get(ast, n)
+            && !found_type.is_no_type(registry)
+            && restricted_type.is_no_type(registry)
+        {
+            return ConformanceResult::conformance();
+        }
+        let found_type = restricted_type;
 
         for &check_type in check_types {
             let result = self.match_types(registry, ast, found_type, check_type);
@@ -1805,10 +1884,10 @@ impl AbstractRuleImpl for RestrictedNameCall {
 
     // port: ConformanceRules.RestrictedNameCall#checkConformance
     fn check_conformance(&mut self, t: &mut NodeTraversal<'_>, n: NodeId) -> ConformanceResult {
-        if ConformanceUtil::is_call_target(t, n) && n.is_qualified_name(t) {
+        if ConformanceUtil::is_call_target(t, n) {
             // TODO(johnlenz): restrict to global names
             for r in &self.restrictions {
-                if n.matches_qualified_name_node(t, r.name) {
+                if ConformanceUtil::matches_qualified_name(t, n, r.name) {
                     let parent = n.get_parent(t).unwrap();
                     if !ConformanceUtil::validate_call(
                         t.get_compiler(),
@@ -1818,11 +1897,13 @@ impl AbstractRuleImpl for RestrictedNameCall {
                     ) {
                         return ConformanceResult::violation();
                     }
-                } else if n.is_get_prop(t)
+                } else if NodeUtil::is_normal_or_opt_chain_get_prop(t, n)
                     && n.get_string_ref(t) == "call"
-                    && n.get_first_child(t)
-                        .unwrap()
-                        .matches_qualified_name_node(t, r.name)
+                    && ConformanceUtil::matches_qualified_name(
+                        t,
+                        n.get_first_child(t).unwrap(),
+                        r.name,
+                    )
                 {
                     let parent = n.get_parent(t).unwrap();
                     if !ConformanceUtil::validate_call(
@@ -1937,7 +2018,8 @@ impl RestrictedMethodCall {
                 {
                     return ConformanceResult::possible_violation_due_to_loose_types();
                 }
-            } else if target_type.is_subtype_of(registry, ast, method_class_type)
+            } else if !target_type.is_empty_type(registry)
+                && target_type.is_subtype_of(registry, ast, method_class_type)
                 && !ConformanceUtil::validate_call(
                     compiler,
                     parent,
@@ -1953,7 +2035,8 @@ impl RestrictedMethodCall {
 
     // port: ConformanceRules.RestrictedMethodCall#matchesProp
     fn matches_prop(ast: &Ast, n: NodeId, r: &RestrictedMethodCallRestriction) -> bool {
-        n.is_get_prop(ast) && n.get_string(ast) == r.property.as_str()
+        NodeUtil::is_normal_or_opt_chain_get_prop(ast, n)
+            && n.get_string(ast) == r.property.as_str()
     }
 }
 
@@ -1964,7 +2047,9 @@ impl AbstractRuleImpl for RestrictedMethodCall {
 
     // port: ConformanceRules.RestrictedMethodCall#checkConformance(NodeTraversal,Node)
     fn check_conformance(&mut self, t: &mut NodeTraversal<'_>, n: NodeId) -> ConformanceResult {
-        if !n.is_get_prop(t) || !ConformanceUtil::is_call_target(t, n) {
+        if !NodeUtil::is_normal_or_opt_chain_get_prop(t, n)
+            || !ConformanceUtil::is_call_target(t, n)
+        {
             return ConformanceResult::conformance();
         }
 
@@ -3221,10 +3306,9 @@ impl AbstractRuleImpl for BanGlobalVars {
 // BanCreateElement ... BanStaticThis
 
 // port: ConformanceRules#GOOG_DOM
-static GOOG_DOM: LazyLock<QualifiedName> = LazyLock::new(|| QualifiedName::of("goog.dom"));
+const GOOG_DOM: &[&str] = &["goog", "dom"];
 // port: ConformanceRules#GOOG_DOM_TAGNAME
-static GOOG_DOM_TAGNAME: LazyLock<QualifiedName> =
-    LazyLock::new(|| QualifiedName::of("goog.dom.TagName"));
+const GOOG_DOM_TAGNAME: &[&str] = &["goog", "dom", "TagName"];
 
 /// Java `String#toLowerCase(Locale.ROOT)`.
 fn to_lower_case_root(s: &str) -> String {
@@ -3272,7 +3356,7 @@ impl BanCreateElement {
     // port: ConformanceRules.BanCreateElement#checkCreateElement
     fn check_create_element(&self, t: &mut NodeTraversal<'_>, n: NodeId) -> ConformanceResult {
         let target = n.get_first_child(t).unwrap();
-        if !target.is_get_prop(t) {
+        if !NodeUtil::is_normal_or_opt_chain_get_prop(t, target) {
             return ConformanceResult::conformance();
         }
         let function_name = target.get_string(t);
@@ -3281,7 +3365,7 @@ impl BanCreateElement {
         }
 
         let src_obj = target.get_first_child(t).unwrap();
-        if GOOG_DOM.matches(t, src_obj) {
+        if ConformanceUtil::matches_components(t, src_obj, GOOG_DOM) {
             return ConformanceResult::violation();
         }
         let type_ = src_obj.get_jstype(t);
@@ -3314,7 +3398,7 @@ impl AbstractRuleImpl for BanCreateElement {
     }
     // port: ConformanceRules.BanCreateElement#checkConformance
     fn check_conformance(&mut self, t: &mut NodeTraversal<'_>, n: NodeId) -> ConformanceResult {
-        if n.is_call(t) {
+        if NodeUtil::is_normal_or_opt_chain_call(t, n) {
             let tag = n.get_second_child(t);
             if let Some(tag) = tag
                 && tag.is_string_lit(t)
@@ -3468,7 +3552,12 @@ impl BanCreateDom {
     fn get_tag_names(t: &mut NodeTraversal<'_>, tag: NodeId) -> Option<Vec<String>> {
         if tag.is_string_lit(t) {
             return Some(vec![to_lower_case_root(&tag.get_string(t).to_string())]);
-        } else if tag.is_get_prop(t) && GOOG_DOM_TAGNAME.matches(t, tag.get_first_child(t).unwrap())
+        } else if NodeUtil::is_normal_or_opt_chain_get_prop(t, tag)
+            && ConformanceUtil::matches_components(
+                t,
+                tag.get_first_child(t).unwrap(),
+                GOOG_DOM_TAGNAME,
+            )
         {
             return Some(vec![to_lower_case_root(&tag.get_string(t).to_string())]);
         }
@@ -3507,11 +3596,11 @@ impl BanCreateDom {
 
     // port: ConformanceRules.BanCreateDom#isCreateDomCall
     fn is_create_dom_call(&self, t: &mut NodeTraversal<'_>, n: NodeId) -> bool {
-        if !n.is_call(t) {
+        if !NodeUtil::is_normal_or_opt_chain_call(t, n) {
             return false;
         }
         let target = n.get_first_child(t).unwrap();
-        if !target.is_get_prop(t) {
+        if !NodeUtil::is_normal_or_opt_chain_get_prop(t, target) {
             return false;
         }
         if target.get_string_ref(t) != "createDom" {
@@ -3519,13 +3608,21 @@ impl BanCreateDom {
         }
 
         let src_obj = target.get_first_child(t).unwrap();
-        if GOOG_DOM.matches(t, src_obj) {
+        if ConformanceUtil::matches_components(t, src_obj, GOOG_DOM) {
             return true;
         }
-        let Some(type_) = src_obj.get_jstype(t) else {
+        let Some(mut type_) = src_obj.get_jstype(t) else {
             return false;
         };
         let (registry, ast) = t.get_compiler().get_type_registry_and_ast();
+        if n.is_opt_chain_call(ast)
+            || target.is_opt_chain_get_prop(ast)
+            || NodeUtil::is_opt_chain_node(ast, src_obj)
+        {
+            // Only for ?. calls or ?. receivers, which are usually nullable; plain calls are
+            // unchanged.
+            type_ = type_.restrict_by_not_null_or_undefined(registry, ast);
+        }
         type_.equals(registry, ast, self.dom_helper_type)
     }
 }
@@ -3953,7 +4050,7 @@ impl BanElementSetAttribute {
         call_node: NodeId,
     ) -> Option<&'static str> {
         let target = call_node.get_first_child(t).unwrap();
-        if !target.is_get_prop(t) {
+        if !NodeUtil::is_normal_or_opt_chain_get_prop(t, target) {
             return None;
         }
         let property_name = target.get_string(t);
@@ -3962,10 +4059,10 @@ impl BanElementSetAttribute {
             .find(|banned| property_name == **banned)?;
         let type_ = target.get_first_child(t).unwrap().get_jstype(t)?;
         let (registry, ast) = t.get_compiler().get_type_registry_and_ast();
+        let type_ = type_.restrict_by_not_null_or_undefined(registry, ast);
         if let Some(element_type) = self.element_type
-            && type_
-                .restrict_by_not_null_or_undefined(registry, ast)
-                .is_subtype_of(registry, ast, element_type)
+            && !type_.is_empty_type(registry)
+            && type_.is_subtype_of(registry, ast, element_type)
         {
             return Some(property_name);
         }
@@ -4070,7 +4167,7 @@ impl AbstractRuleImpl for BanElementSetAttribute {
         traversal: &mut NodeTraversal<'_>,
         node: NodeId,
     ) -> ConformanceResult {
-        if node.is_call(traversal) {
+        if NodeUtil::is_normal_or_opt_chain_call(traversal, node) {
             return self.check_conformance_on_property_call(traversal, node);
         } else if node.is_get_elem(traversal) && NodeUtil::is_l_value(traversal, node) {
             return self.check_conformance_on_get_element(traversal, node);
@@ -4168,12 +4265,24 @@ impl BanSettingAttributes {
         node: NodeId,
     ) -> Option<JsString> {
         let target = node.get_first_child(t).unwrap();
-        if !target.is_get_prop(t) {
+        if !NodeUtil::is_normal_or_opt_chain_get_prop(t, target) {
             return None;
         }
-        let type_ = target.get_first_child(t).unwrap().get_jstype(t)?;
+        let receiver = target.get_first_child(t).unwrap();
+        let mut type_ = receiver.get_jstype(t)?;
         let property_name = target.get_string(t);
         let (registry, ast) = t.get_compiler().get_type_registry_and_ast();
+        if node.is_opt_chain_call(ast)
+            || target.is_opt_chain_get_prop(ast)
+            || NodeUtil::is_opt_chain_node(ast, receiver)
+        {
+            // Only for ?. calls or ?. receivers, which are usually nullable; plain calls are
+            // unchanged.
+            type_ = type_.restrict_by_not_null_or_undefined(registry, ast);
+        }
+        if type_.is_empty_type(registry) {
+            return None;
+        }
         for restricted in &self.restrictions {
             if property_name == restricted.property.as_str()
                 && let Some(restricted_type) = restricted.type_
@@ -4196,7 +4305,7 @@ impl AbstractRuleImpl for BanSettingAttributes {
         traversal: &mut NodeTraversal<'_>,
         node: NodeId,
     ) -> ConformanceResult {
-        if node.is_call(traversal) {
+        if NodeUtil::is_normal_or_opt_chain_call(traversal, node) {
             return self.check_conformance_on_property_call(traversal, node);
         }
         ConformanceResult::conformance()
@@ -4229,11 +4338,11 @@ impl BanExecCommand {
 
     // port: ConformanceRules.BanExecCommand#isBannedProperty
     fn is_banned_property(t: &mut NodeTraversal<'_>, node: NodeId) -> bool {
-        if !node.is_call(t) {
+        if !NodeUtil::is_normal_or_opt_chain_call(t, node) {
             return false;
         }
         let target = node.get_first_child(t).unwrap();
-        if !target.is_get_prop(t) {
+        if !NodeUtil::is_normal_or_opt_chain_get_prop(t, target) {
             return false;
         }
         let property_name = target.get_string(t);
@@ -4244,13 +4353,12 @@ impl BanExecCommand {
             return false;
         };
         let (registry, ast) = t.get_compiler().get_type_registry_and_ast();
+        let type_ = type_.restrict_by_not_null_or_undefined(registry, ast);
         let document_type = registry.get_global_type(ast, "Document");
         let Some(document_type) = document_type else {
             return false;
         };
-        type_
-            .restrict_by_not_null_or_undefined(registry, ast)
-            .is_subtype_of(registry, ast, document_type)
+        !type_.is_empty_type(registry) && type_.is_subtype_of(registry, ast, document_type)
     }
 }
 

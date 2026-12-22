@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 256ac6a:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 9e36fe5:
 //   src/com/google/javascript/jscomp/parsing/IRFactory.java.
 
 //! IRFactory transforms the external AST to the internal AST.
@@ -4143,7 +4143,8 @@ impl<'a> IRFactory<'a> {
                         hex_digits = &value[cur + 1..escape_end];
                     } else {
                         escape_end = cur + 2;
-                        while closure_rhino::java_lang::digit(value[escape_end], 0x10) >= 0 {
+                        // port: IRFactory#isHexDigit
+                        while u8::try_from(value[escape_end]).is_ok_and(|c| c.is_ascii_hexdigit()) {
                             escape_end += 1;
                         }
                         hex_digits = &value[cur + 2..escape_end];

@@ -37,7 +37,7 @@
  * file under either the MPL or the GPL.
  *
  * ***** END LICENSE BLOCK ***** */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 256ac6a:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 9e36fe5:
 //   src/com/google/javascript/rhino/Node.java.
 
 // Keep the Java control flow visible for side-by-side port review.
@@ -1118,7 +1118,8 @@ impl TokenCandidates {
 /// Invariant: if a node of the arena, attached or detached, has or ever had token T, the summary
 /// says T was seen; if its string, a template literal string (cooked or raw) or its original name
 /// is or ever was a `WatchedName`, the summary says that name was seen; if a JSDocInfo with a
-/// flag set is or ever was in its property list, the summary says that flag was seen. The record
+/// flag set is or ever was in its property list, the summary says that flag was seen; if
+/// `set_trailing_comma` ever set its flag, the summary says so. The record
 /// only grows: it is a superset of the arena's contents, never exact. It is kept by every write
 /// of a token, string, original name or property list in this file and merged in by
 /// `append_preparsed`.
@@ -1128,6 +1129,8 @@ const JSDOC_KEY_ID_GENERATOR_BIT: u64 = 1u64 << 62;
 const JSDOC_KEY_CLOSURE_PRIMITIVE_BIT: u64 = 1u64 << 63;
 const JSDOC_SYNTHETIC_KEY_BITS: u64 = JSDOC_KEY_ID_GENERATOR_BIT | JSDOC_KEY_CLOSURE_PRIMITIVE_BIT;
 const _: () = assert!((crate::jsdoc_info::Bit::LEGACY_NAMED_TS_EXPORT as u32) < 62);
+// Synthetic high bit inside `PresenceSummary::names`: `Prop::TRAILING_COMMA` was set on a node.
+const TRAILING_COMMA_BIT: u16 = 1 << 15;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PresenceSummary {
@@ -1144,19 +1147,22 @@ pub struct PresenceSummary {
     jsdoc_bits: u64,
 }
 impl PresenceSummary {
-    // Older snapshots did not track CLOSURE_DEFINES and left this bit zero. On disk it
-    // denotes absence, so loading an older snapshot conservatively enables the define scan.
+    // Older snapshots did not track CLOSURE_DEFINES or trailing commas and left these bits zero.
+    // On disk they denote absence, so loading an older snapshot conservatively enables the define
+    // scan and the removal of trailing commas.
+    const NAMES_WRITTEN_INVERTED: u16 = WatchedName::ClosureDefines.bit() | TRAILING_COMMA_BIT;
+
     fn serialize_names<S: serde::Serializer>(
         names: &u16,
         serializer: S,
     ) -> Result<S::Ok, S::Error> {
-        serializer.serialize_u16(names ^ WatchedName::ClosureDefines.bit())
+        serializer.serialize_u16(names ^ Self::NAMES_WRITTEN_INVERTED)
     }
     fn deserialize_names<'de, D: serde::Deserializer<'de>>(
         deserializer: D,
     ) -> Result<u16, D::Error> {
         let names = <u16 as serde::Deserialize>::deserialize(deserializer)?;
-        Ok(names ^ WatchedName::ClosureDefines.bit())
+        Ok(names ^ Self::NAMES_WRITTEN_INVERTED)
     }
     // Older snapshots did not track ID_GENERATOR / CLOSURE_PRIMITIVE_ID in `jsdoc_bits` and left
     // those high bits zero; XOR-encoding conservatively marks them present for older snapshots.
@@ -2372,6 +2378,54 @@ impl Ast {
     /// certainly never).
     pub fn has_seen_name(&self, name: WatchedName) -> bool {
         self.presence.names & name.bit() != 0
+    }
+    /// Rust-only (performance divergence): whether `Node#setTrailingComma` ever marked a node of
+    /// this arena (see `PresenceSummary`; false means certainly never).
+    pub fn has_seen_trailing_comma(&self) -> bool {
+        self.presence.names & TRAILING_COMMA_BIT != 0
+    }
+    /// Rust-only (performance divergence): `set_trailing_comma(false)` on every node below `roots`
+    /// that carries the flag and whose token is in `tokens`, in one scan of the property masks
+    /// instead of a traversal.
+    pub fn clear_trailing_commas_below(&mut self, roots: [NodeId; 2], tokens: &[Token]) {
+        if !self.has_seen_trailing_comma() {
+            return;
+        }
+        const BIT: u64 = 1u64 << (Prop::TRAILING_COMMA as u8);
+        // Nodes of a script have neighbouring ids: remember whether the last script is attached.
+        let mut last_script: Option<(NodeId, bool)> = None;
+        for slot in 0..self.prop_masks.len() {
+            if self.prop_masks[slot] & BIT == 0 {
+                continue;
+            }
+            let n = NodeId(NonZeroU32::new(slot as u32 + 1).unwrap());
+            if !tokens.contains(&n.get_token(self)) {
+                continue;
+            }
+            let mut script = None;
+            let mut cur = Some(n);
+            let attached = loop {
+                let Some(c) = cur else { break false };
+                if roots.contains(&c) {
+                    break true;
+                }
+                if c.is_script(self) {
+                    if let Some((known, attached)) = last_script
+                        && known == c
+                    {
+                        break attached;
+                    }
+                    script = Some(c);
+                }
+                cur = c.get_parent(self);
+            };
+            if let Some(script) = script {
+                last_script = Some((script, attached));
+            }
+            if attached {
+                n.set_trailing_comma(self, false);
+            }
+        }
     }
     /// Rust-only (performance divergence): whether a JSDocInfo with flag `bit` is, or ever was,
     /// in the property list of a node of this arena (see `PresenceSummary`; false means certainly
@@ -4152,6 +4206,10 @@ impl NodeId {
                 }
                 NodeProperty::THROWS => side_effect_flags |= SideEffectFlags::THROWS,
                 NodeProperty::CLOSURE_UNAWARE_SHADOW => {}
+                // No longer serialized; ignored if present in older TypedAST payloads.
+                NodeProperty::NON_INDEXABLE
+                | NodeProperty::TRAILING_COMMA
+                | NodeProperty::IS_PARENTHESIZED => {}
                 _ => {
                     let prop = PropTranslator::deserialize(node_property)
                         .unwrap_or_else(|| panic!("Can not translate {node_property} to AST Prop"));
@@ -6485,6 +6543,9 @@ impl NodeId {
     }
     // port: Node#setTrailingComma
     pub fn set_trailing_comma(self, ast: &mut Ast, has_trailing_comma: bool) {
+        if has_trailing_comma {
+            ast.presence.names |= TRAILING_COMMA_BIT;
+        }
         self.put_boolean_prop(ast, Prop::TRAILING_COMMA, has_trailing_comma)
     }
     // port: Node#hasTrailingComma
@@ -7592,7 +7653,10 @@ mod arena_storage_tests {
         let old_mask = WatchedName::Goog.bit();
         let names =
             PresenceSummary::deserialize_names(U16Deserializer::<Error>::new(old_mask)).unwrap();
-        assert_eq!(names, old_mask | WatchedName::ClosureDefines.bit());
+        assert_eq!(
+            names,
+            old_mask | WatchedName::ClosureDefines.bit() | TRAILING_COMMA_BIT
+        );
     }
 
     #[test]

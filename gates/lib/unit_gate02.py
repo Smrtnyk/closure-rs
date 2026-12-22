@@ -70,7 +70,8 @@ XMX = "-Xmx2g"
 JOPTS = [XMX, "-Xss8m", "-XX:+UseParallelGC", "-Duser.language=en", "-Duser.country=US",
          "-Duser.timezone=UTC", "-Dfile.encoding=UTF-8"]
 ENV = {"LC_ALL": "C.UTF-8", "LANG": "C.UTF-8", "TZ": "UTC", "PATH": f"{JAVA_HOME}/bin:/usr/bin:/bin",
-       "JAVA_HOME": JAVA_HOME, "HOME": os.environ.get("HOME", "/tmp")}
+       "JAVA_HOME": JAVA_HOME, "HOME": os.environ.get("HOME", "/tmp"),
+       "CLOSURE_RS_REF": REF_TAG}  # the scripts it runs resolve the same reference (scripts/paths.py)
 REPLAY_CLASSES = f"{W}/replay-classes"
 # Harness infrastructure, not a pass under test (only reached through the name convention).
 WRAPPERS = {"com.google.javascript.jscomp.PeepholeOptimizationsPass",
@@ -841,7 +842,9 @@ PHASE_CODE = ("class_source_file", "rule6_scan", "ensure_tools", "src_top_classe
 def build_noop_agent():
     """Class-level no-op mutation agent (HARNESS.md "Class-level no-op mutation")."""
     marker = f"{NOOP_AGENT_JAR}.done.json"
-    digest = sha256(NOOP_AGENT_SRC) + sha256(TRACE_SRC) + sha256(NOOP_AGENT_BUILD) + sha256(TRACE_SCOPE_SCRIPT)
+    # The trace scope lists the reference's src/ classes, so another reference needs a new one.
+    digest = (sha256(NOOP_AGENT_SRC) + sha256(TRACE_SRC) + sha256(NOOP_AGENT_BUILD)
+              + sha256(TRACE_SCOPE_SCRIPT) + REF_TAG)
     if (os.path.exists(marker) and os.path.exists(NOOP_AGENT_JAR) and os.path.exists(TRACE_SCOPE)
             and jload(marker).get("sha") == digest):
         return
@@ -868,7 +871,7 @@ def compute_stamp():
     _, rdigest = replay_sources()
     h.update(rdigest.encode())
     parts["replaySourcesSha256"] = rdigest
-    parts["noopAgentSha256"] = sha256(NOOP_AGENT_SRC) + sha256(NOOP_AGENT_BUILD)
+    parts["noopAgentSha256"] = sha256(NOOP_AGENT_SRC) + sha256(NOOP_AGENT_BUILD) + sha256(TRACE_SCOPE)
     h.update(parts["noopAgentSha256"].encode())
     g = hashlib.sha256()
     for name in PHASE_CODE:

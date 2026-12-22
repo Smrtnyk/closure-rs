@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 256ac6a:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 9e36fe5:
 //   src/com/google/javascript/jscomp/AstFactory.java.
 
 //! Port of `AstFactory.java`: creates AST nodes and subtrees.
@@ -1991,6 +1991,31 @@ impl AstFactory {
         let jscomp_assign = self.get_js_lib_field("$jscomp.assign");
         let callee = self.create_qname_for_field(cx, scope, jscomp_assign.as_ref());
         let call = self.create_call(cx, callee, return_type, args);
+        let ast = cx.get_type_registry_and_ast_mut().1;
+        call.put_boolean_prop(ast, Prop::FREE_CALL, true);
+        call
+    }
+
+    /// Creates a call to `$jscomp.createDataProperty(obj, key, value)`. The helper defines an own
+    /// data property directly rather than assigning through an own or inherited accessor such as
+    /// `__proto__`.
+    // port: AstFactory#createJscompCreateDataPropertyCall
+    pub fn create_jscomp_create_data_property_call<C, S>(
+        &self,
+        cx: &mut C,
+        scope: &S,
+        return_type: Type,
+        obj: NodeId,
+        key: NodeId,
+        value: NodeId,
+    ) -> NodeId
+    where
+        C: AstFactoryContext + ?Sized,
+        S: AstFactoryStaticScope<C> + ?Sized,
+    {
+        let create_data_property = self.get_js_lib_field("$jscomp.createDataProperty");
+        let callee = self.create_qname_for_field(cx, scope, create_data_property.as_ref());
+        let call = self.create_call(cx, callee, return_type, &[obj, key, value]);
         let ast = cx.get_type_registry_and_ast_mut().1;
         call.put_boolean_prop(ast, Prop::FREE_CALL, true);
         call

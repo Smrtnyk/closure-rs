@@ -14,7 +14,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 256ac6a:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 9e36fe5:
 //   src/com/google/javascript/jscomp/ClosureRewriteModule.java,
 //   src/com/google/javascript/jscomp/NodeTraversal.java.
 
@@ -3201,7 +3201,9 @@ impl ClosureRewriteModule {
         // indexable. Given that replacement is GETPROP node, prefix is first child. It's also
         // possible that replacement is single-part namespace. Like goog.provide('Bar') in that
         // case replacement won't have children.
-        if new_qualified_name.has_children(compiler) {
+        if new_qualified_name.has_children(compiler)
+            && compiler.get_options().preserves_detailed_source_info()
+        {
             new_qualified_name
                 .get_first_child(compiler)
                 .unwrap()

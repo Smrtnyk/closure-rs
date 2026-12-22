@@ -14,7 +14,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 256ac6a:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 9e36fe5:
 //   src/com/google/javascript/jscomp/NodeUtil.java,
 //   test/com/google/javascript/jscomp/parsing/ParserTest.java.
 
@@ -7603,6 +7603,52 @@ fn test_invalid_unicode_point_escape_template_literals() {
     let _ = tmp5;
     let tmp6 = h.parse_error("var i = `\\u{110000}`", &["Undefined Unicode code-point"]);
     let _ = tmp6;
+}
+
+// port: ParserTest#testNonAsciiHexDigitsRejected
+#[test]
+fn test_non_ascii_hex_digits_rejected() {
+    // HexDigit is ASCII 0-9, a-f and A-F. The scanner used to recognize hex digits with
+    // Character.digit(ch, 16), which also accepts the digits of every other script and the
+    // fullwidth forms of a-f. Fullwidth FOUR and ONE (U+FF14, U+FF11) below, and the Java escapes
+    // are the Arabic-Indic digits for 0041.
+    let mut h = Harness::new();
+    for (source, error) in [
+        ("var i = '\\x４１'", "Hex digit expected"),
+        ("var i = '\\u００４１'", "Hex digit expected"),
+        ("var i = '\\u{４１}'", "Hex digit expected"),
+        ("var i = `\\x４１`", "Hex digit expected"),
+        ("var i = `\\u００４１`", "Hex digit expected"),
+        ("var i = `\\u{４１}`", "Hex digit expected"),
+        (
+            "var i = 0x４１",
+            "Hex Integer Literal must contain at least one digit",
+        ),
+        ("var \\u００４１ = 1", "Invalid escape sequence"),
+        ("var \\u{４１} = 1", "Invalid escape sequence"),
+        ("var i = '\\x\u{664}\u{661}'", "Hex digit expected"),
+        (
+            "var i = '\\u\u{660}\u{660}\u{664}\u{661}'",
+            "Hex digit expected",
+        ),
+        ("var i = '\\u{\u{664}\u{661}}'", "Hex digit expected"),
+        (
+            "var i = 0x\u{664}\u{661}",
+            "Hex Integer Literal must contain at least one digit",
+        ),
+        (
+            "var \\u\u{660}\u{660}\u{664}\u{661} = 1",
+            "Invalid escape sequence",
+        ),
+        // A single non-HexDigit anywhere in the escape is enough, at either end of the digits, and
+        // an escape with no digits at all is not a hex escape either. Fullwidth ZERO and ONE
+        // (U+FF10, U+FF11) below.
+        ("var \\u\u{ff10}041 = 1", "Invalid escape sequence"),
+        ("var \\u004\u{ff11} = 1", "Invalid escape sequence"),
+        ("var \\u{} = 1", "Invalid escape sequence"),
+    ] {
+        let _ = h.parse_error(source, &[error]);
+    }
 }
 
 // port: ParserTest#testEs2018LiftIllegalEscapeSequenceRestrictionOnTaggedTemplates

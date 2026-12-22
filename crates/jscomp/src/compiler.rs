@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 256ac6a:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 9e36fe5:
 //   src/com/google/javascript/jscomp/Compiler.java.
 
 #![allow(
@@ -7181,14 +7181,6 @@ fn java_matches(value: &str, pattern: &str) -> bool {
         .matches()
 }
 
-#[derive(Default)]
-pub struct ExternalSourceLoader;
-impl ExternalSourceLoader {
-    // port: Compiler.ExternalSourceLoader#loadSource
-    pub fn load_source(&self, _filename: &str) -> SourceFile {
-        panic!("Cannot load without a valid loader.");
-    }
-}
 static LOGGING_LEVEL: std::sync::atomic::AtomicI32 =
     std::sync::atomic::AtomicI32::new(crate::logger_error_manager::Level::INFO.int_value());
 impl Compiler {
@@ -7205,6 +7197,7 @@ impl Compiler {
         let analysis_settings = crate::ast_analyzer::Options::builder()
             .set_use_types_for_local_optimization(options.should_use_types_for_local_optimization())
             .set_assume_getters_are_pure(options.get_assume_getters_are_pure())
+            .set_assume_private_reads_are_pure(options.get_assume_private_reads_are_pure())
             .set_has_regexp_global_references(self.has_reg_exp_global_references())
             .set_assume_known_builtins_are_pure(
                 options.get_assume_properties_are_statically_analyzable(),
@@ -8328,7 +8321,8 @@ mod transpilation_namespace_tests {
         compiler.get_options_mut().add_custom_pass(
             crate::custom_pass_execution_time::CustomPassExecutionTime::AFTER_OPTIMIZATION_LOOP,
             Arc::new(std::sync::Mutex::new(
-                crate::remove_cast_nodes::RemoveCastNodes::new(),
+                crate::remove_cast_nodes_and_trailing_commas::RemoveCastNodesAndTrailingCommas::new(
+                ),
             )),
         );
         RewriteAsyncIteration::create(&mut compiler);

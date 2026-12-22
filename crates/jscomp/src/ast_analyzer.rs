@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 256ac6a:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 9e36fe5:
 //   src/com/google/javascript/jscomp/AstAnalyzer.java.
 
 //! Port of `AstAnalyzer.java`: logic for answering questions about portions of the AST.
@@ -179,6 +179,7 @@ pub struct AstAnalyzer {
     accessor_summary: Option<Arc<AccessorSummary>>,
     use_types_for_local_optimization: bool,
     assume_getters_are_pure: bool,
+    assume_private_reads_are_pure: bool,
     assume_known_builtins_are_pure: bool,
     has_regexp_global_references: bool,
 }
@@ -188,6 +189,7 @@ pub struct AstAnalyzer {
 pub struct Options {
     pub use_types_for_local_optimization: bool,
     pub assume_getters_are_pure: bool,
+    pub assume_private_reads_are_pure: bool,
     pub has_regexp_global_references: bool,
     pub assume_known_builtins_are_pure: bool,
 }
@@ -213,6 +215,11 @@ impl Builder {
         self.0.assume_getters_are_pure = value;
         self
     }
+    // port: AstAnalyzer.Options.Builder#setAssumePrivateReadsArePure
+    pub fn set_assume_private_reads_are_pure(mut self, value: bool) -> Self {
+        self.0.assume_private_reads_are_pure = value;
+        self
+    }
     // port: AstAnalyzer.Options.Builder#setHasRegexpGlobalReferences
     pub fn set_has_regexp_global_references(mut self, value: bool) -> Self {
         self.0.has_regexp_global_references = value;
@@ -236,6 +243,7 @@ impl AstAnalyzer {
     pub(crate) fn same_answers(&self, other: &AstAnalyzer) -> bool {
         self.use_types_for_local_optimization == other.use_types_for_local_optimization
             && self.assume_getters_are_pure == other.assume_getters_are_pure
+            && self.assume_private_reads_are_pure == other.assume_private_reads_are_pure
             && self.assume_known_builtins_are_pure == other.assume_known_builtins_are_pure
             && self.has_regexp_global_references == other.has_regexp_global_references
             && (self.assume_getters_are_pure
@@ -256,6 +264,7 @@ impl AstAnalyzer {
             accessor_summary,
             use_types_for_local_optimization: options.use_types_for_local_optimization,
             assume_getters_are_pure: options.assume_getters_are_pure,
+            assume_private_reads_are_pure: options.assume_private_reads_are_pure,
             has_regexp_global_references: options.has_regexp_global_references,
             assume_known_builtins_are_pure: options.assume_known_builtins_are_pure,
         }
@@ -662,8 +671,13 @@ impl AstAnalyzer {
             }
 
             Token::GETPROP | Token::OPTCHAIN_GETPROP => {
+                // When assumePrivateReadsArePure is true (compiler option default), non-accessor
+                // private property reads (`o.#x`, `o?.#x`, `this.#x`) are treated as
+                // side-effect-free like public `o.x` reads, so dead-code removal can drop unused
+                // reads (`#x in o` is the supported brand check).
                 // TODO(b/135640150): Use the parent nodes to determine whether this is a get or set.
-                (!self.assume_getters_are_pure
+                (!self.assume_private_reads_are_pure && n.is_private_identifier(ast))
+                    || (!self.assume_getters_are_pure
                     && self
                         .get_property_kind(n.get_string_ref(ast))
                         .has_getter_or_setter())
@@ -854,10 +868,11 @@ impl AstAnalyzer {
                     && self.get_property_kind(n.get_string_ref(ast)).has_getter()
             }
             Token::GETPROP | Token::OPTCHAIN_GETPROP => {
-                !self.assume_getters_are_pure
-                    && self
-                        .get_property_kind(n.get_string_ref(ast))
-                        .has_getter_or_setter()
+                (!self.assume_private_reads_are_pure && n.is_private_identifier(ast))
+                    || (!self.assume_getters_are_pure
+                        && self
+                            .get_property_kind(n.get_string_ref(ast))
+                            .has_getter_or_setter())
             }
             _ => false,
         }

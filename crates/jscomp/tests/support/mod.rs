@@ -1356,6 +1356,10 @@ pub fn options_fields(options: &CompilerOptions) -> Value {
             options.get_assume_getters_are_pure().record(),
         ),
         (
+            "assumePrivateReadsArePure",
+            options.get_assume_private_reads_are_pure().record(),
+        ),
+        (
             "assumePropertiesAreStaticallyAnalyzable",
             options
                 .get_assume_properties_are_statically_analyzable()

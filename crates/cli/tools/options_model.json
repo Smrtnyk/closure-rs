@@ -163,6 +163,7 @@
     "outputCharset",
     "protectHiddenSideEffects",
     "assumeGettersArePure",
+    "assumePrivateReadsArePure",
     "assumePropertiesAreStaticallyAnalyzable",
     "assumeStaticInheritanceIsNotUsed",
     "assumeForOfIteratorCloseIsNotNeeded",

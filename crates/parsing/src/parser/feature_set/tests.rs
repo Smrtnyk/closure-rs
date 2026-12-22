@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 256ac6a:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 9e36fe5:
 //   test/com/google/javascript/jscomp/parsing/parser/FeatureSetTest.java.
 
 use super::*;
@@ -24,6 +24,18 @@ use crate::parser::testing::feature_set_subject::assert_fs;
 fn test_contains() {
     assert_fs(FeatureSet::ALL).has(Feature::TYPE_ANNOTATION);
     assert_fs(FeatureSet::ALL).has(Feature::MODULES);
+    // (Java also checks that no set contains a null feature.)
+    let modules = FeatureSet::BARE_MINIMUM.with_features(&[Feature::MODULES]);
+    assert!(FeatureSet::ALL.contains_feature(Feature::TYPE_ANNOTATION));
+    assert!(FeatureSet::ALL.contains_feature(Feature::MODULES));
+    assert!(!FeatureSet::BARE_MINIMUM.contains_feature(Feature::MODULES));
+    assert!(modules.contains_feature(Feature::MODULES));
+    assert!(!modules.contains_feature(Feature::CLASSES));
+    assert!(
+        !FeatureSet::ALL
+            .without(Feature::MODULES)
+            .contains_feature(Feature::MODULES)
+    );
 }
 
 // port: FeatureSetTest#testWithoutModules

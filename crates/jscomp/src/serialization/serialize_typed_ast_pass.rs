@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 256ac6a:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 9e36fe5:
 //   src/com/google/javascript/jscomp/serialization/SerializeTypedAstPass.java.
 
 //! Port of serialization/SerializeTypedAstPass.java.
@@ -24,7 +24,7 @@ use super::typed_ast_proto::{TypedAst, TypedAstList};
 use super::typed_ast_serializer::TypedAstSerializer;
 use crate::abstract_compiler::AbstractCompiler;
 use crate::compiler_pass::CompilerPass;
-use crate::remove_cast_nodes::RemoveCastNodes;
+use crate::remove_cast_nodes_and_trailing_commas::RemoveCastNodesAndTrailingCommas;
 use closure_rhino::node::NodeId;
 use std::io::Write;
 use std::path::PathBuf;
@@ -102,7 +102,11 @@ impl<'a> SerializeTypedAstPass<'a> {
 impl CompilerPass for SerializeTypedAstPass<'_> {
     // port: SerializeTypedAstPass#process
     fn process(&mut self, compiler: &mut AbstractCompiler, externs: NodeId, root: NodeId) {
-        RemoveCastNodes::new().process(compiler, externs, root);
+        // TRAILING_COMMA is not serialized.
+        RemoveCastNodesAndTrailingCommas::with_options(
+            /* removeCasts= */ true, /* removeTrailingCommas= */ false,
+        )
+        .process(compiler, externs, root);
         let mut serializer = TypedAstSerializer::new(compiler, self.serialization_options.clone());
         let ast = serializer.serialize_roots(externs, root);
         (self.consumer)(ast);

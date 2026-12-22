@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 256ac6a:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 9e36fe5:
 //   src/com/google/javascript/jscomp/CodePrinter.java.
 
 #![allow(clippy::collapsible_if, clippy::too_many_arguments)] // Retain Java control flow and signatures.
@@ -597,9 +597,11 @@ impl CodeConsumer for PrettyCodePrinter<'_> {
     }
     // port: CodePrinter.PrettyCodePrinter#optionalListSeparator
     #[inline]
-    fn optional_list_separator(&mut self) {
-        self.add_ascii(",");
-        self.maybe_line_break();
+    fn optional_list_separator(&mut self, ast: &Ast, list_node: NodeId) {
+        if list_node.has_trailing_comma(ast) {
+            self.add_ascii(",");
+            self.maybe_line_break();
+        }
     }
     // port: CodePrinter.PrettyCodePrinter#endFunction
     fn end_function(&mut self, statement_context: bool) {

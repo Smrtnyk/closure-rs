@@ -776,8 +776,8 @@ named by crate and file: `jstype/property_map.rs` is `crates/jstype/src/property
 - `jscomp/pass_gates.rs` (hook in `phase_optimizer.rs` `NamedPass::process`), `rhino/node.rs`
   `PresenceSummary`: a pass whose every effect needs a name, token or JSDoc flag that the arena
   never held (Closure Library idioms, `MSG_` names, CAST nodes, `@export`, ...) is neither created
-  nor run (Java runs every pass); the arena keeps a monotone record of the tokens, watched names
-  and JSDoc flags it ever held, each gate carries its proof, and VarCheck's `goog.forwardDeclare`
+  nor run (Java runs every pass); the arena keeps a monotone record of the tokens, watched names,
+  JSDoc flags and trailing commas it ever held, each gate carries its proof, and VarCheck's `goog.forwardDeclare`
   pattern lives in an arena of its own so that it does not enter every record.
   `CLOSURE_RS_PASS_GATES=off` runs every pass, `=verify` checks every run a gate would skip
   against a fingerprint of the compilation, `=log` names the skipped runs on stderr. An upstream
@@ -2546,3 +2546,10 @@ named by crate and file: `jstype/property_map.rs` is `crates/jstype/src/property
   allocation during property renaming and type inference.
 - `jscomp/make_declared_names_unique.rs` interns short generated names from a
   stack buffer. Long names keep a heap buffer. Both preserve all UTF-16 units.
+- `jscomp/remove_cast_nodes_and_trailing_commas.rs`, `rhino/node.rs`
+  (`Ast::clear_trailing_commas_below`): in an arena that never held a CAST node, the pass clears
+  the trailing-comma flags with one scan of the property masks instead of traversing the externs
+  and the sources (Java: always a traversal). Nodes outside both roots keep their flag, as there.
+- `cli/java_charset_names.rs`: `--charset` accepts the names `Charset.forName` knows in the
+  reference JDK. Names of charsets other than US-ASCII and UTF-8 are a sorted table, because they
+  only decide between the warning for an unsupported charset and the error for an unknown one.

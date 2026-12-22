@@ -33,7 +33,7 @@
 //   UnitRecorder.java (oracle/patches/0002-recording-hooks.patch),
 //   oracle/replay/src/com/google/javascript/jscomp/ReplayOptions.java,
 //   oracle/replay/src/com/google/javascript/jscomp/ReplayValues.java.
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 256ac6a:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 9e36fe5:
 //   src/com/google/javascript/jscomp/CompilerOptions.java,
 //   src/com/google/javascript/jscomp/deps/ModuleLoader.java,
 //   src/com/google/javascript/jscomp/parsing/Config.java.
@@ -729,6 +729,10 @@ pub fn set_field(
             *options.replay_fields_mut().assume_getters_are_pure =
                 OptionValue::decode_value(&decoded)?
         }
+        "assumePrivateReadsArePure" => {
+            *options.replay_fields_mut().assume_private_reads_are_pure =
+                OptionValue::decode_value(&decoded)?
+        }
         "assumePropertiesAreStaticallyAnalyzable" => {
             *options
                 .replay_fields_mut()
@@ -1332,6 +1336,10 @@ pub fn get_field(options: &CompilerOptions, name: &str) -> Result<JsonValue, Thr
         "assumeGettersArePure" => options
             .replay_fields()
             .assume_getters_are_pure
+            .encode_value()?,
+        "assumePrivateReadsArePure" => options
+            .replay_fields()
+            .assume_private_reads_are_pure
             .encode_value()?,
         "assumePropertiesAreStaticallyAnalyzable" => options
             .replay_fields()

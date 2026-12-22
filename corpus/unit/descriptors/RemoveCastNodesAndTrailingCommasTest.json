@@ -1,0 +1,13 @@
+{
+  "source": "test/com/google/javascript/jscomp/RemoveCastNodesAndTrailingCommasTest.java getProcessor (lines 32-35), v20261216",
+  "cases": [
+    {
+      "when": {},
+      "processor": {
+        "new": "com.google.javascript.jscomp.RemoveCastNodesAndTrailingCommas",
+        "args": [{"compiler": true}, {"field": "removeCasts"}, {"field": "removeTrailingCommas"}]
+      }
+    }
+  ],
+  "note": "getProcessor is unconditional and passes the test's two boolean fields; no other harness hook is overridden. The assertions the tests make on the AST after the call are post-call checks (corpus/unit/postcall/)."
+}

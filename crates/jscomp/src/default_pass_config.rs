@@ -16,7 +16,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 256ac6a:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 9e36fe5:
 //   src/com/google/javascript/jscomp/CombinedCompilerPass.java,
 //   src/com/google/javascript/jscomp/CompilerPass.java,
 //   src/com/google/javascript/jscomp/DefaultPassConfig.java,
@@ -195,7 +195,7 @@ pub struct DefaultPassConfig {
     pub j2cl_source_file_checker: PassFactory,
     pub j2cl_checks_pass: PassFactory,
     pub check_conformance: PassFactory,
-    pub remove_cast_nodes: PassFactory,
+    pub remove_cast_nodes_and_trailing_commas: PassFactory,
     pub types_to_colors: PassFactory,
     pub serialize_typed_ast: PassFactory,
     pub remove_unnecessary_synthetic_externs: PassFactory,
@@ -216,6 +216,21 @@ pub struct DefaultPassConfig {
     pub transpile_only_closure_unaware: PassFactory,
     pub transpile_and_optimize_closure_unaware: PassFactory,
 }
+// port: DefaultPassConfig#createRemoveCastNodesAndTrailingCommasPass
+fn create_remove_cast_nodes_and_trailing_commas_pass(remove_casts: bool) -> PassFactory {
+    PassFactory::builder()
+        .set_name("removeCastNodesAndTrailingCommas")
+        .set_internal_factory(Arc::new(move |_| {
+            Box::new(
+                crate::remove_cast_nodes_and_trailing_commas::RemoveCastNodesAndTrailingCommas::with_options(
+                    remove_casts,
+                    /* removeTrailingCommas= */ true,
+                ),
+            )
+        }))
+        .build()
+}
+
 impl DefaultPassConfig {
     /// The internal factory of a J2CL pass whose class is not ported (`J2clGatedUnportedPass`;
     /// J2CL passes are out of scope per docs/PORTING.md §2).
@@ -1647,12 +1662,8 @@ impl DefaultPassConfig {
                 ))
             }))
             .build();
-        let remove_cast_nodes = PassFactory::builder()
-            .set_name("removeCastNodes")
-            .set_internal_factory(Arc::new(|_| {
-                Box::new(crate::remove_cast_nodes::RemoveCastNodes::new())
-            }))
-            .build();
+        let remove_cast_nodes_and_trailing_commas =
+            create_remove_cast_nodes_and_trailing_commas_pass(/* removeCasts= */ true);
         let types_to_colors = PassFactory::builder()
             .set_name("typesToColors")
             .set_internal_factory(Arc::new(|_| {
@@ -1992,7 +2003,7 @@ impl DefaultPassConfig {
             j2cl_source_file_checker,
             j2cl_checks_pass,
             check_conformance,
-            remove_cast_nodes,
+            remove_cast_nodes_and_trailing_commas,
             types_to_colors,
             serialize_typed_ast,
             remove_unnecessary_synthetic_externs,
@@ -2279,6 +2290,9 @@ impl DefaultPassConfig {
             TranspilationPasses::add_rewrite_polyfill_pass(&mut passes);
         }
         passes.maybe_add(self.inject_runtime_libraries.clone());
+        passes.maybe_add(create_remove_cast_nodes_and_trailing_commas_pass(
+            /* removeCasts= */ !options.should_preserve_type_annotations(),
+        ));
         passes.maybe_add(self.normalize.clone());
         passes.maybe_add(self.gather_getters_and_setters.clone());
         TranspilationPasses::add_transpilation_passes(&mut passes, options);
@@ -2524,6 +2538,7 @@ impl DefaultPassConfig {
             TranspilationPasses::add_transpilation_runtime_libraries(&mut passes);
             passes.maybe_add(self.closure_provides_requires.clone());
             passes.maybe_add(self.process_defines_optimize.clone());
+            passes.maybe_add(self.remove_cast_nodes_and_trailing_commas.clone());
             passes.maybe_add(self.normalize.clone());
             passes.maybe_add(self.gather_getters_and_setters.clone());
             TranspilationPasses::add_transpilation_passes(&mut passes, options);
@@ -2986,7 +3001,7 @@ impl DefaultPassConfig {
     }
     // port: DefaultPassConfig#addNonTypedAstNormalizationPasses
     pub fn add_non_typed_ast_normalization_passes(&self, passes: &mut PassListBuilder) {
-        passes.maybe_add(self.remove_cast_nodes.clone());
+        passes.maybe_add(self.remove_cast_nodes_and_trailing_commas.clone());
         passes.maybe_add(self.types_to_colors.clone());
     }
     // port: DefaultPassConfig#shouldRunRemoveUnusedCode

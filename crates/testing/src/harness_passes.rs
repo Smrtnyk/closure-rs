@@ -39,7 +39,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 256ac6a:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 9e36fe5:
 //   src/com/google/javascript/jscomp/AccessorSummary.java,
 //   src/com/google/javascript/jscomp/ChangeVerifier.java,
 //   src/com/google/javascript/jscomp/Compiler.java,
@@ -47,7 +47,7 @@
 //   src/com/google/javascript/jscomp/GatherGetterAndSetterProperties.java,
 //   src/com/google/javascript/jscomp/GatherModuleMetadata.java,
 //   src/com/google/javascript/jscomp/GoogleCodingConvention.java,
-//   src/com/google/javascript/jscomp/RemoveCastNodes.java,
+//   src/com/google/javascript/jscomp/RemoveCastNodesAndTrailingCommas.java,
 //   src/com/google/javascript/jscomp/SourceInformationAnnotator.java,
 //   src/com/google/javascript/jscomp/SourceMap.java,
 //   src/com/google/javascript/jscomp/TypeCheck.java,
@@ -305,14 +305,15 @@ pub fn transpile_to_es5(
     })
 }
 
-// port: RemoveCastNodes#process
-pub fn remove_cast_nodes(
+// port: RemoveCastNodesAndTrailingCommas#process
+pub fn remove_cast_nodes_and_trailing_commas(
     compiler: &mut Compiler,
     externs: NodeId,
     root: NodeId,
 ) -> Result<(), Throwable> {
     use closure_jscomp::compiler_pass::CompilerPass;
-    closure_jscomp::remove_cast_nodes::RemoveCastNodes::new().process(compiler, externs, root);
+    closure_jscomp::remove_cast_nodes_and_trailing_commas::RemoveCastNodesAndTrailingCommas::new()
+        .process(compiler, externs, root);
     Ok(())
 }
 

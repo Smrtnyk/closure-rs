@@ -35,7 +35,7 @@
  * file under either the MPL or the GPL.
  *
  * ***** END LICENSE BLOCK ***** */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 256ac6a:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 9e36fe5:
 //   src/com/google/javascript/rhino/PropTranslator.java.
 
 use crate::{check_state, jscomp_serialization::node_property::NodeProperty, node::Prop};
@@ -94,19 +94,16 @@ impl PropTranslator {
             Prop::ASYNC_FN => Some(NodeProperty::ASYNC_FN),
             Prop::GENERATOR_FN => Some(NodeProperty::GENERATOR_FN),
             Prop::YIELD_ALL => Some(NodeProperty::YIELD_ALL),
-            Prop::IS_PARENTHESIZED => Some(NodeProperty::IS_PARENTHESIZED),
             Prop::SYNTHETIC => Some(NodeProperty::SYNTHETIC),
             Prop::ADDED_BLOCK => Some(NodeProperty::ADDED_BLOCK),
             Prop::STATIC_MEMBER => Some(NodeProperty::STATIC_MEMBER),
             Prop::IS_GENERATOR_MARKER => Some(NodeProperty::IS_GENERATOR_MARKER),
             Prop::IS_GENERATOR_SAFE => Some(NodeProperty::IS_GENERATOR_SAFE),
             Prop::COLOR_FROM_CAST => Some(NodeProperty::COLOR_FROM_CAST),
-            Prop::NON_INDEXABLE => Some(NodeProperty::NON_INDEXABLE),
             Prop::DELETED => Some(NodeProperty::DELETED),
             Prop::IS_UNUSED_PARAMETER => Some(NodeProperty::IS_UNUSED_PARAMETER),
             Prop::IS_SHORTHAND_PROPERTY => Some(NodeProperty::IS_SHORTHAND_PROPERTY),
             Prop::START_OF_OPT_CHAIN => Some(NodeProperty::START_OF_OPT_CHAIN),
-            Prop::TRAILING_COMMA => Some(NodeProperty::TRAILING_COMMA),
             Prop::IS_CONSTANT_NAME => Some(NodeProperty::IS_CONSTANT_NAME),
             Prop::IS_NAMESPACE => Some(NodeProperty::IS_NAMESPACE),
             Prop::DIRECT_EVAL => Some(NodeProperty::DIRECT_EVAL),
@@ -127,6 +124,9 @@ impl PropTranslator {
             Prop::SYNTHESIZED_UNFULFILLED_NAME_DECLARATION => {
                 Some(NodeProperty::SYNTHESIZED_UNFULFILLED_NAME_DECLARATION)
             }
+            // Among the others, which cannot be translated to a NodeProperty: NON_INDEXABLE (only
+            // needed for single-stage IDE/indexing runs), TRAILING_COMMA (stripped during TypedAST
+            // serialization) and IS_PARENTHESIZED (unused by JSCompiler passes) are not serialized.
             _ => None,
         }
     }
@@ -142,6 +142,10 @@ impl PropTranslator {
                 | NodeProperty::MUTATES_ARGUMENTS
                 | NodeProperty::THROWS => {}
                 NodeProperty::CLOSURE_UNAWARE_SHADOW => {}
+                // No longer serialized; ignored during deserialization for backward compatibility.
+                NodeProperty::NON_INDEXABLE
+                | NodeProperty::TRAILING_COMMA
+                | NodeProperty::IS_PARENTHESIZED => {}
                 _ => check_state!(
                     tables.proto_to_rhino_prop[proto_prop.ordinal()].is_some(),
                     "Hit unhandled node property: %s",

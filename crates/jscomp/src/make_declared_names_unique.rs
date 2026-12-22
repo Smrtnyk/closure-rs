@@ -14,13 +14,13 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 256ac6a:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 9e36fe5:
 //   src/com/google/javascript/jscomp/MakeDeclaredNamesUnique.java,
 //   src/com/google/javascript/jscomp/NodeTraversal.java.
 
 //! Port of `MakeDeclaredNamesUnique.java`: finds all functions, vars and exception names and
 //! makes them unique, plus the renamers (`ContextualRenamer`, `InlineRenamer`,
-//! `BoilerplateRenamer`, `TargettedRenamer`) and `ContextualRenameInverter`.
+//! `TargettedRenamer`) and `ContextualRenameInverter`.
 use crate::{
     abstract_compiler::AbstractCompiler,
     coding_convention::CodingConvention,
@@ -995,8 +995,7 @@ pub trait Renamer {
     // port: MakeDeclaredNamesUnique.Renamer#getHoistRenamer
     fn get_hoist_renamer(&self) -> RenamerRef;
 
-    // Rust-only counterpart of Java's `rootRenamer instanceof ContextualRenamer`
-    // (BoilerplateRenamer extends ContextualRenamer).
+    // Rust-only counterpart of Java's `rootRenamer instanceof ContextualRenamer`.
     fn is_contextual_renamer(&self) -> bool {
         false
     }
@@ -1705,8 +1704,7 @@ pub struct ContextualRenamer {
     // None is Java's `hoistRenamer == this`.
     hoist_renamer: Option<RenamerRef>,
 
-    // Rust-only: Java's `this` as a shared renamer (for a BoilerplateRenamer, the
-    // BoilerplateRenamer object this ContextualRenamer is part of).
+    // Rust-only: Java's `this` as a shared renamer.
     this: Weak<RefCell<dyn Renamer>>,
 }
 
@@ -1758,8 +1756,7 @@ impl ContextualRenamer {
         renamer
     }
 
-    // Rust-only body of the no-argument constructor, shared with BoilerplateRenamer's implicit
-    // super() call.
+    // Rust-only body of the no-argument constructor.
     fn new_root(this: Weak<RefCell<dyn Renamer>>) -> Self {
         Self {
             scope_root: None,
@@ -2176,81 +2173,6 @@ impl Renamer for InlineRenamer {
 
     fn replacement_mask(&self) -> u64 {
         self.own_replacement_mask
-    }
-}
-
-/// For injecting boilerplate libraries. Leaves global names alone and renames local names like
-/// InlineRenamer.
-pub struct BoilerplateRenamer {
-    // The ContextualRenamer this class extends (its `this` is this BoilerplateRenamer).
-    base: ContextualRenamer,
-    unique_id_supplier: UniqueIdSupplierFn,
-    id_prefix: String,
-    convention: Arc<dyn CodingConvention>,
-}
-
-impl BoilerplateRenamer {
-    // port: MakeDeclaredNamesUnique.BoilerplateRenamer#BoilerplateRenamer
-    #[allow(clippy::new_ret_no_self)]
-    pub fn new(
-        convention: Arc<dyn CodingConvention>,
-        unique_id_supplier: UniqueIdSupplierFn,
-        id_prefix: impl Into<String>,
-    ) -> RenamerRef {
-        let id_prefix = id_prefix.into();
-        let renamer: Rc<RefCell<BoilerplateRenamer>> =
-            Rc::new_cyclic(|this: &Weak<RefCell<BoilerplateRenamer>>| {
-                let this: Weak<RefCell<dyn Renamer>> = this.clone();
-                RefCell::new(Self {
-                    base: ContextualRenamer::new_root(this),
-                    unique_id_supplier,
-                    id_prefix,
-                    convention,
-                })
-            });
-        renamer
-    }
-}
-
-impl Renamer for BoilerplateRenamer {
-    // port: MakeDeclaredNamesUnique.ContextualRenamer#addDeclaredName (inherited)
-    fn add_declared_name(&mut self, name: &JsString, hoisted: bool) {
-        self.base.add_declared_name(name, hoisted);
-    }
-
-    // port: MakeDeclaredNamesUnique.ContextualRenamer#getReplacementName (inherited)
-    fn get_replacement_name(&self, old_name: &JsString) -> Option<JsString> {
-        self.base.get_replacement_name(old_name)
-    }
-
-    // port: MakeDeclaredNamesUnique.ContextualRenamer#stripConstIfReplaced (inherited)
-    fn strip_const_if_replaced(&self) -> bool {
-        self.base.strip_const_if_replaced()
-    }
-
-    // port: MakeDeclaredNamesUnique.BoilerplateRenamer#createForChildScope
-    fn create_for_child_scope(&self, _ast: &Ast, _scope_root: NodeId, hoisted: bool) -> RenamerRef {
-        InlineRenamer::new(
-            self.convention.clone(),
-            self.unique_id_supplier.clone(),
-            self.id_prefix.clone(),
-            false,
-            hoisted,
-            Some(self),
-        )
-    }
-
-    // port: MakeDeclaredNamesUnique.ContextualRenamer#getHoistRenamer (inherited)
-    fn get_hoist_renamer(&self) -> RenamerRef {
-        self.base.get_hoist_renamer()
-    }
-
-    fn is_contextual_renamer(&self) -> bool {
-        true
-    }
-
-    fn replacement_mask(&self) -> u64 {
-        self.base.replacement_mask()
     }
 }
 
