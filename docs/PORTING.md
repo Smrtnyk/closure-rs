@@ -280,6 +280,8 @@ in `DefaultPassConfig` order. `crates/DESIGN.md` gives the detailed Java-to-Rust
 `gates/ci.sh` enforces:
 
 1. `unsafe_code` is forbidden in every crate (`#![forbid(unsafe_code)]` or the workspace lint).
+   The project's only C file is `crates/memory/src/memory.c`: the memory functions that the static
+   Linux x64 binary uses in place of those of musl.
 2. `cargo fmt --check` and `cargo clippy -D warnings`.
 3. `std::collections::HashMap` and `HashSet` are banned in `crates/` through
    `clippy::disallowed_types`. Use `IndexMap`/`IndexSet`, or a Java-order map where output
