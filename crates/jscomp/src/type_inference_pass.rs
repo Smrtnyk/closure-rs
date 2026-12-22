@@ -33,7 +33,9 @@ use crate::{
     control_flow_graph::ControlFlowGraph,
     data_flow_analysis::DataFlowAnalysis,
     graph::{adjacency_graph::AdjacencyGraph, graph_node::GraphNode},
-    node_traversal::{Callback, NodeTraversal, ScopedCallback, TypedScopeEntry, WalkBranch},
+    node_traversal::{
+        Callback, NodeTraversal, ScopedCallback, TypedScopeEntry, WalkBranch, is_plain_token,
+    },
     reverse_abstract_interpreter::ReverseAbstractInterpreter,
     scope::ScopeId,
     scope_creator::ScopeCreator,
@@ -591,6 +593,12 @@ impl Callback for FirstScopeBuildingCallback<'_> {
         false
     }
 
+    /// Only entering a scope does anything.
+    #[inline(always)]
+    fn passes_over(&self, token: Token, _parent: Token) -> bool {
+        is_plain_token(token)
+    }
+
     // port: TypeInferencePass.FirstScopeBuildingCallback#visit
     fn visit(&mut self, _: &mut NodeTraversal<'_>, _: NodeId, _: Option<NodeId>) {}
 
@@ -676,8 +684,7 @@ mod tests {
     }
 
     fn infer_with_recording(record: bool) -> InferenceResult {
-        let mut compiler = Compiler::new();
-        let script = compiler.parse_test_code(
+        infer(
             r#"
             class C {}
             /** @param {number} declared */ function empty(declared) {}
@@ -690,7 +697,13 @@ mod tests {
                 return unbound ?? result;
             })('abc', {n: 5}, 7);
         "#,
-        );
+            record,
+        )
+    }
+
+    fn infer(source: &str, record: bool) -> InferenceResult {
+        let mut compiler = Compiler::new();
+        let script = compiler.parse_test_code(source);
         let declarations = compiler.parse_synthetic_code(
             "declarations",
             "var value = 1; function hoisted() {} value = 'narrowed';",
@@ -718,6 +731,60 @@ mod tests {
         }
 
         results(compiler, root, pass)
+    }
+
+    /// The scopes, types and warnings are the same when the walks call back at every node.
+    #[test]
+    fn passing_over_expressions_changes_nothing() {
+        use crate::node_traversal::PASS_OVER;
+        use std::sync::atomic::Ordering::Relaxed;
+
+        for source in [
+            // Declarations next to, in and around expressions.
+            "/** @const */ var ns = {};
+             /** @type {number} */ ns.stub;
+             /** @type {string} */ ns[Symbol.iterator];
+             /** @enum {number} */ ns.E = {A: 1, B: 2};
+             /** @enum */ var Alias = ns.E;
+             /** @typedef {{a: number}} */ ns.Def;
+             /** @constructor */ ns.A = function() { /** @type {?string} */ this.name; this.size = 1; };
+             ns.A.prototype.get = function() { return this.name || (this.size, `${this.size + 1}`); };
+             (ns.x = 1, ns.y = /** @type {string} */ (ns.z = 'a'), !(ns.w = [1, ...[2]]));
+             ns.stub ? ns.stub++ : (ns.stub -= 2, typeof ns.stub);
+             if (ns.stub in ns) { let inner = -ns.stub; var hoisted = inner ** 2; }",
+            // Escaped and reassigned names, in every position that assigns.
+            "function outer(p, {q, r: s = p} = {}, ...[t]) {
+               var a = 1, b, c = a + p, o = {}, list = [];
+               let d = () => a = 2, e = () => b + (() => c++)(), f = v => (o.x = v, v);
+               for (o.k in p) { a += o.k; }
+               for (b of list) { list[a] = b; }
+               for (const [i, {j = i}] of list) { [o.m, a] = [j, d]; ({n: o.n, ...c} = p); }
+               function g() { p = null; o.x.y = q; s ||= t; return; }
+               function h() { try { g(); } catch ({message}) { throw a ? message : d(); } }
+               return function bleeding(z = bleeding) { return b && new h(...list)?.[z]; };
+             }
+             outer(1)(outer);",
+            // Classes, object literals and functions below expressions.
+            "/** @constructor */ function Base() {}
+             var K = [1, class Inner extends (0, Base) {
+               static s = [() => 1, {m() { return 1; }}];
+               /** @type {number} */ f = 1 + (function() { return this; }, 2);
+               static { var local = (class { get v() { return -1; } }, 3); }
+               /** @return {string} */ ['c' + 1]() { return (() => { return 'x'; })(); }
+               constructor(a = {b: [function() {}]}) { super(); this.g = a ? {h: a} : null; }
+             }][1];
+             Base.prototype = {/** @type {string} */ a: 'b' + 1, c: !0 && {d: void 0}};
+             lend(1 + 2, /** @lends {Base.prototype} */ ({late: null, later: function() {}}));
+             label: { (function() { return typeof K; })() || K; break label; }
+             switch (K && K.s) { case ns(1n): let sw = /a/ || `b`; default: sw = 2; }",
+        ] {
+            let passed = infer(source, false);
+            PASS_OVER.store(false, Relaxed);
+            let ordinary = infer(source, false);
+            PASS_OVER.store(true, Relaxed);
+            assert!(passed.slots.len() > 5);
+            assert_eq!(passed, ordinary, "{source}");
+        }
     }
 
     fn results(mut compiler: Compiler, root: NodeId, pass: TypeInferencePass) -> InferenceResult {

@@ -44,7 +44,7 @@ use closure_rhino::{
     check_not_null, check_state,
     input_id::{InputId, InputKey},
     js_string::JsString,
-    node::{Ast, NodeId, ScriptRecord, SnapshotUse},
+    node::{Ast, NodeId, ScriptRecord, SnapshotUse, TokenSet},
     qualified_name::QualifiedName,
     token::Token,
 };
@@ -53,7 +53,10 @@ use std::{
     collections::VecDeque,
     ops::{Deref, DerefMut},
     panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
-    sync::{Arc, LazyLock},
+    sync::{
+        Arc, LazyLock,
+        atomic::{AtomicBool, Ordering::Relaxed},
+    },
 };
 
 // Rust-only representations of Java's Object-valued lazy scope stack and of
@@ -171,6 +174,16 @@ pub trait Callback: WalkBranch {
         _root: NodeId,
         _marks: &mut PathMarks,
     ) -> bool {
+        false
+    }
+
+    /// Rust-only (performance divergence): whether `shouldTraverse` returns true and does nothing
+    /// else, and `visit` does nothing, at a node with this token whose parent, in the same scope,
+    /// has the token `parent`. The traversal then goes on with the children of the node without
+    /// calling either (Java calls both at every node). Only for tokens without a handler that
+    /// never create a scope. `CLOSURE_RS_PASS_OVER=off` calls them at every node.
+    #[inline(always)]
+    fn passes_over(&self, _token: Token, _parent: Token) -> bool {
         false
     }
 
@@ -742,6 +755,87 @@ const MAY_CREATE_BLOCK_SCOPE: u8 = 2;
 /// Reference collection can abbreviate subtrees consisting exclusively of these nodes.
 #[allow(dead_code)]
 pub(crate) fn traverses_children_in_order_without_scope(token: Token) -> bool {
+    traversal_token_class(token) == 0
+}
+
+/// Whether traversals ask `Callback::passes_over`; tests compare with the walk that does not.
+pub(crate) static PASS_OVER: LazyLock<AtomicBool> = LazyLock::new(|| {
+    AtomicBool::new(std::env::var("CLOSURE_RS_PASS_OVER").as_deref() != Ok("off"))
+});
+
+/// The operators and names of expressions, for `Callback::passes_over`: none has a handler,
+/// creates a scope or is a statement.
+pub(crate) static EXPRESSION_TOKENS: TokenSet = TokenSet::of(&[
+    Token::NAME,
+    Token::GETPROP,
+    Token::GETELEM,
+    Token::THIS,
+    Token::SUPER,
+    Token::STRING_KEY,
+    Token::NEW,
+    Token::HOOK,
+    Token::COMMA,
+    Token::TYPEOF,
+    Token::DELPROP,
+    Token::IN,
+    Token::INSTANCEOF,
+    Token::AND,
+    Token::OR,
+    Token::COALESCE,
+    Token::NOT,
+    Token::BITNOT,
+    Token::NEG,
+    Token::POS,
+    Token::INC,
+    Token::DEC,
+    Token::ADD,
+    Token::SUB,
+    Token::MUL,
+    Token::DIV,
+    Token::MOD,
+    Token::EXPONENT,
+    Token::BITAND,
+    Token::BITOR,
+    Token::BITXOR,
+    Token::LSH,
+    Token::RSH,
+    Token::URSH,
+    Token::EQ,
+    Token::NE,
+    Token::SHEQ,
+    Token::SHNE,
+    Token::LT,
+    Token::LE,
+    Token::GT,
+    Token::GE,
+    Token::ASSIGN_ADD,
+    Token::ASSIGN_SUB,
+    Token::ASSIGN_MUL,
+    Token::ASSIGN_DIV,
+    Token::ASSIGN_MOD,
+    Token::ASSIGN_EXPONENT,
+    Token::ASSIGN_BITAND,
+    Token::ASSIGN_BITOR,
+    Token::ASSIGN_BITXOR,
+    Token::ASSIGN_LSH,
+    Token::ASSIGN_RSH,
+    Token::ASSIGN_URSH,
+    Token::ASSIGN_AND,
+    Token::ASSIGN_OR,
+    Token::ASSIGN_COALESCE,
+    Token::OPTCHAIN_GETPROP,
+    Token::OPTCHAIN_GETELEM,
+    Token::OPTCHAIN_CALL,
+    Token::ITER_SPREAD,
+    Token::OBJECT_SPREAD,
+    Token::TEMPLATELIT,
+    Token::TEMPLATELIT_SUB,
+]);
+
+/// Whether the plain child loop handles this token and it never creates a scope (inlined
+/// `traverses_children_in_order_without_scope`).
+#[inline(always)]
+pub(crate) fn is_plain_token(token: Token) -> bool {
     traversal_token_class(token) == 0
 }
 
@@ -1813,7 +1907,15 @@ impl<'a> NodeTraversal<'a> {
             let mut child = n.get_first_child(self);
             while let Some(c) = child {
                 let next = c.get_next(self);
-                self.traverse_branch_static(c, Some(n), callback);
+                let child_token = c.get_token(self);
+                if !creates_block_scope
+                    && callback.passes_over(child_token, token_after)
+                    && PASS_OVER.load(Relaxed)
+                {
+                    self.traverse_below_passed(c, child_token, callback);
+                } else {
+                    self.traverse_branch_static(c, Some(n), callback);
+                }
                 child = next;
             }
         }
@@ -1823,6 +1925,23 @@ impl<'a> NodeTraversal<'a> {
         }
         self.current_node = Some(n);
         callback.visit(self, n, parent);
+    }
+
+    /// Rust-only (performance divergence): `traverse_branch_static` of a node the callback passes
+    /// over (`Callback::passes_over`), which has the token `token`.
+    fn traverse_below_passed<C: Callback>(&mut self, n: NodeId, token: Token, callback: &mut C) {
+        debug_assert_eq!(traversal_token_class(token), 0);
+        let mut child = n.get_first_child(self);
+        while let Some(c) = child {
+            let next = c.get_next(self);
+            let child_token = c.get_token(self);
+            if !callback.passes_over(child_token, token) {
+                self.traverse_branch_static(c, Some(n), callback);
+            } else if c.has_children(self) {
+                self.traverse_below_passed(c, child_token, callback);
+            }
+            child = next;
+        }
     }
 
     // port: NodeTraversal#traverseFunction
