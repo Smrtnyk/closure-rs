@@ -21,6 +21,7 @@
 mod clean_subtree;
 mod function_body;
 mod leaf_screen;
+mod tree_screen;
 
 pub use leaf_screen::LeafScreen;
 
@@ -241,7 +242,7 @@ pub struct CollectorCallback<'a, B: Behavior> {
     /// `should_traverse` does not probe `CleanSubtreeCache` and `leaf_screen` a second time.
     skip_clean_subtree_once: Option<NodeId>,
     /// Rust-only (performance divergence): worker-precomputed `leaf_screen` outcomes for this run.
-    prescreened_leaves: LookupMap<NodeId, Option<leaf_screen::PreScreenedLeaf>>,
+    prescreened: LookupMap<NodeId, Option<tree_screen::Screened>>,
     /// Rust-only (performance divergence): worker-precomputed `InferConsts` leaf outcomes.
     precomputed_infer_leaves: LookupMap<NodeId, PrecomputedInferConstLeaf>,
     /// Rust-only (performance divergence): true when `PrecomputePlan::InferConstsLeaf` already
@@ -491,7 +492,7 @@ impl<'a, B: Behavior> ReferenceCollector<'a, B> {
                 screened_vars_scratch: Vec::new(),
                 kept_var_meta: Vec::new(),
                 skip_clean_subtree_once: None,
-                prescreened_leaves: LookupMap::default(),
+                prescreened: LookupMap::default(),
                 precomputed_infer_leaves: LookupMap::default(),
                 infer_leaves_precomputed: false,
                 precomputed_vrc_leaves: LookupMap::default(),
@@ -530,12 +531,13 @@ impl<'a, B: Behavior> ReferenceCollector<'a, B> {
                 kind: cb.behavior.leaf_screen(),
                 cache,
                 seed_all,
+                jumps: cb.collect_hoisted_functions_in_reference_order,
             }
         } else {
             PrecomputePlan::SitesOnly
         };
         let out = function_body::FunctionReferenceCache::precompute_parallel(compiler, root, plan);
-        cb.prescreened_leaves = out.screened;
+        cb.prescreened = out.screened;
         cb.precomputed_infer_leaves = out.infer_leaves;
         cb.infer_leaves_precomputed = out.infer_leaves_precomputed;
         cb.precomputed_vrc_leaves = out.vrc_leaves;
@@ -3412,7 +3414,7 @@ impl<B: Behavior> CollectorCallback<'_, B> {
     }
 
     /// Rust-only (performance divergence): builds `bindings` from `resolved_vars` already
-    /// resolved during `leaf_screen::keep_precomputed` / `screen_and_keep`, avoiding a second
+    /// resolved during `leaf_screen::keep_prescreened` / `screen_and_keep`, avoiding a second
     /// pass of `ScopeId::resolve_name` over `free.first_names` and `free.absent_names`.
     fn fill_kept_bindings_from_vars(
         &mut self,
@@ -3496,8 +3498,8 @@ impl<B: Behavior> CollectorCallback<'_, B> {
         let mut kept = kept;
         if !resolved_ok && !screened_negative && kind != LeafScreen::None {
             let mut resolved_vars = std::mem::take(&mut self.screened_vars_scratch);
-            let screened = match self.prescreened_leaves.remove(&fn_node) {
-                Some(Some(pre)) => leaf_screen::keep_precomputed(
+            let screened = match self.prescreened.remove(&fn_node) {
+                Some(Some(pre)) => leaf_screen::keep_prescreened(
                     t.get_compiler(),
                     cache,
                     fn_node,
@@ -3556,6 +3558,12 @@ impl<B: Behavior> CollectorCallback<'_, B> {
         // or checked declarations into any visible clean outer frames so outer non-leaf functions
         // also survive flag-only passes cleanly.
         if max_note_depth.is_some() {
+            if self.collect_hoisted_functions_in_reference_order
+                && !cache(t.get_compiler()).is_jump_free(fn_node)
+            {
+                // A jump in this function is one in the functions around it.
+                clean_subtree::note_jump(&mut self.frames, i32::MAX);
+            }
             if entry_kind == 0 {
                 clean_subtree::note_flag_sensitive(&mut self.frames);
             } else if entry_kind == 2 {

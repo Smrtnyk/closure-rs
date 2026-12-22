@@ -19,10 +19,12 @@
 //! runs through NodeTraversal, including scope creation and its mutating exit callback.
 
 use super::clean_subtree::{CacheLookup, CacheOf, CleanSubtreeCache};
-use super::leaf_screen::{self, LeafScreen, PreScreenedLeaf};
+use super::leaf_screen::{self, LeafScreen, ScreenEnv};
+use super::tree_screen::{Items, Screened, TreeScreener};
 use crate::abstract_compiler::AbstractCompiler;
 use crate::basic_block::BasicBlock;
 use crate::diagnostic_type::DiagnosticType;
+use crate::inline_variables::InliningBehavior;
 use crate::js_error::JSError;
 use crate::node_util::NodeUtil;
 use crate::parallel_parse::ParallelAnalysisMode;
@@ -99,6 +101,8 @@ pub(super) enum PrecomputePlan {
         kind: LeafScreen,
         cache: CacheOf,
         seed_all: bool,
+        /// Whether the collector collects hoisted functions in reference order.
+        jumps: bool,
     },
     InferConstsLeaf {
         verify_force_small: bool,
@@ -112,7 +116,7 @@ pub(super) enum PrecomputePlan {
 /// single `ReferenceCollector` pass.
 #[derive(Default)]
 pub(super) struct PrecomputeOutput {
-    pub(super) screened: LookupMap<NodeId, Option<PreScreenedLeaf>>,
+    pub(super) screened: LookupMap<NodeId, Option<Screened>>,
     pub(super) infer_leaves: LookupMap<NodeId, PrecomputedInferConstLeaf>,
     pub(super) infer_leaves_precomputed: bool,
     pub(super) vrc_leaves: LookupMap<NodeId, PrecomputedVrcLeaf>,
@@ -506,6 +510,14 @@ impl FunctionBodySites {
     /// scope makes that scope one that declares bindings.
     fn collect_delegating(ast: &Ast, body: NodeId) -> Option<Self> {
         Self::collect_in_mode::<true>(ast, body)
+    }
+
+    pub(super) fn collect_for(ast: &Ast, body: NodeId, delegating: bool) -> Option<Self> {
+        if delegating {
+            Self::collect_delegating(ast, body)
+        } else {
+            Self::collect(ast, body)
+        }
     }
 
     fn collect_in_mode<const DELEGATE: bool>(ast: &Ast, body: NodeId) -> Option<Self> {
@@ -1115,6 +1127,19 @@ impl FunctionReferenceCache {
         })
     }
 
+    /// The kept answer for `body`, with its sites if it has any (delegating ones too), when it was
+    /// made at `stamp`.
+    #[allow(clippy::option_option)]
+    pub(super) fn sites_with_stamp(
+        &self,
+        body: NodeId,
+        stamp: u32,
+    ) -> Option<Option<Arc<FunctionBodySites>>> {
+        self.bodies
+            .get(&body)
+            .and_then(|(kept, sites)| (*kept == stamp).then(|| sites.clone()))
+    }
+
     /// Rust-only (performance divergence): calls `f` with a NAME of every spelling a NAME in the
     /// subtree of `n` has (maybe more than one of a spelling). A block with current sites is not
     /// walked: they list its spellings, and the nodes that hold the others (`SiteKind::Delegate`).
@@ -1436,55 +1461,51 @@ impl FunctionReferenceCache {
             out
         }
 
-        fn collect_all_functions_tagged_in(
+        /// Adds the functions in the subtree of `n` in post-order, each with the number of
+        /// functions directly nested in it, and returns the number of those not nested in another.
+        fn collect_functions_in_post_order(
             ast: &Ast,
             mut n: NodeId,
-            out: &mut Vec<(NodeId, NodeId, bool)>,
-        ) -> bool {
-            let mut has_nested_fn = false;
+            out: &mut Vec<(NodeId, u32)>,
+        ) -> u32 {
+            let mut count = 0u32;
             loop {
                 if !n.subtree_tokens(ast).may_have_function_or_class() {
-                    return has_nested_fn;
+                    return count;
                 }
-                let token = n.get_token(ast);
-                if token == Token::FUNCTION {
-                    let mut fn_has_nested = false;
-                    let mut child = n.get_first_child(ast);
-                    while let Some(c) = child {
-                        if c.get_first_child(ast).is_some() || c.is_function(ast) {
-                            fn_has_nested |= collect_all_functions_tagged_in(ast, c, out);
-                        }
-                        child = c.get_next(ast);
-                    }
-                    if let Some(body) = n.get_last_child(ast)
-                        && body.is_block(ast)
-                        && body.has_children(ast)
-                    {
-                        out.push((n, body, !fn_has_nested));
-                    }
-                    return true;
-                }
+                let is_function = n.is_function(ast);
+                let mut inner = 0u32;
                 let mut child = n.get_first_child(ast);
                 let mut tail = None;
                 while let Some(c) = child {
                     let next = c.get_next(ast);
                     if c.get_first_child(ast).is_some() || c.is_function(ast) {
-                        if next.is_none() {
+                        if next.is_none() && !is_function {
                             tail = Some(c);
                             break;
                         }
-                        has_nested_fn |= collect_all_functions_tagged_in(ast, c, out);
+                        inner += collect_functions_in_post_order(ast, c, out);
                     }
                     child = next;
                 }
+                if is_function {
+                    out.push((n, inner));
+                    return count + 1;
+                }
+                count += inner;
                 match tail {
                     Some(c) => n = c,
-                    None => return has_nested_fn,
+                    None => return count,
                 }
             }
         }
 
-        fn collect_all_functions_tagged(ast: &Ast, root: NodeId) -> Vec<(NodeId, NodeId, bool)> {
+        /// All functions under `root` but those it returns second (the large functions called
+        /// where they are defined that `split_units_with_iifes` finds).
+        fn collect_all_functions_in_post_order(
+            ast: &Ast,
+            root: NodeId,
+        ) -> (Vec<(NodeId, u32)>, Vec<NodeId>) {
             let root_chars = crate::parallel_parse::root_source_chars(ast, root);
             if *crate::parallel_parse::PARALLEL_ANALYSIS != ParallelAnalysisMode::Off
                 && root_chars >= 1_000_000
@@ -1499,24 +1520,22 @@ impl FunctionReferenceCache {
                     8,
                 );
                 if threads > 1
-                    && let Some(mut fns) = crate::parallel_parse::collect_in_unit_order(
+                    && let Some(fns) = crate::parallel_parse::collect_in_unit_order(
                         "closure-reffns-all",
                         threads,
                         &units,
                         |unit, out| {
-                            collect_all_functions_tagged_in(ast, unit, out);
+                            collect_functions_in_post_order(ast, unit, out);
                         },
                     )
                 {
-                    for (fn_node, body, _, _) in split_iifes {
-                        fns.push((fn_node, body, false));
-                    }
-                    return fns;
+                    let split = split_iifes.into_iter().map(|(fn_node, ..)| fn_node);
+                    return (fns, split.collect());
                 }
             }
             let mut out = Vec::new();
-            collect_all_functions_tagged_in(ast, root, &mut out);
-            out
+            collect_functions_in_post_order(ast, root, &mut out);
+            (out, Vec::new())
         }
 
         fn collect_functions_by_height_in(
@@ -1679,6 +1698,42 @@ impl FunctionReferenceCache {
             levels
         }
 
+        /// The functions among `changed` that `cache` does not know as they are now, and those
+        /// around them: what a function is depends on all functions in it.
+        fn changed_functions_and_those_around(
+            compiler: &mut AbstractCompiler,
+            cache: CacheOf,
+            changed: Vec<NodeId>,
+        ) -> Items {
+            let mut items = Items::default();
+            for fn_node in changed {
+                if !fn_node.is_function(compiler) {
+                    continue;
+                }
+                let mut kid = None;
+                let mut n = fn_node;
+                // A function that is itself the root of a detached tree is none to screen.
+                while let Some(parent) = n.get_parent(compiler) {
+                    if n.is_function(compiler) {
+                        if matches!(
+                            CleanSubtreeCache::lookup(compiler, cache, n),
+                            CacheLookup::Miss
+                        ) {
+                            let (index, seen) = items.add_around(n, kid);
+                            if seen {
+                                break;
+                            }
+                            kid = Some(index);
+                        } else {
+                            kid = None;
+                        }
+                    }
+                    n = parent;
+                }
+            }
+            items
+        }
+
         fn precompute_delegating_bodies_parallel(
             compiler: &mut AbstractCompiler,
             fns: &[(NodeId, NodeId)],
@@ -1807,19 +1862,15 @@ impl FunctionReferenceCache {
                 kind,
                 cache,
                 seed_all,
+                jumps,
             } => {
-                if !leaf_screen::seeds_enabled()
-                    || root_chars < 1_000_000
-                    || crate::parallel_parse::parallel_thread_count(usize::MAX, 64, 8) < 2
-                {
+                if !leaf_screen::seeds_enabled() {
                     return Self::precompute_parallel(compiler, root, PrecomputePlan::SitesOnly);
                 }
-                let normalized = compiler.get_life_cycle_stage().is_normalized();
-                // On the first run of an `InlineVariables` mode (`seed_all`), scan all leaf
-                // functions under `root` in parallel so Run 1 screens every clean leaf; on
-                // subsequent runs, query `SyntacticScopeCache::nodes_changed_since` from this
-                // cache's own `last_screen_mark` so intervening `SitesOnly` passes (such as
-                // `collapseObjectLiterals`) never steal changed functions.
+                // On the first run of an `InlineVariables` mode (`seed_all`), screen all functions
+                // under `root`; on later runs, query `SyntacticScopeCache::nodes_changed_since`
+                // from this cache's own `last_screen_mark`, so that intervening `SitesOnly` passes
+                // (such as `collapseObjectLiterals`) never steal changed functions.
                 let prev_mark = cache(compiler).last_screen_mark();
                 let changed_nodes = if !seed_all {
                     prev_mark.and_then(|mark| {
@@ -1837,116 +1888,48 @@ impl FunctionReferenceCache {
                 };
                 let now_mark = SyntacticScopeCache::change_mark(compiler);
                 cache(compiler).set_last_screen_mark(now_mark);
-                let mut out = PrecomputeOutput::default();
-                let candidate_fns: Vec<(NodeId, NodeId, bool)> = match (seed_all, changed_nodes) {
-                    (false, Some(changed)) => {
-                        let mut seen = LookupSet::<NodeId>::default();
-                        let mut cands = Vec::with_capacity(changed.len());
-                        for fn_node in changed {
-                            if fn_node.is_function(compiler)
-                                && seen.insert(fn_node)
-                                && fn_node.get_parent(compiler).is_some()
-                                && let Some(body) = fn_node.get_last_child(compiler)
-                                && body.is_block(compiler)
-                                && body.has_children(compiler)
-                            {
-                                cands.push((fn_node, body, true));
-                            }
-                        }
-                        cands
-                    }
-                    _ => collect_all_functions_tagged(&compiler.ast, root),
-                };
-                type CachedSites = Option<Option<Arc<FunctionBodySites>>>;
-                let mut work: Vec<(NodeId, NodeId, u32, bool, CachedSites)> = Vec::new();
                 SyntacticScopeCache::drain_changes(compiler);
-                let allow_delegating = *super::DELEGATING_SITES;
-                for (fn_node, body, maybe_leaf) in candidate_fns {
-                    if !seed_all
-                        && !matches!(
-                            CleanSubtreeCache::lookup(compiler, cache, fn_node),
-                            CacheLookup::Miss
-                        )
-                    {
-                        continue;
+                let items = match changed_nodes {
+                    Some(changed) => changed_functions_and_those_around(compiler, cache, changed),
+                    None => {
+                        let (functions, split) =
+                            collect_all_functions_in_post_order(&compiler.ast, root);
+                        Items::of_post_order(&functions, &split)
                     }
-                    let stamp = SyntacticScopeCache::cached_subtree_stamp(compiler, body);
-                    let cached = compiler
-                        .function_reference_sites
-                        .bodies
-                        .get(&body)
-                        .and_then(|(old_stamp, sites)| {
-                            (*old_stamp == stamp).then(|| sites.clone())
-                        });
-                    if !maybe_leaf {
-                        out.screened.insert(fn_node, None);
-                        if allow_delegating && cached.is_none() {
-                            work.push((fn_node, body, stamp, false, None));
-                        }
-                        continue;
-                    }
-                    let can_screen = leaf_screen::may_screen(compiler, fn_node);
-                    if matches!(&cached, Some(None))
-                        || matches!(&cached, Some(Some(s)) if s.has_delegates)
-                        || (cached.is_some() && !can_screen)
-                    {
-                        out.screened.insert(fn_node, None);
-                        continue;
-                    }
-                    work.push((fn_node, body, stamp, can_screen, cached));
-                }
-                let threads = crate::parallel_parse::parallel_thread_count(work.len(), 64, 8);
-                if threads < 2 {
-                    return out;
-                }
-                let ast = &compiler.ast;
-                let batches = crate::parallel_parse::run_scoped_indexed(
-                    "closure-leafscreen",
-                    threads,
-                    &work,
-                    |_idx, &(fn_node, body, stamp, can_screen, ref cached)| {
-                        let (fresh_sites, sites) = match cached {
-                            Some(existing) => (false, existing.clone()),
-                            None => {
-                                let collected = if allow_delegating {
-                                    FunctionBodySites::collect_delegating(ast, body)
-                                } else {
-                                    FunctionBodySites::collect(ast, body)
-                                };
-                                (true, collected.map(Arc::new))
-                            }
-                        };
-                        let screened = if can_screen {
-                            sites
-                                .as_ref()
-                                .filter(|s| !s.has_delegates)
-                                .and_then(|sites_arc| {
-                                    leaf_screen::precompute(
-                                        ast,
-                                        fn_node,
-                                        stamp,
-                                        Arc::clone(sites_arc),
-                                        normalized,
-                                        kind,
-                                    )
-                                })
-                        } else {
-                            None
-                        };
-                        Some((fn_node, body, stamp, fresh_sites, sites, screened))
+                };
+                let mut out = PrecomputeOutput::default();
+                // On the compiler thread alone too: a function costs less here than its traversal,
+                // which makes its scopes.
+                let threads = if root_chars < 1_000_000 {
+                    1
+                } else {
+                    crate::parallel_parse::parallel_thread_count(items.len(), 64, 8)
+                };
+                let kept = std::mem::take(cache(compiler));
+                let ast_analyzer = InliningBehavior::ast_analyzer_without_types(compiler);
+                let outcome = TreeScreener {
+                    ast: &compiler.ast,
+                    stamps: &compiler.syntactic_scope_cache,
+                    bodies: &compiler.function_reference_sites,
+                    kept: &kept,
+                    env: ScreenEnv {
+                        kind,
+                        normalized: compiler.get_life_cycle_stage().is_normalized(),
+                        ast_analyzer: ast_analyzer.as_ref(),
                     },
-                );
-                out.screened.reserve(work.len());
-                for batch in batches {
-                    for (_idx, (fn_node, body, stamp, fresh_sites, sites, screened)) in batch {
-                        if fresh_sites {
-                            compiler
-                                .function_reference_sites
-                                .bodies
-                                .insert(body, (stamp, sites));
-                        }
-                        out.screened.insert(fn_node, screened);
-                    }
+                    jumps,
+                    delegating: *super::DELEGATING_SITES,
+                }
+                .run(&items, threads);
+                *cache(compiler) = kept;
+                let bodies = &mut compiler.function_reference_sites.bodies;
+                bodies.reserve(outcome.sites.len());
+                for (body, stamp, sites) in outcome.sites {
+                    bodies.insert(body, (stamp, sites));
+                }
+                out.screened.reserve(outcome.screened.len());
+                for (fn_node, screened) in outcome.screened {
+                    out.screened.insert(fn_node, screened);
                 }
                 out
             }

@@ -33,12 +33,17 @@
 //! (an exported or extern variable, `@noinline`, a weak reference, a parameter changed through
 //! `arguments`), from the alias lookup of an initial value that is a name, and from the side
 //! effects that `canMoveModerately` asks for. The screen refuses a function in which a variable
-//! may get past the cheap refusals of `StandardVarExpert#analyze` and `#analyzeWithInitialValue`
-//! towards an inlining (an initial value that is a name, an immutable value of a constant, a
-//! variable read once or never, never assigned, or initialized with an immutable value or `this`)
-//! and keeps the others: those refuse every variable whatever the refusals above, so the scope
-//! exits change nothing and look up nothing. A parameter is refused at once (its first reference
-//! is in the parameter list), and nothing aliases one inside a function the screen keeps.
+//! may get past the refusals of `StandardVarExpert#analyze` and `#analyzeWithInitialValue`
+//! towards an inlining (an immutable value of a constant, a variable read once whose value may
+//! move to the read or never read, never assigned, or initialized with an immutable value or with
+//! the `this` of the function, and an initial value that is a name) and keeps the others: those
+//! refuse every variable whatever the refusals above, so the scope exits change nothing and look
+//! up no variable outside the function. A name as initial value is let pass when the variable is
+//! assigned twice, which rules out that it is inlined as an alias, and names a variable that is
+//! declared for the whole function. Whether a value may move is asked only with an `AstAnalyzer`
+//! that needs no types (`InliningBehavior::may_move_to_read`); the function is then kept as one
+//! that depends on the side-effect flags in it, as a traversal keeps it. A parameter is refused at
+//! once (`param_name`).
 //!
 //! The free references are those of the spellings that no scope of the function declares (a
 //! parameter, or a `var`, `let` or `const` of the body or of a block in it, the only declarations
@@ -49,10 +54,13 @@
 //! `try_skip_clean_subtree` checks again before it skips). Names that may be implicit variables
 //! (`exports`, `super`, `this`, and `arguments` in an arrow function) are left to the traversal.
 
-use super::clean_subtree::{CacheOf, CleanSubtreeCache, FREE_SITE_LVALUE_BIT, FreeSites};
+use super::clean_subtree::{BASE, CacheOf, CleanSubtreeCache, FREE_SITE_LVALUE_BIT, FreeSites};
 use super::function_body::{FunctionBodySites, FunctionReferenceCache, SiteKind};
+use super::tree_screen::Screened;
 use crate::abstract_compiler::AbstractCompiler;
 use crate::abstract_scope::ImplicitVar;
+use crate::ast_analyzer::AstAnalyzer;
+use crate::inline_variables::InliningBehavior;
 use crate::node_util::NodeUtil;
 use crate::reference::Reference;
 use crate::scope::ScopeId;
@@ -78,19 +86,6 @@ pub enum LeafScreen {
     FreeReferencesOnly,
 }
 
-/// Rust-only (performance divergence): result of running `leaf_screen::screen` in parallel on
-/// `&Ast` workers inside `FunctionReferenceCache::precompute_parallel`.
-pub(super) struct PreScreenedLeaf {
-    body_stamp: u32,
-    sites: Arc<FunctionBodySites>,
-    bindings: Box<[Binding]>,
-    /// Declared locals and their recorded constant-var flags at screening time.
-    screened_decls: Box<[(NodeId, bool)]>,
-    /// Precomputed `FreeSites` for the common case where every `Binding::Free` spelling resolves
-    /// in the enclosing scope.
-    all_resolved_free: FreeSites,
-}
-
 /// Rust-only (performance divergence): constant-var flag predicate read by `leaf_screen`.
 #[inline]
 pub(super) fn is_decl_constant(ast: &Ast, declaration: NodeId) -> bool {
@@ -102,9 +97,6 @@ pub(super) fn is_decl_constant(ast: &Ast, declaration: NodeId) -> bool {
 pub(super) fn seeds_enabled() -> bool {
     *SEEDS
 }
-
-/// No parent in the kept block structure: the block the traversal is in at the function.
-const BASE: u32 = u32::MAX;
 
 /// Whether `fn_node` may be screened: a function with plain parameters, no name of its own scope
 /// (a function expression's name) and a body that is a block. The caller checks that no function
@@ -127,15 +119,62 @@ pub(super) fn may_screen(ast: &Ast, fn_node: NodeId) -> bool {
     }
     let mut param = params.get_first_child(ast);
     while let Some(p) = param {
-        if !p.is_name(ast)
-            || p.has_children(ast)
-            || p.string_payload(ast).is_none_or(|s| s.is_empty())
-        {
+        if param_name(ast, p).is_none_or(|n| n.string_payload(ast).is_none_or(|s| s.is_empty())) {
             return false;
         }
         param = p.get_next(ast);
     }
     true
+}
+
+/// The NAME of a parameter that is a name, a rest parameter or has a default value in which
+/// there is no name and no function: then the parameter list holds no other reference, and
+/// InlineVariables refuses the parameter whatever its references (a NAME below a PARAM_LIST, a
+/// DEFAULT_VALUE or an ITER_REST is no declaration `isValidDeclaration` accepts and has no value).
+pub(super) fn param_name(ast: &Ast, param: NodeId) -> Option<NodeId> {
+    fn has_no_name(ast: &Ast, n: NodeId) -> bool {
+        if matches!(
+            n.get_token(ast),
+            Token::NAME | Token::FUNCTION | Token::CLASS | Token::IMPORT_STAR
+        ) {
+            return false;
+        }
+        let mut child = n.get_first_child(ast);
+        while let Some(c) = child {
+            if !has_no_name(ast, c) {
+                return false;
+            }
+            child = c.get_next(ast);
+        }
+        true
+    }
+    let name = match param.get_token(ast) {
+        Token::NAME => param,
+        Token::ITER_REST => param.get_first_child(ast)?,
+        Token::DEFAULT_VALUE => {
+            let name = param.get_first_child(ast)?;
+            if !has_no_name(ast, name.get_next(ast)?) {
+                return None;
+            }
+            name
+        }
+        _ => return None,
+    };
+    (name.is_name(ast) && !name.has_children(ast)).then_some(name)
+}
+
+/// In the block of a reference: it is in a function nested in the one being screened.
+pub(super) const NESTED: u32 = 1 << 31;
+
+/// What a screen reads besides the function.
+#[derive(Clone, Copy)]
+pub(super) struct ScreenEnv<'a> {
+    pub(super) kind: LeafScreen,
+    /// Whether every declared name is unique.
+    pub(super) normalized: bool,
+    /// `InliningBehavior::ast_analyzer_without_types`, for a screen that may ask it whether a value
+    /// can move; otherwise a variable for which that decides is left to the traversal.
+    pub(super) ast_analyzer: Option<&'a AstAnalyzer>,
 }
 
 /// What a spelling of a screened body is bound to.
@@ -164,16 +203,19 @@ struct ScreenScratch {
 /// whose body has the sites `sites`, when the scope exits of InlineVariables in it change nothing
 /// and look up no variable (see the module comment); `None` when that is not shown. `normalized`:
 /// whether every declared name is unique, so that a spelling declared in a nested scope names one
-/// variable. Also returns the `(declaration_node, is_constant)` list for flag-only cache survival.
-type ScreenedDecls = Box<[(NodeId, bool)]>;
+/// variable. Also returns the `(declaration_node, is_constant)` list for flag-only cache survival,
+/// or, with an empty list, that the answer depends on other flags too.
+pub(super) type ScreenedDecls = Box<[(NodeId, bool)]>;
 
 fn screen(
     ast: &Ast,
     fn_node: NodeId,
     sites: &FunctionBodySites,
-    normalized: bool,
-    kind: LeafScreen,
-) -> Option<(Vec<Binding>, ScreenedDecls)> {
+    env: ScreenEnv<'_>,
+) -> Option<(Vec<Binding>, ScreenedDecls, bool)> {
+    let ScreenEnv {
+        kind, normalized, ..
+    } = env;
     if sites.has_delegates
         || (sites.declares_in_nested_scopes && (sites.nested_names_escape || !normalized))
     {
@@ -184,7 +226,7 @@ fn screen(
     let mut param_names: Vec<&JsString> = Vec::new();
     let mut param = params.get_first_child(ast);
     while let Some(p) = param {
-        let spelling = p.get_string_ref(ast);
+        let spelling = param_name(ast, p)?.get_string_ref(ast);
         if ImplicitVar::of(spelling).is_some() || param_names.contains(&spelling) {
             return None;
         }
@@ -226,7 +268,7 @@ fn screen(
     }
 
     if declared_count == 0 || matches!(kind, LeafScreen::FreeReferencesOnly | LeafScreen::None) {
-        return Some((bindings, Box::new([])));
+        return Some((bindings, Box::new([]), false));
     }
 
     thread_local! {
@@ -249,7 +291,7 @@ fn screen(
         && !screened_decls.iter().any(|&(_, is_const)| is_const)
     {
         SCRATCH.set(Some(scratch));
-        return Some((bindings, screened_decls.into_boxed_slice()));
+        return Some((bindings, screened_decls.into_boxed_slice(), false));
     }
     if scratch.refs.len() < declared_count {
         scratch.refs.resize_with(declared_count, Vec::new);
@@ -291,16 +333,29 @@ fn screen(
         }
     }
 
+    let mut flag_sensitive = false;
     if ok {
+        let body = fn_node.get_last_child(ast);
+        let is_local = |name: NodeId| {
+            let spelling = name.get_string_ref(ast);
+            let slot = sites
+                .first_names
+                .iter()
+                .position(|n| n.get_string_ref(ast) == spelling);
+            match slot.map(|slot| bindings[slot]) {
+                None | Some(Binding::Free) => false,
+                Some(Binding::Param) => true,
+                Some(Binding::Declared(declaration)) => {
+                    let statement = declaration.get_parent(ast);
+                    statement.is_some_and(|s| s.is_var(ast) || s.get_parent(ast) == body)
+                }
+            }
+        };
         ok = screened_decls
             .iter()
             .zip(&scratch.refs)
-            .all(|(&(_, is_const), refs)| match kind {
-                LeafScreen::InlineVariables => is_refused(ast, is_const, refs) == Some(true),
-                LeafScreen::InlineVariablesConstantsOnly => {
-                    is_refused_constants_only(ast, is_const, refs) == Some(true)
-                }
-                LeafScreen::FreeReferencesOnly | LeafScreen::None => unreachable!(),
+            .all(|(&(_, is_const), refs)| {
+                is_refused_in(ast, env, is_const, refs, &is_local, &mut flag_sensitive)
             });
     }
 
@@ -312,7 +367,10 @@ fn screen(
     if !ok {
         return None;
     }
-    Some((bindings, screened_decls.into_boxed_slice()))
+    if flag_sensitive {
+        screened_decls = Vec::new();
+    }
+    Some((bindings, screened_decls.into_boxed_slice(), flag_sensitive))
 }
 
 /// The free references the frame of the screened leaf function `fn_node` notes (`clean_subtree`):
@@ -434,9 +492,19 @@ fn is_refused_constants_only(ast: &Ast, is_constant: bool, refs: &[(NodeId, u32)
 
 /// Whether `StandardVarExpert#analyze` refuses the variable declared at `declaration` whose
 /// references, in the order the collector adds them and each with its basic block, are `refs`,
-/// without an alias lookup and before any check that may inline it (`None` for a shape the
-/// analysis would reject with an exception, left to the traversal).
-fn is_refused(ast: &Ast, is_constant: bool, refs: &[(NodeId, u32)]) -> Option<bool> {
+/// whatever becomes of the variable it is an alias of (`None` for a shape the analysis would reject
+/// with an exception, left to the traversal). `is_local`: whether a name in the function is a
+/// variable of its body's scope or a parameter, so visible from every scope in the function (the
+/// analysis looks an alias up in the scope of the variable, not where the value is); `flag_sensitive` is set when the side effects of what lies between the value
+/// and its read decide.
+fn is_refused(
+    ast: &Ast,
+    ast_analyzer: Option<&AstAnalyzer>,
+    is_constant: bool,
+    refs: &[(NodeId, u32)],
+    is_local: &dyn Fn(NodeId) -> bool,
+    flag_sensitive: &mut bool,
+) -> Option<bool> {
     let node = |i: usize| refs[i].0;
     let initialization = if is_constant {
         (0..refs.len()).find(|&i| {
@@ -452,10 +520,16 @@ fn is_refused(ast: &Ast, is_constant: bool, refs: &[(NodeId, u32)]) -> Option<bo
         None
     };
     let init_value = initialization.and_then(|i| NodeUtil::get_r_value_of_l_value(ast, node(i)));
-    if let Some(value) = init_value
-        && (value.is_name(ast) || (is_constant && NodeUtil::is_immutable_value(ast, value)))
-    {
-        return Some(false);
+    if let Some(value) = init_value {
+        if is_constant && NodeUtil::is_immutable_value(ast, value) {
+            return Some(false);
+        }
+        // An alias is analyzed when the variable it names is done, as another variable then, unless
+        // it is well defined, which takes that it is assigned once. One of a variable of the
+        // function is analyzed before the scopes of the function are left.
+        if value.is_name(ast) && !(is_assigned_twice(ast, refs) && is_local(value)) {
+            return Some(false);
+        }
     }
     // `analyzeWithInitialValue`.
     if refs.len() > 1
@@ -464,7 +538,12 @@ fn is_refused(ast: &Ast, is_constant: bool, refs: &[(NodeId, u32)]) -> Option<bo
         let (Some(initialization), Some(value)) = (initialization, init_value) else {
             return Some(false);
         };
-        if never_assigned || NodeUtil::is_immutable_value(ast, value) || value.is_this(ast) {
+        if never_assigned || NodeUtil::is_immutable_value(ast, value) {
+            return Some(false);
+        }
+        // A reference in a nested function has another hoist scope than the declaration
+        // (`ReferenceCollection#isThisRebound`).
+        if value.is_this(ast) && !refs.iter().any(|&(_, block)| block & NESTED != 0) {
             return Some(false);
         }
         let first_read = if initialization == 0 { 1 } else { 2 };
@@ -487,13 +566,30 @@ fn is_refused(ast: &Ast, is_constant: bool, refs: &[(NodeId, u32)]) -> Option<bo
                             p.is_call(ast) && p.get_first_child(ast) == Some(read)
                         }));
                 if !refused {
-                    return Some(false);
+                    if value.is_function(ast) {
+                        return Some(false);
+                    }
+                    let ast_analyzer = ast_analyzer?;
+                    *flag_sensitive = true;
+                    if InliningBehavior::may_move_to_read(ast, ast_analyzer, value, init, read) {
+                        return Some(false);
+                    }
                 }
             }
             _ => {}
         }
     }
     Some(true)
+}
+
+/// Whether `ReferenceCollection#getOneAndOnlyAssignment` finds more than one assignment.
+fn is_assigned_twice(ast: &Ast, refs: &[(NodeId, u32)]) -> bool {
+    refs.iter()
+        .filter(|&&(r, _)| {
+            Reference::is_lvalue_node(ast, r) || Reference::is_initializing_declaration_node(ast, r)
+        })
+        .nth(1)
+        .is_some()
 }
 
 /// `ReferenceCollection#isInitializingAssignmentAt` over the NAMEs of the references.
@@ -575,92 +671,102 @@ fn all_references_are_valid(
 static SEEDS: std::sync::LazyLock<bool> =
     std::sync::LazyLock::new(|| std::env::var("CLOSURE_RS_CLEAN_SEEDS").as_deref() != Ok("off"));
 
-/// Rust-only (performance divergence): runs `screen` and builds `all_resolved_free` on an `&Ast`
-/// worker inside `FunctionReferenceCache::precompute_parallel`.
-pub(super) fn precompute(
+/// `screen` for a leaf function: its free references, with every free spelling taken to resolve,
+/// and its declared variables with their constant-var flags.
+pub(super) fn screen_leaf(
     ast: &Ast,
     fn_node: NodeId,
-    body_stamp: u32,
-    sites: Arc<FunctionBodySites>,
-    normalized: bool,
-    kind: LeafScreen,
-) -> Option<PreScreenedLeaf> {
-    if !may_screen(ast, fn_node) {
-        return None;
-    }
-    let (bindings, screened_decls) = screen(ast, fn_node, &sites, normalized, kind)?;
-    let all_resolved_free = free_sites(ast, fn_node, &sites, &bindings, None)?;
-    Some(PreScreenedLeaf {
-        body_stamp,
-        sites,
-        bindings: bindings.into_boxed_slice(),
+    sites: &FunctionBodySites,
+    env: ScreenEnv<'_>,
+) -> Option<(FreeSites, ScreenedDecls, bool)> {
+    let (bindings, screened_decls, flag_sensitive) = screen(ast, fn_node, sites, env)?;
+    Some((
+        free_sites(ast, fn_node, sites, &bindings, None)?,
         screened_decls,
-        all_resolved_free,
-    })
+        flag_sensitive,
+    ))
 }
 
-/// Rust-only (performance divergence): finishes keeping a worker-precomputed `PreScreenedLeaf`
-/// once the traversal reaches `fn_node` with `enclosing` scope. Returns the stored
-/// `Arc<FreeSites>` and populates `resolved_vars` with the resolved `VarId` for each entry in
-/// `FreeSites::first_names` so the caller skips redundant cache lookup and name resolution.
-pub(super) fn keep_precomputed(
+/// Whether a scope exit of the pass `kind` stands for refuses a variable with these references
+/// (see `is_refused`).
+pub(super) fn is_refused_in(
+    ast: &Ast,
+    env: ScreenEnv<'_>,
+    is_constant: bool,
+    refs: &[(NodeId, u32)],
+    is_local: &dyn Fn(NodeId) -> bool,
+    flag_sensitive: &mut bool,
+) -> bool {
+    let refused = match env.kind {
+        LeafScreen::InlineVariables => is_refused(
+            ast,
+            env.ast_analyzer,
+            is_constant,
+            refs,
+            is_local,
+            flag_sensitive,
+        ),
+        LeafScreen::InlineVariablesConstantsOnly => {
+            is_refused_constants_only(ast, is_constant, refs)
+        }
+        LeafScreen::FreeReferencesOnly | LeafScreen::None => Some(true),
+    };
+    refused == Some(true)
+}
+
+/// Rust-only (performance divergence): keeps the function `fn_node`, which was screened before the
+/// traversal, once the traversal reaches it with `enclosing` the scope around it, if it is
+/// unchanged. Returns the stored `Arc<FreeSites>` and fills `resolved_vars` with the resolved
+/// `VarId` of each entry in `FreeSites::first_names`, so that the caller need not look them up.
+pub(super) fn keep_prescreened(
     compiler: &mut AbstractCompiler,
     cache: CacheOf,
     fn_node: NodeId,
     enclosing: ScopeId,
-    pre: PreScreenedLeaf,
+    screened: Screened,
     resolved_vars: &mut Vec<VarId>,
 ) -> Option<(Arc<FreeSites>, u8)> {
-    let body = fn_node.get_last_child(compiler).expect("function body");
-    if SyntacticScopeCache::subtree_stamp(compiler, body) != pre.body_stamp {
+    if SyntacticScopeCache::deep_function_stamp(compiler, fn_node) != screened.stamp {
         return None;
     }
-    let fn_deep_stamp = compiler.syntactic_scope_cache.recorded_deep_stamp(fn_node);
     resolved_vars.clear();
-    // Fast path (99.9% of screened functions): resolve only the deduplicated free spellings in
-    // `all_resolved_free.first_names`, skipping all `Param`/`Declared` entries in `pre.bindings`.
-    let mut all_resolved = true;
-    for &name in &pre.all_resolved_free.first_names {
+    let mut absent: Vec<bool> = Vec::new();
+    for (slot, &name) in screened.free.first_names.iter().enumerate() {
         match enclosing.get_var_of_node(compiler, name) {
-            Some(var) => resolved_vars.push(var),
+            Some(var) => {
+                resolved_vars.push(var);
+                if !absent.is_empty() {
+                    absent.push(false);
+                }
+            }
             None => {
-                all_resolved = false;
-                break;
+                absent.resize(slot, false);
+                absent.push(true);
             }
         }
     }
-    let free = if all_resolved {
-        pre.all_resolved_free
-    } else {
-        resolved_vars.clear();
-        let mut resolves = vec![false; pre.bindings.len()];
-        for (idx, (&binding, &name)) in pre.bindings.iter().zip(&pre.sites.first_names).enumerate()
-        {
-            if binding == Binding::Free
-                && let Some(var) = enclosing.get_var_of_node(compiler, name)
-            {
-                resolved_vars.push(var);
-                resolves[idx] = true;
-            }
+    for &name in &screened.free.absent_names {
+        if enclosing.get_var_of_node(compiler, name).is_some() {
+            return None;
         }
-        free_sites(
-            compiler,
-            fn_node,
-            &pre.sites,
-            &pre.bindings,
-            Some(&resolves),
-        )?
+    }
+    let free = if absent.is_empty() {
+        screened.free
+    } else {
+        screened.free.without(&absent)
     };
     debug_assert_eq!(resolved_vars.len(), free.first_names.len());
-    let screened_kind = if pre.screened_decls.is_empty() { 1 } else { 2 };
+    let screened_kind = CleanSubtreeCache::screened_kind(screened.flag_sensitive, &screened.decls);
     Some((
         CleanSubtreeCache::keep_screened_with_stamp(
             compiler,
             cache,
             fn_node,
-            fn_deep_stamp,
+            screened.stamp,
             free,
-            pre.screened_decls,
+            screened.decls,
+            screened_kind,
+            screened.jump_free,
         ),
         screened_kind,
     ))
@@ -693,9 +799,13 @@ pub(super) fn screen_and_keep(
             CleanSubtreeCache::keep_screened_negative_non_leaf(compiler, cache, fn_node);
             return None;
         };
-        let normalized = compiler.get_life_cycle_stage().is_normalized();
-        let Some((bindings, screened_decls)) = screen(compiler, fn_node, &sites, normalized, kind)
-        else {
+        let env = ScreenEnv {
+            kind,
+            normalized: compiler.get_life_cycle_stage().is_normalized(),
+            ast_analyzer: None,
+        };
+        // Without an analyzer no answer depends on the flags it reads.
+        let Some((bindings, screened_decls, false)) = screen(compiler, fn_node, &sites, env) else {
             CleanSubtreeCache::keep_screened_negative(compiler, cache, fn_node);
             return None;
         };
@@ -730,6 +840,12 @@ mod tests {
     use super::*;
     use crate::{compiler_options::CompilerOptions, source_file::SourceFile};
 
+    const FREE_REFERENCES: ScreenEnv<'_> = ScreenEnv {
+        kind: LeafScreen::FreeReferencesOnly,
+        normalized: true,
+        ast_analyzer: None,
+    };
+
     fn parse_function(source: &str) -> (AbstractCompiler, NodeId, Arc<FunctionBodySites>) {
         let mut compiler = AbstractCompiler::new();
         let file = SourceFile::from_code("input.js", source);
@@ -756,14 +872,7 @@ mod tests {
                 known();
             }",
         );
-        let (bindings, _) = screen(
-            &compiler,
-            function,
-            &sites,
-            true,
-            LeafScreen::FreeReferencesOnly,
-        )
-        .unwrap();
+        let (bindings, ..) = screen(&compiler, function, &sites, FREE_REFERENCES).unwrap();
         let spellings = |nodes: &[NodeId]| {
             nodes
                 .iter()
@@ -793,6 +902,13 @@ mod tests {
         );
         assert_eq!(partial.blocks.len(), 4);
         assert_eq!(partial.lvalue_slot_mask, 2);
+        // Taking the names that resolve to nothing out of all is the same.
+        let absent: Vec<_> = all
+            .first_names
+            .iter()
+            .map(|n| !partial.first_names.contains(n))
+            .collect();
+        assert_eq!(all.without(&absent), partial);
         let references = partial
             .sites
             .iter()
@@ -808,6 +924,7 @@ mod tests {
         let empty = free_sites(&compiler, function, &sites, &bindings, Some(&none)).unwrap();
         assert_eq!(empty.absent_names, all.first_names);
         assert!(empty.blocks.is_empty());
+        assert_eq!(all.without(&vec![true; all.first_names.len()]), empty);
         assert!(empty.sites.is_empty());
     }
 
@@ -819,14 +936,7 @@ mod tests {
             .join(",");
         let (compiler, function, sites) =
             parse_function(&format!("function f() {{ use({names}); v62++; v69++; }}"));
-        let (bindings, _) = screen(
-            &compiler,
-            function,
-            &sites,
-            true,
-            LeafScreen::FreeReferencesOnly,
-        )
-        .unwrap();
+        let (bindings, ..) = screen(&compiler, function, &sites, FREE_REFERENCES).unwrap();
         let mut resolves = vec![true; bindings.len()];
         resolves[0] = false;
         let free = free_sites(&compiler, function, &sites, &bindings, Some(&resolves)).unwrap();
@@ -835,5 +945,9 @@ mod tests {
         assert_eq!(free.lvalue_slot_mask, (1 << 62) | (1 << 63));
         assert_eq!(free.sites[70].1, FREE_SITE_LVALUE_BIT | 62);
         assert_eq!(free.sites[71].1, FREE_SITE_LVALUE_BIT | 69);
+        let all = free_sites(&compiler, function, &sites, &bindings, None).unwrap();
+        let mut absent = vec![false; bindings.len()];
+        absent[0] = true;
+        assert_eq!(all.without(&absent), free);
     }
 }

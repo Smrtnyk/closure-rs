@@ -21,6 +21,7 @@
 //! Java's iterators hold their nodes; the arena convention passes the `Ast` (or the compiler) to
 //! `has_next`/`next`. `remove` is not provided (Java throws UnsupportedOperationException).
 use crate::abstract_compiler::AbstractCompiler;
+use crate::ast_analyzer::{AstAnalyzer, AstAnalyzerContext};
 use crate::node_util::NodeUtil;
 use closure_rhino::check_argument;
 use closure_rhino::node::{Ast, NodeId};
@@ -135,14 +136,27 @@ impl LocalVarMotion {
         var: NodeId,
         block: NodeId,
     ) -> Self {
-        check_argument!(NodeUtil::is_name_declaration(compiler, Some(var)));
-        check_argument!(NodeUtil::is_statement(compiler, var));
+        let ast_analyzer = compiler.get_ast_analyzer();
+        Self::for_var_in(compiler, ast_analyzer, name, var, block)
+    }
+
+    /// Rust-only: `for_var` with the compiler's `AstAnalyzer`, on whatever holds the AST.
+    pub(crate) fn for_var_in<C: AstAnalyzerContext + ?Sized>(
+        cx: &mut C,
+        ast_analyzer: AstAnalyzer,
+        name: NodeId,
+        var: NodeId,
+        block: NodeId,
+    ) -> Self {
+        let ast = cx.get_ast();
+        check_argument!(NodeUtil::is_name_declaration(ast, Some(var)));
+        check_argument!(NodeUtil::is_statement(ast, var));
         // The FunctionlessLocalScope must start at "name" as this may be used
         // before the Normalize pass, and thus the VAR node may define multiple
         // names and the "name" node may have siblings.  The actual assigned
         // value is skipped as it is a child of name.
-        let iterator = FunctionlessLocalScope::new(compiler, &[name, var, block]);
-        Self::new(compiler, name, iterator)
+        let iterator = FunctionlessLocalScope::new(ast, &[name, var, block]);
+        Self::new(cx, ast_analyzer, name, iterator)
     }
 
     /// `name` is the name node of the assignment target, `assign` the ASSIGN, `expr` the
@@ -155,27 +169,42 @@ impl LocalVarMotion {
         expr: NodeId,
         block: NodeId,
     ) -> Self {
-        check_argument!(assign.is_assign(compiler));
-        check_argument!(expr.is_expr_result(compiler));
+        let ast_analyzer = compiler.get_ast_analyzer();
+        Self::for_assign_in(compiler, ast_analyzer, name, assign, expr, block)
+    }
+
+    /// Rust-only: `for_assign` with the compiler's `AstAnalyzer`, on whatever holds the AST.
+    pub(crate) fn for_assign_in<C: AstAnalyzerContext + ?Sized>(
+        cx: &mut C,
+        ast_analyzer: AstAnalyzer,
+        name: NodeId,
+        assign: NodeId,
+        expr: NodeId,
+        block: NodeId,
+    ) -> Self {
+        let ast = cx.get_ast();
+        check_argument!(assign.is_assign(ast));
+        check_argument!(expr.is_expr_result(ast));
         // The FunctionlessLocalScope must start at "assign", to skip the value
         // assigned to "name" (which would be its sibling).
-        let iterator = FunctionlessLocalScope::new(compiler, &[assign, expr, block]);
-        Self::new(compiler, name, iterator)
+        let iterator = FunctionlessLocalScope::new(ast, &[assign, expr, block]);
+        Self::new(cx, ast_analyzer, name, iterator)
     }
 
     // port: NodeIterators.LocalVarMotion#LocalVarMotion
-    fn new(
-        compiler: &mut AbstractCompiler,
+    fn new<C: AstAnalyzerContext + ?Sized>(
+        cx: &mut C,
+        ast_analyzer: AstAnalyzer,
         name_node: NodeId,
         iterator: FunctionlessLocalScope,
     ) -> Self {
-        check_argument!(name_node.is_name(compiler));
-        let value_node = NodeUtil::get_assigned_value(compiler, name_node);
+        let ast = cx.get_ast();
+        check_argument!(name_node.is_name(ast));
+        let value_node = NodeUtil::get_assigned_value(ast, name_node);
         // checkNotNull(compiler): a Rust reference is never null.
-        let var_name = name_node.get_string(compiler);
-        let ast_analyzer = compiler.get_ast_analyzer();
-        let value_has_side_effects = value_node
-            .is_some_and(|value_node| ast_analyzer.may_have_side_effects(compiler, value_node));
+        let var_name = name_node.get_string(ast);
+        let value_has_side_effects =
+            value_node.is_some_and(|value_node| ast_analyzer.may_have_side_effects(cx, value_node));
         let mut motion = Self {
             ast_analyzer,
             value_has_side_effects,
@@ -183,7 +212,7 @@ impl LocalVarMotion {
             var_name,
             look_ahead: None,
         };
-        motion.advance_look_ahead(compiler, true);
+        motion.advance_look_ahead(cx, true);
         motion
     }
 
@@ -204,14 +233,15 @@ impl LocalVarMotion {
 
     // port: NodeIterators.LocalVarMotion#next
     #[allow(clippy::should_implement_trait)]
-    pub fn next(&mut self, compiler: &mut AbstractCompiler) -> Option<NodeId> {
+    pub fn next<C: AstAnalyzerContext + ?Sized>(&mut self, cx: &mut C) -> Option<NodeId> {
         let next = self.look_ahead;
-        self.advance_look_ahead(compiler, false);
+        self.advance_look_ahead(cx, false);
         next
     }
 
     // port: NodeIterators.LocalVarMotion#advanceLookAhead
-    fn advance_look_ahead(&mut self, compiler: &mut AbstractCompiler, at_start: bool) {
+    fn advance_look_ahead<C: AstAnalyzerContext + ?Sized>(&mut self, cx: &mut C, at_start: bool) {
+        let ast = cx.get_ast();
         if !at_start {
             if self.look_ahead.is_none() {
                 return;
@@ -220,20 +250,20 @@ impl LocalVarMotion {
             // Don't advance past a reference to the variable that we're trying
             // to inline.
             let cur_node = self.iterator.current();
-            if cur_node.is_name(compiler) && self.var_name == cur_node.get_string(compiler) {
+            if cur_node.is_name(ast) && self.var_name == cur_node.get_string(ast) {
                 self.look_ahead = None;
                 return;
             }
         }
 
-        if !self.iterator.has_next(compiler) {
+        if !self.iterator.has_next(ast) {
             self.look_ahead = None;
             return;
         }
 
-        let next_node = self.iterator.next(compiler);
-        let next_parent = self.iterator.current_parent(compiler);
-        let type_ = next_node.get_token(compiler);
+        let next_node = self.iterator.next(ast);
+        let next_parent = self.iterator.current_parent(ast);
+        let type_ = next_node.get_token(ast);
 
         if self.value_has_side_effects {
             // Reject anything that might read state
@@ -241,26 +271,26 @@ impl LocalVarMotion {
 
             if
             // Any read of a different variable.
-            (next_node.is_name(compiler) && self.var_name != next_node.get_string(compiler))
+            (next_node.is_name(ast) && self.var_name != next_node.get_string(ast))
                 // Any read of a property.
-                || (next_node.is_get_prop(compiler)
-                    || next_node.is_get_elem(compiler)
-                    || next_node.is_opt_chain_get_prop(compiler)
-                    || next_node.is_opt_chain_get_elem(compiler))
+                || (next_node.is_get_prop(ast)
+                    || next_node.is_get_elem(ast)
+                    || next_node.is_opt_chain_get_prop(ast)
+                    || next_node.is_opt_chain_get_elem(ast))
             {
                 // If this is a simple assign, we'll be ok.
                 if next_parent.is_none()
                     || !NodeUtil::is_name_decl_or_simple_assign_lhs(
-                        compiler,
+                        ast,
                         next_node,
                         next_parent.unwrap(),
                     )
                 {
                     reads_state = true;
                 }
-            } else if next_node.is_call(compiler)
-                || next_node.is_new(compiler)
-                || next_node.is_opt_chain_call(compiler)
+            } else if next_node.is_call(ast)
+                || next_node.is_new(ast)
+                || next_node.is_opt_chain_call(ast)
             {
                 // This isn't really an important case. In most cases when we use
                 // CALL or NEW, we're invoking it on a NAME or a GETPROP. And in the
@@ -284,9 +314,9 @@ impl LocalVarMotion {
         //   alert(a);
         if (self
             .ast_analyzer
-            .node_type_may_have_side_effects(compiler, next_node)
+            .node_type_may_have_side_effects(cx, next_node)
             && type_ != Token::NAME)
-            || (type_ == Token::NAME && next_parent.unwrap().is_catch(compiler))
+            || (type_ == Token::NAME && next_parent.unwrap().is_catch(cx.get_ast()))
         {
             self.look_ahead = None;
             return;

@@ -38,6 +38,7 @@
 use crate::abstract_compiler::AbstractCompiler;
 use crate::abstract_var::AbstractVar;
 use crate::accessor_summary::AccessorSummary;
+use crate::ast_analyzer::{AstAnalyzer, AstAnalyzerContext, TypedAstAnalyzerContext};
 use crate::basic_block::BasicBlock;
 use crate::compiler_pass::CompilerPass;
 use crate::node_iterators::LocalVarMotion;
@@ -632,7 +633,7 @@ struct PendingLeafRecord {
 
 /// Builds up information about nodes in each scope. When exiting the scope, inspects all
 /// variables in that scope, and inlines any that we can.
-struct InliningBehavior {
+pub(crate) struct InliningBehavior {
     mode: Mode,
     use_cache: bool,
     export_tests_are_pure: bool,
@@ -1895,34 +1896,44 @@ impl InliningBehavior {
         initialization: &Reference,
         reference: &Reference,
     ) -> (bool, NodeId, MotionStop) {
-        let mut it =
-            if NodeUtil::is_name_declaration(compiler, Some(initialization.get_parent(compiler))) {
-                let name = initialization.get_node(); // NAME
-                let var = initialization.get_parent(compiler); // VAR/LET/CONST
-                let block = initialization.get_grandparent(compiler).unwrap(); // VAR/LET/CONST container
-                LocalVarMotion::for_var(compiler, name, var, block)
-            } else if initialization.get_parent(compiler).is_assign(compiler) {
-                check_state!(
-                    initialization
-                        .get_grandparent(compiler)
-                        .unwrap()
-                        .is_expr_result(compiler)
-                );
-                let name = initialization.get_node(); // NAME
-                let assign = initialization.get_parent(compiler); // ASSIGN
-                let expr = initialization.get_grandparent(compiler).unwrap(); // EXPR_RESULT
-                let block = expr.get_parent(compiler).unwrap(); // EXPR container
-                LocalVarMotion::for_assign(compiler, name, assign, expr, block)
-            } else {
-                panic!(
-                    "Unexpected initialization parent\n{}",
-                    initialization.get_parent(compiler).to_string_tree(compiler)
-                );
-            };
-        let target_name = reference.get_node();
+        let ast_analyzer = compiler.get_ast_analyzer();
+        Self::walk_moderately_in(
+            compiler,
+            ast_analyzer,
+            initialization.get_node(),
+            reference.get_node(),
+        )
+    }
+
+    /// `walk_moderately` for the NAMEs of the two references, with the compiler's `AstAnalyzer`,
+    /// on whatever holds the AST.
+    fn walk_moderately_in<C: AstAnalyzerContext + ?Sized>(
+        cx: &mut C,
+        ast_analyzer: AstAnalyzer,
+        name: NodeId,
+        target_name: NodeId,
+    ) -> (bool, NodeId, MotionStop) {
+        let ast = cx.get_ast();
+        let parent = name.get_parent(ast).unwrap();
+        let mut it = if NodeUtil::is_name_declaration(ast, Some(parent)) {
+            let var = parent; // VAR/LET/CONST
+            let block = var.get_parent(ast).unwrap(); // VAR/LET/CONST container
+            LocalVarMotion::for_var_in(cx, ast_analyzer, name, var, block)
+        } else if parent.is_assign(ast) {
+            let assign = parent; // ASSIGN
+            let expr = assign.get_parent(ast).unwrap(); // EXPR_RESULT
+            check_state!(expr.is_expr_result(ast));
+            let block = expr.get_parent(ast).unwrap(); // EXPR container
+            LocalVarMotion::for_assign_in(cx, ast_analyzer, name, assign, expr, block)
+        } else {
+            panic!(
+                "Unexpected initialization parent\n{}",
+                parent.to_string_tree(ast)
+            );
+        };
         let mut steps = 0;
         while it.has_next() {
-            let cur_node = it.next(compiler);
+            let cur_node = it.next(cx);
             if cur_node == Some(target_name) {
                 return (true, target_name, MotionStop::Blocked);
             }
@@ -1931,12 +1942,47 @@ impl InliningBehavior {
                 return (false, it.furthest_node(), MotionStop::StepLimit);
             }
         }
-        let stop = if it.traversal_exhausted(compiler) {
+        let stop = if it.traversal_exhausted(cx.get_ast()) {
             MotionStop::Exhausted
         } else {
             MotionStop::Blocked
         };
         (false, it.furthest_node(), stop)
+    }
+
+    /// Rust-only (performance divergence): what `can_inline` answers after its cheap refusals, for
+    /// a screen that has the `Ast` alone (`reference_collector::leaf_screen`): whether `value`,
+    /// which the declaration or assignment of `name` gives a variable, may move to its single read
+    /// `read`. The scopes `can_inline` compares can only refuse more. `ast_analyzer` is one that
+    /// asks for no `JSType` (`ast_analyzer_without_types`).
+    pub(crate) fn may_move_to_read(
+        ast: &Ast,
+        ast_analyzer: &AstAnalyzer,
+        value: NodeId,
+        name: NodeId,
+        read: NodeId,
+    ) -> bool {
+        Self::can_move_aggressively(ast, value)
+            || Self::walk_moderately_in(
+                &mut TypedAstAnalyzerContext {
+                    ast,
+                    type_registry: None,
+                },
+                ast_analyzer.clone(),
+                name,
+                read,
+            )
+            .0
+    }
+
+    /// The compiler's `AstAnalyzer` when it asks for no `JSType`: when it does not use types, or
+    /// the tree has none (they are colors after the checks, or were never made).
+    pub(crate) fn ast_analyzer_without_types(compiler: &AbstractCompiler) -> Option<AstAnalyzer> {
+        let ast_analyzer = compiler.get_ast_analyzer();
+        (!ast_analyzer.uses_types_for_local_optimization()
+            || compiler.has_optimization_colors()
+            || !compiler.has_type_checking_run())
+        .then_some(ast_analyzer)
     }
 
     /// Returns true if the reference is a normal VAR or FUNCTION declaration.
