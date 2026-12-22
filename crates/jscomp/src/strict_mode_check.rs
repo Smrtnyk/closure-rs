@@ -772,9 +772,10 @@ impl Callback for Shared<'_> {
     }
 }
 
-/// Rust-only (performance divergence): `CLOSURE_RS_CHECKS_PARALLEL=off` runs `traverse_leading`
-/// serially on the compiler thread; `=verify` runs both parallel per-script workers and serial
-/// `Shared` traversal and compares every leader diagnostic and `CheckLookahead` capture.
+/// Rust-only (performance divergence): `traverse_leading` checks the scripts with workers that read
+/// the tree directly, on several threads if there is much code and else on the compiler thread.
+/// `CLOSURE_RS_CHECKS_PARALLEL=off` makes the serial `Shared` traversal; `=verify` runs both and
+/// compares every leader diagnostic and `CheckLookahead` capture.
 static CHECKS_PARALLEL_MODE: LazyLock<crate::parallel_parse::ParallelAnalysisMode> = LazyLock::new(
     || match std::env::var("CLOSURE_RS_CHECKS_PARALLEL").as_deref() {
         Ok("off") => crate::parallel_parse::ParallelAnalysisMode::Off,
@@ -2174,17 +2175,15 @@ fn try_traverse_leading_parallel(
             .iter()
             .map(|&s| s.get_length(&compiler.ast).max(0) as usize)
             .sum();
-        let t = crate::parallel_parse::parallel_thread_count_for_chars(
+        // The workers read the tree alone, so that one of them on this thread also costs about half
+        // of the `Shared` traversal: they check every input that they can check.
+        crate::parallel_parse::parallel_thread_count_for_chars(
             scripts.len(),
             2,
             script_chars,
             500_000,
             8,
-        );
-        if t < 2 {
-            return None;
-        }
-        t
+        )
     };
     Some(run_parallel_leading(
         compiler,
