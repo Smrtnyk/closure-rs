@@ -1,0 +1,15 @@
+{
+ "argv": [
+  "--js",
+  "a.js",
+  "-O",
+  "SIMPLE",
+  "--js_output_file",
+  "out/out.js"
+ ],
+ "origin": "a function in a block of a script assigns an object literal to a let of the block; InlineObjectLiterals passed over the other functions that read the variable, split it, and the compilation ended with a panic in RemoveUnusedCode (review of the fixes of 20261216.1.0, wrong in earlier releases since 20261208.1.0)",
+ "exit_code": 0,
+ "outputs": [
+  "out/out.js"
+ ]
+}

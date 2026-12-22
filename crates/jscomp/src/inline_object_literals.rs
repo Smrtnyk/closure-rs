@@ -2124,19 +2124,12 @@ impl InlineObjectLiterals {
             && candidates
                 .as_ref()
                 .is_some_and(|c| !c.has_non_script_objlit);
-        let top_level_subtree_skip = use_cache
-            && order_free
-            && !any_skip_verify
-            && candidates.as_ref().is_some_and(|c| {
-                !c.saw_generated && !c.has_script_level_object_lit && !c.has_non_script_objlit
-            });
         InliningBehavior {
             candidates,
             use_cache,
             dry_run,
             order_free,
             early_stop_on_split,
-            top_level_subtree_skip,
             scoped_subtree_skip,
             found_split: false,
             referenced_scopes: LookupSet::default(),
@@ -2195,10 +2188,6 @@ struct InliningBehavior {
     /// remaining statement splits, skip all remaining statements/functions once `found_split` is
     /// set (without caching any incomplete functions as clean).
     early_stop_on_split: bool,
-    /// Rust-only (performance divergence): when true and `fn_stack.is_empty()` (top-level /
-    /// class-member scope with no enclosing non-global scope and `order_free` enabled), any
-    /// non-candidate `FUNCTION` subtree can be skipped in O(1) without scanning its `first_names`.
-    top_level_subtree_skip: bool,
     /// Rust-only (performance divergence): when true (`order_free` enabled and
     /// `CLOSURE_RS_IOL_SCOPED_SKIP != off`), any non-candidate `FUNCTION` subtree (even nested
     /// inside a giant IIFE) is skipped in O(1) whenever no active enclosing scope declares a
@@ -2286,12 +2275,6 @@ impl Behavior for InliningBehavior {
             && self.active_var_counts.is_empty()
             && self.pending_candidate_local_hoisted_total == 0
         {
-            return self
-                .candidates
-                .as_ref()
-                .is_some_and(|names| !names.candidate_fns.contains(&fn_node));
-        }
-        if self.top_level_subtree_skip && self.fn_stack.is_empty() && !self.found_split {
             return self
                 .candidates
                 .as_ref()
