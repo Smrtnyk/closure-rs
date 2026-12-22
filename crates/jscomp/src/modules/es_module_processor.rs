@@ -43,7 +43,7 @@ use crate::{
     node_util::NodeUtil,
     transpilation_util,
 };
-use closure_rhino::fast_hash::{IndexMap, IndexSet};
+use closure_rhino::fast_hash::{IndexMap, IndexSet, LookupSet};
 use closure_rhino::{
     check_state,
     js_string::JsString,
@@ -74,87 +74,51 @@ static FAST_MUTABLE_EXPORTS_MODE: LazyLock<FastMutableExportsMode> =
         },
     );
 
-/// Rust-only (performance divergence): fast read-only `&Ast` pre-scan equivalent to checking
-/// whether `FindMutableExports` can possibly find any candidate mutation inside a non-module hoist
-/// scope (`FUNCTION` or class `STATIC_BLOCK`). Conservative: returns `true` whenever any exported
-/// local name appears as an l-value inside a nested hoist scope, falling back to full
-/// `NodeTraversal` for exact lexical shadowing resolution.
+/// Rust-only (performance divergence): whether `FindMutableExports` can find anything to mark: an
+/// assignment to one of the `names` of the local exports in a function or a static block of a class.
+/// (The scopes of class fields are no hoist scopes, so an assignment there counts as one of the
+/// module.) The name may be that of another variable, which only the traversal with its scopes can
+/// tell.
 fn may_have_mutable_local_export(
     ast: &closure_rhino::node::Ast,
     root: NodeId,
-    local_exports: &[Export],
+    names: &LookupSet<&JsString>,
 ) -> bool {
-    let mut names: Vec<&JsString> = Vec::with_capacity(local_exports.len());
-    for e in local_exports {
-        if let Some(name) = e.local_name() {
-            names.push(name);
-        }
-    }
-    if names.is_empty() {
-        return false;
-    }
-    let name_set: Option<closure_rhino::fast_hash::LookupSet<&JsString>> = if names.len() > 12 {
-        Some(names.iter().copied().collect())
-    } else {
-        None
-    };
+    static NAMES: TokenSet = TokenSet::of(&[Token::NAME]);
+    let mut found = false;
+    root.skim_subtree(ast, &NAMES, |n, _| {
+        // Below a name there may be its initial value.
+        found = found
+            || NodeUtil::is_l_value(ast, n)
+                && names.contains(n.get_string_ref(ast))
+                && is_in_inner_hoist_scope(ast, root, n);
+        !found
+    });
+    found
+}
 
-    fn walk(
-        ast: &closure_rhino::node::Ast,
-        n: NodeId,
-        parent_tok: Token,
-        hoist_depth: usize,
-        names: &[&JsString],
-        name_set: Option<&closure_rhino::fast_hash::LookupSet<&JsString>>,
-    ) -> bool {
-        let tok = n.get_token(ast);
-        if hoist_depth > 0 && tok == Token::NAME {
-            let s = n.get_string_ref(ast);
-            let is_exported = match name_set {
-                Some(set) => set.contains(s),
-                None => names.contains(&s),
-            };
-            if is_exported && NodeUtil::is_l_value(ast, n) {
-                return true;
-            }
+/// Whether the name `n`, a node below `root`, is in the scope of a function or a static block of a
+/// class. The name of a function declaration is in the scope around that function.
+fn is_in_inner_hoist_scope(ast: &closure_rhino::node::Ast, root: NodeId, n: NodeId) -> bool {
+    let mut child = n;
+    while child != root {
+        let Some(parent) = child.get_parent(ast) else {
             return false;
-        }
-        if tok == Token::FUNCTION {
-            // A function declaration's own name belongs to the enclosing scope (module scope when
-            // `hoist_depth == 0`), while parameters and body belong to the function's hoist scope.
-            let is_decl = NodeUtil::is_function_declaration(ast, n);
-            let mut child = n.get_first_child(ast);
-            let mut first = true;
-            while let Some(c) = child {
-                let child_depth = if first && is_decl {
-                    hoist_depth
-                } else {
-                    hoist_depth + 1
-                };
-                if walk(ast, c, tok, child_depth, names, name_set) {
-                    return true;
-                }
-                first = false;
-                child = c.get_next(ast);
-            }
-            return false;
-        }
-        let next_depth = if tok == Token::BLOCK && parent_tok == Token::CLASS_MEMBERS {
-            hoist_depth + 1
-        } else {
-            hoist_depth
         };
-        let mut child = n.get_first_child(ast);
-        while let Some(c) = child {
-            if walk(ast, c, tok, next_depth, names, name_set) {
-                return true;
+        let is_inside = match parent.get_token(ast) {
+            Token::FUNCTION => {
+                parent.get_first_child(ast) != Some(child)
+                    || !NodeUtil::is_function_declaration(ast, parent)
             }
-            child = c.get_next(ast);
+            Token::CLASS_MEMBERS => child.is_block(ast),
+            _ => false,
+        };
+        if is_inside {
+            return true;
         }
-        false
+        child = parent;
     }
-
-    walk(ast, root, Token::ROOT, 0, &names, name_set.as_ref())
+    false
 }
 
 /// Error occurs when there is an ambiguous export, which can happen if there are multiple
@@ -428,16 +392,16 @@ impl UnresolvedModuleBuilder {
         // no local exports, or when the fast `&Ast` pre-scan proves no exported local name is
         // assigned inside any function or class static block.
         if !local_exports.is_empty() {
+            let may_mutate = *FAST_MUTABLE_EXPORTS_MODE == FastMutableExportsMode::Off || {
+                let names = local_exports
+                    .iter()
+                    .filter_map(Export::local_name)
+                    .collect();
+                may_have_mutable_local_export(&compiler.ast, self.root, &names)
+            };
             match *FAST_MUTABLE_EXPORTS_MODE {
-                FastMutableExportsMode::Off => {
-                    NodeTraversal::traverse(
-                        compiler,
-                        self.root,
-                        &mut Focused::new(&mut FindMutableExports::new(&mut local_exports)),
-                    );
-                }
-                FastMutableExportsMode::On => {
-                    if may_have_mutable_local_export(&compiler.ast, self.root, &local_exports) {
+                FastMutableExportsMode::Off | FastMutableExportsMode::On => {
+                    if may_mutate {
                         NodeTraversal::traverse(
                             compiler,
                             self.root,
@@ -446,8 +410,6 @@ impl UnresolvedModuleBuilder {
                     }
                 }
                 FastMutableExportsMode::Verify => {
-                    let may_mutate =
-                        may_have_mutable_local_export(&compiler.ast, self.root, &local_exports);
                     let mut expected = local_exports.clone();
                     NodeTraversal::traverse(
                         compiler,
@@ -1435,6 +1397,56 @@ impl Callback for EsModuleProcessor {
             Token::EXPORT => self.visit_export(t, n),
             Token::IMPORT => self.visit_import(t, n),
             _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::compiler::Compiler;
+
+    fn may_mutate(js: &str) -> bool {
+        let mut compiler = Compiler::new();
+        let script = compiler.parse_test_code(js);
+        let names = JsString::from("b");
+        may_have_mutable_local_export(&compiler.ast, script, &LookupSet::from_iter([&names]))
+    }
+
+    #[test]
+    fn an_export_assigned_in_a_function_may_be_mutable() {
+        for js in [
+            "export let b; function f() { b = 1; }",
+            "export let b; function f() { b++; }",
+            "export let b; const f = () => { [b] = []; };",
+            "export let b; function f(p = b = 1) {}",
+            "export let b; class C { m() { for (b of []); } }",
+            "export let b; class C { static { b = 1; } }",
+            // Only the scopes tell these apart from the export.
+            "export let b; function f(b) {}",
+            "export let b; (function b() {});",
+            // In the initial value of another name.
+            "export let b; function f() { var a = (b = 5); }",
+            "export let b; function f() { for (let i = b++;;); }",
+            "export let b; let f = function() { const g = () => b--; };",
+            "export let b; class C { static { let c = b = 1; } }",
+        ] {
+            assert!(may_mutate(js), "{js}");
+        }
+    }
+
+    #[test]
+    fn an_export_assigned_in_the_module_only_is_not_mutable() {
+        for js in [
+            "export let b = 1; b = 2; { b = 3; }",
+            "export let b; let a = b = 2;",
+            "export function b() {}",
+            "export class b {}",
+            "export let b; function f() { return b + x.b; }",
+            "export let b; function f() { x.b = 1; c = b; }",
+            "export let b; class C { x = (b = 1); static y = b++; }",
+        ] {
+            assert!(!may_mutate(js), "{js}");
         }
     }
 }
