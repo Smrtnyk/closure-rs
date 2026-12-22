@@ -341,6 +341,48 @@ impl Ast {
                 .is_none_or(|generated| none(generated.start, generated.end))
     }
 
+    /// Rust-only (performance divergence): the arena index from which on all nodes are the
+    /// program's, made by passes, or generated statements (`watch_generated_statements`): the end
+    /// of the last watched snapshot.
+    #[inline]
+    pub fn watched_nodes_end(&self) -> usize {
+        self.snapshot_watches.end as usize
+    }
+
+    /// Rust-only (performance divergence): the arena indexes the statements registered by
+    /// `watch_generated_statements` lie in.
+    #[inline]
+    pub fn generated_nodes(&self) -> std::ops::Range<usize> {
+        self.snapshot_watches.generated_start as usize..self.snapshot_watches.generated_end as usize
+    }
+
+    /// Rust-only (performance divergence): the arena indexes of the watched snapshots, in order,
+    /// to which no other node belongs: no node of the snapshot gained or lost a child or has
+    /// another token than when it was loaded, except that the generated statements follow the
+    /// parsed ones of the script, where the same holds for their nodes. So a node outside of these
+    /// ranges has no ancestor in them, unless it is one of `generated_nodes`.
+    pub fn sealed_snapshots(&self) -> impl Iterator<Item = std::ops::Range<usize>> + '_ {
+        self.snapshot_watches
+            .ranges
+            .iter()
+            .filter(|range| {
+                range.changes & STRUCTURE == 0
+                    && match (
+                        self.first_new_statement(range, range.root),
+                        &range.generated,
+                    ) {
+                        (None, _) => true,
+                        (Some(first), Some(generated)) => {
+                            generated.changes & STRUCTURE == 0
+                                && first == generated.first
+                                && generated.last.get_next(self).is_none()
+                        }
+                        (Some(_), None) => false,
+                    }
+            })
+            .map(|range| range.start as usize..range.end as usize)
+    }
+
     fn first_new_statement(&self, range: &Range, script: NodeId) -> Option<NodeId> {
         match range.last_statement {
             Some(last) => last.get_next(self),
@@ -522,6 +564,41 @@ mod tests {
         name.detach(&mut ast);
         let syntax = ast.parsed_script_record_with_generated::<u8>(script, SnapshotUse::Syntax);
         assert_eq!(syntax.unwrap().generated, None);
+    }
+
+    #[test]
+    fn a_snapshot_is_sealed_while_no_other_node_is_in_it() {
+        let sealed = |ast: &Ast| ast.sealed_snapshots().count() == 1;
+        let (mut ast, _, statements) = generated(2);
+        assert_eq!(ast.watched_nodes_end(), 2);
+        assert_eq!(ast.generated_nodes(), 2..6);
+        assert!(sealed(&ast));
+        // Another spelling is no other tree.
+        let name = statements[1].get_first_child(&ast).unwrap();
+        name.set_string(&mut ast, "b");
+        assert!(sealed(&ast));
+        // A node in a generated statement.
+        let child = ast.new_node(Token::EMPTY);
+        statements[1].add_child_to_back(&mut ast, child);
+        assert!(!sealed(&ast));
+        // A statement after the generated ones, or after the parsed ones.
+        for count in [2, 0] {
+            let (mut ast, script, _) = generated(count);
+            assert!(sealed(&ast));
+            let added = ast.new_node(Token::EMPTY);
+            script.add_child_to_back(&mut ast, added);
+            assert!(!sealed(&ast));
+        }
+        // A node below a parsed one, or a parsed one that is elsewhere now.
+        let (mut ast, script, _) = generated(0);
+        let parsed = script.get_first_child(&ast).unwrap();
+        let added = ast.new_node(Token::EMPTY);
+        parsed.add_child_to_back(&mut ast, added);
+        assert!(!sealed(&ast));
+        let (mut ast, script, _) = generated(0);
+        let parsed = script.get_first_child(&ast).unwrap();
+        parsed.detach(&mut ast);
+        assert!(!sealed(&ast));
     }
 
     #[test]

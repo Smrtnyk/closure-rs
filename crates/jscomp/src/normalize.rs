@@ -61,6 +61,7 @@ use crate::{
     source_file::bundled_externs::ScriptNames,
     source_file::bundled_script::BundledScript,
     source_file::declarations,
+    syntactic_scope_cache::SyntacticScopeCache,
     syntactic_scope_creator::{RedeclarationHandler, SyntacticScopeCreator},
 };
 use closure_parsing::parser::feature_set::Feature;
@@ -232,6 +233,7 @@ impl CompilerPass for Normalize {
                 root,
                 pass1_mode == Pass1FastMode::Verify,
             );
+            SyntacticScopeCache::drain_changes_coarsely(compiler);
         } else {
             let renamer = MakeDeclaredNamesUnique::builder()
                 .with_assert_on_change(self.assert_on_change)

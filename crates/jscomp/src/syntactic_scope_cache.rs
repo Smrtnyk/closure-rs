@@ -73,6 +73,7 @@ use closure_rhino::{
 use std::{
     collections::VecDeque,
     num::NonZeroU32,
+    ops::Range,
     sync::{Arc, LazyLock},
 };
 
@@ -102,6 +103,22 @@ pub(crate) static REDECLARATION_FREE_REUSE: LazyLock<bool> = LazyLock::new(|| {
 /// `stamp_declaration_change`), and a scope may move to a parent at another depth.
 static DECLARATION_STAMPS: LazyLock<bool> =
     LazyLock::new(|| std::env::var("CLOSURE_RS_SCOPE_DECLARATION_STAMPS").as_deref() != Ok("off"));
+
+/// `CLOSURE_RS_COARSE_CHANGE_ROUNDS`, see `SyntacticScopeCache::drain_changes_coarsely`.
+static COARSE_ROUNDS: LazyLock<Mode> =
+    LazyLock::new(
+        || match std::env::var("CLOSURE_RS_COARSE_CHANGE_ROUNDS").as_deref() {
+            Ok("off") => Mode::Off,
+            Ok("verify") => Mode::Verify,
+            _ => Mode::On,
+        },
+    );
+
+/// Whether `changes` to the tree are so many for its `nodes` (without those of the bundled
+/// externs) that hardly a function is without one.
+fn is_coarse_enough(changes: usize, nodes: usize) -> bool {
+    changes >= 64 && changes >= nodes / 16
+}
 
 /// Rust-only (performance divergence): calls `stamp` with every scope root whose scan can see the
 /// change recorded at `n` (to its children, token or string), so that only the scopes of these
@@ -196,7 +213,7 @@ fn decl_token_class(token: Token) -> u8 {
     DECL_TOKEN_CLASS.get(token as usize).copied().unwrap_or(0)
 }
 
-#[cfg(test)]
+/// `stamp_declaration_change` as `record_changes` does it, for tests and `verify`.
 fn stamp_declaration_change_with_token(
     ast: &Ast,
     n: NodeId,
@@ -598,6 +615,11 @@ pub(crate) struct SyntacticScopeCache {
     resets: u32,
     /// Rust-only (performance divergence): rolling log of stamped change-scope roots.
     root_log: RootChangeLog,
+    /// Rust-only (performance divergence): the last round of `record_changes` that did not follow
+    /// each change up the tree (`drain_changes_coarsely`): every node from the arena index
+    /// `coarse_from` on counts as changed in it (`stamp_of`). 0 when there was none.
+    coarse_round: u32,
+    coarse_from: usize,
     cursor: AstChangeCursor,
     /// Rust-only (performance divergence): the functions whose change scope a `record_changes`
     /// round stamped since `take_changed_functions` last ran, once per round; `None` when the list
@@ -634,7 +656,13 @@ impl SyntacticScopeCache {
     /// Stamps the change scope (function or script) of every node the AST recorded as changed
     /// since the last call with a new round number. Every change to the tree goes through the
     /// AST, so unlike the compiler's change reports this misses none.
+    #[inline]
     fn record_changes(compiler: &mut AbstractCompiler) {
+        Self::record_changes_as(compiler, false);
+    }
+
+    /// `record_changes`; `coarse` as `drain_changes_coarsely` says.
+    fn record_changes_as(compiler: &mut AbstractCompiler, coarse: bool) {
         // Rust-only (performance divergence): most calls find nothing new to record.
         if compiler
             .ast
@@ -697,8 +725,16 @@ impl SyntacticScopeCache {
             let log_active = cache.root_log.active;
             let stamps = cache.stamps.as_mut_slice();
             let decl_stamps = cache.declaration_stamps.as_mut_slice();
+            let watched_end = ast.watched_nodes_end();
+            let coarse = coarse && is_coarse_enough(changed.len(), needed - watched_end);
+            // Of these nodes a coarse round follows no change.
+            let coarse_from = if coarse { watched_end } else { usize::MAX };
+            let generated = ast.generated_nodes();
             // The arena already coalesces consecutive edits to the same node.
             for &n in &changed {
+                if n.arena_index() >= coarse_from && !generated.contains(&n.arena_index()) {
+                    continue;
+                }
                 // Rust-only (performance divergence): fuse the change-scope stamp walk and the
                 // declaration-visibility stamp walk (`stamp_declaration_change_with_token`) into a
                 // single parent traversal so each changed node and ancestor reads `get_parent` and
@@ -816,7 +852,34 @@ impl SyntacticScopeCache {
                     token = parent_token;
                 }
             }
-            if cache
+            if coarse {
+                let mut fill = |nodes: Range<usize>| {
+                    stamps[nodes.clone()].fill(NodeStamp {
+                        shallow: round,
+                        deep: round,
+                    });
+                    if decl_enabled {
+                        decl_stamps[nodes].fill(round);
+                    }
+                };
+                let mut from = 0;
+                for sealed in ast.sealed_snapshots() {
+                    fill(from..sealed.start);
+                    from = sealed.end;
+                }
+                fill(from..watched_end);
+                cache.coarse_from = if cache.coarse_round == 0 {
+                    watched_end
+                } else {
+                    watched_end.min(cache.coarse_from)
+                };
+                cache.coarse_round = round;
+                cache.root_log.structural.clear_at(round);
+                cache.changed_functions = None;
+                if *COARSE_ROUNDS == Mode::Verify {
+                    cache.verify_coarse_round(ast, &changed);
+                }
+            } else if cache
                 .changed_functions
                 .as_ref()
                 .is_some_and(|functions| functions.len() > MAX_CHANGED_FUNCTIONS)
@@ -883,11 +946,35 @@ impl SyntacticScopeCache {
         compiler.syntactic_scope_cache.changed_flags = changed_flags;
     }
 
+    /// The structural stamps of the node with arena index `idx`, with those of the last coarse
+    /// round (`drain_changes_coarsely`).
+    #[inline]
+    fn stamp_of(&self, idx: usize) -> NodeStamp {
+        let stamp = self.stamps.get(idx).copied().unwrap_or_default();
+        if idx < self.coarse_from {
+            return stamp;
+        }
+        NodeStamp {
+            shallow: stamp.shallow.max(self.coarse_round),
+            deep: stamp.deep.max(self.coarse_round),
+        }
+    }
+
+    /// `declaration_stamps` of the node with arena index `idx`, with those of the last coarse
+    /// round.
+    #[inline]
+    fn declaration_stamp_of(&self, idx: usize) -> u32 {
+        let stamp = self.declaration_stamps.get(idx).copied().unwrap_or(0);
+        if idx < self.coarse_from {
+            stamp
+        } else {
+            stamp.max(self.coarse_round)
+        }
+    }
+
     /// Whether the change scope rooted at `change_root` changed in a round at or after `round`.
     fn changed_since(&self, change_root: NodeId, round: u32) -> bool {
-        self.stamps
-            .get(change_root.arena_index())
-            .is_some_and(|stamp| stamp.shallow >= round)
+        self.stamp_of(change_root.arena_index()).shallow >= round
     }
 
     /// Whether the scope rooted at `root` in the change scope rooted at `change_root` may have
@@ -902,9 +989,7 @@ impl SyntacticScopeCache {
         if !*DECLARATION_STAMPS || !change_root.is_function(ast) {
             return self.changed_since(change_root, round);
         }
-        self.declaration_stamps
-            .get(root.arena_index())
-            .is_some_and(|stamp| *stamp >= round)
+        self.declaration_stamp_of(root.arena_index()) >= round
     }
 
     /// The last round that changed this node or a descendant in its change scope. A caller
@@ -932,6 +1017,69 @@ impl SyntacticScopeCache {
     pub(crate) fn drain_changes(compiler: &mut AbstractCompiler) {
         compiler.ast.track_changes();
         Self::record_changes(compiler);
+    }
+
+    /// Rust-only (performance divergence): `drain_changes` for a pass that has just given new names
+    /// to most local variables, or is about to look at a tree in which another one has. Hardly a
+    /// statement is left unchanged then, so that following every name up the tree, a tenth of all
+    /// nodes, only finds out what is not worth knowing. When the changes are that many, the round
+    /// counts every node as changed (`coarse_round`) except those of the bundled externs. The
+    /// stamps, which only ever say that nothing changed, are correct with any node in excess; it
+    /// must miss none, however:
+    /// - A change in a watched extern snapshot or in the statements generated for it is followed up
+    ///   the tree as ever.
+    /// - Any other change is at a node that counts as changed, as do its ancestors, unless one of
+    ///   them is a node of a snapshot. `Ast::sealed_snapshots` tells the snapshots which have no
+    ///   other node below them; all nodes of the others are stamped, and all nodes between the
+    ///   snapshots.
+    ///
+    /// `CLOSURE_RS_COARSE_CHANGE_ROUNDS=off` follows every change; `=verify` follows them after the
+    /// round to check that each node on the way has the stamps it should have.
+    pub(crate) fn drain_changes_coarsely(compiler: &mut AbstractCompiler) {
+        if *MODE == Mode::Off {
+            return;
+        }
+        compiler.ast.track_changes();
+        Self::record_changes_as(compiler, *COARSE_ROUNDS != Mode::Off);
+    }
+
+    /// `CLOSURE_RS_COARSE_CHANGE_ROUNDS=verify`: whether the last round, a coarse one, misses
+    /// nothing `record_changes` would have stamped for `changed`.
+    fn verify_coarse_round(&self, ast: &Ast, changed: &[NodeId]) {
+        let check = |ok: bool, n: NodeId| {
+            if !ok {
+                // Not a panic, which a caller could catch.
+                eprintln!(
+                    "CLOSURE_RS_COARSE_CHANGE_ROUNDS=verify: no stamp for {}",
+                    n.to_string(ast)
+                );
+                std::process::abort();
+            }
+        };
+        for &n in changed {
+            let mut in_change_scope = true;
+            let mut node = Some(n);
+            while let Some(current) = node {
+                let stamp = self.stamp_of(current.arena_index());
+                check(stamp.deep == self.round, current);
+                if in_change_scope {
+                    check(stamp.shallow == self.round, current);
+                    in_change_scope = !current.is_function(ast) && !current.is_script(ast);
+                }
+                node = current.get_parent(ast);
+            }
+            let token = n.get_token(ast);
+            let class = decl_token_class(token);
+            if *DECLARATION_STAMPS && class != 0 {
+                stamp_declaration_change_with_token(ast, n, token, class, |root| {
+                    check(
+                        self.declaration_stamp_of(root.arena_index()) == self.round,
+                        root,
+                    );
+                    true
+                });
+            }
+        }
     }
 
     /// Rust-only (performance divergence): whether neither `n` nor a node below it in its change
@@ -968,7 +1116,7 @@ impl SyntacticScopeCache {
     pub(crate) fn recorded_unchanged_since(&self, n: NodeId, clock: (u32, u32, u32)) -> bool {
         let idx = n.arena_index();
         self.resets == clock.2
-            && self.stamps.get(idx).map_or(0, |s| s.shallow) <= clock.0
+            && self.stamp_of(idx).shallow <= clock.0
             && (self.flag_round == clock.1
                 || u32::from(self.flag_stamps.get(idx).map_or(0, |s| s.shallow)) <= clock.1)
     }
@@ -979,9 +1127,8 @@ impl SyntacticScopeCache {
     pub(crate) fn cached_subtree_stamp(compiler: &AbstractCompiler, root: NodeId) -> u32 {
         compiler
             .syntactic_scope_cache
-            .stamps
-            .get(root.arena_index())
-            .map_or(0, |s| s.shallow)
+            .stamp_of(root.arena_index())
+            .shallow
     }
 
     /// Rust-only (performance divergence): `(structural_stamp, flag_stamp)` for `root`'s change
@@ -996,7 +1143,7 @@ impl SyntacticScopeCache {
         let cache = &compiler.syntactic_scope_cache;
         let idx = root.arena_index();
         (
-            cache.stamps.get(idx).map_or(0, |s| s.shallow),
+            cache.stamp_of(idx).shallow,
             (cache.flag_epoch << 16)
                 | u32::from(cache.flag_stamps.get(idx).map_or(0, |s| s.shallow)),
         )
@@ -1033,14 +1180,14 @@ impl SyntacticScopeCache {
 
     #[inline]
     pub(crate) fn recorded_subtree_stamp(&self, root: NodeId) -> u32 {
-        self.stamps.get(root.arena_index()).map_or(0, |s| s.shallow)
+        self.stamp_of(root.arena_index()).shallow
     }
 
     #[inline]
     pub(crate) fn recorded_deep_stamp(&self, root: NodeId) -> DeepFunctionStamp {
         let idx = root.arena_index();
         DeepFunctionStamp {
-            structural: self.stamps.get(idx).map_or(0, |s| s.deep),
+            structural: self.stamp_of(idx).deep,
             flags: (self.flag_epoch << 16)
                 | u32::from(self.flag_stamps.get(idx).map_or(0, |s| s.deep)),
         }
@@ -1063,7 +1210,7 @@ impl SyntacticScopeCache {
     fn recorded_stamp_with_flags(&self, root: NodeId) -> (u32, u32) {
         let idx = root.arena_index();
         (
-            self.stamps.get(idx).map_or(0, |s| s.shallow),
+            self.stamp_of(idx).shallow,
             (self.flag_epoch << 16) | u32::from(self.flag_stamps.get(idx).map_or(0, |s| s.shallow)),
         )
     }
@@ -1110,7 +1257,8 @@ impl SyntacticScopeCache {
     /// since stamped that are SCRIPT, FUNCTION or ROOT nodes or have no parent (a stamped node's
     /// ancestors up to its change scope root are stamped too), answered from the rolling
     /// `RootChangeLog` when `mark` is within its window and by scanning `stamps` otherwise. None
-    /// when the kept analyses were dropped since.
+    /// when the kept analyses were dropped since, or nearly all code changed
+    /// (`drain_changes_coarsely`).
     pub(crate) fn nodes_changed_since(
         compiler: &mut AbstractCompiler,
         mark: &ChangeMark,
@@ -1129,6 +1277,10 @@ impl SyntacticScopeCache {
         };
         if now_round == round {
             return Some(Vec::new());
+        }
+        if !flags && cache.coarse_round > round {
+            // Nearly every function changed.
+            return None;
         }
         if cache.root_log.active
             && let Some(logged) = stream.since(round)
@@ -1244,10 +1396,7 @@ impl SyntacticScopeCache {
         // change scope, but its structural edits also stamp every enclosing subtree.
         // Without any such edits there is no need to re-read the declared names.
         let fn_names_ok = if !entry.declares_functions
-            || cache
-                .stamps
-                .get(root.arena_index())
-                .is_none_or(|stamp| stamp.deep < entry.scanned_at)
+            || cache.stamp_of(root.arena_index()).deep < entry.scanned_at
         {
             true
         } else if let Some(fn_decls) = cache.fn_decl_names.get(&scope) {
@@ -1886,6 +2035,123 @@ mod tests {
         let cache = &compiler.syntactic_scope_cache;
         assert!(!cache.recorded_unchanged_since(script, new));
         assert!(cache.recorded_unchanged_since(second, new));
+    }
+
+    /// A watched snapshot `function e() { p; }` in a ROOT, and a SCRIPT of `count` statements
+    /// `a;` in another.
+    fn snapshot_and_program(count: usize) -> (crate::compiler::Compiler, [NodeId; 5]) {
+        let mut compiler = crate::compiler::Compiler::new();
+        let ast = &mut compiler.ast;
+        ast.track_changes();
+        let start = ast.node_count();
+        let snapshot = ast.new_node(Token::SCRIPT);
+        let name = ast.new_string_with_token(Token::NAME, "e");
+        let params = ast.new_node(Token::PARAM_LIST);
+        let p = ast.new_string_with_token(Token::NAME, "p");
+        let statement = ast.new_node_with_child(Token::EXPR_RESULT, p);
+        let body = ast.new_node_with_child(Token::BLOCK, statement);
+        let function = ast.new_node_with_children3(Token::FUNCTION, name, params, body);
+        snapshot.add_child_to_back(ast, function);
+        ast.watch_parsed_nodes(start, snapshot, &7u8);
+        let program = ast.new_node(Token::SCRIPT);
+        for _ in 0..count {
+            let a = ast.new_string_with_token(Token::NAME, "a");
+            let statement = ast.new_node_with_child(Token::EXPR_RESULT, a);
+            program.add_child_to_back(ast, statement);
+        }
+        let externs = ast.new_node_with_child(Token::ROOT, snapshot);
+        let root = ast.new_node_with_child(Token::ROOT, program);
+        SyntacticScopeCache::drain_changes(&mut compiler);
+        (compiler, [snapshot, function, p, externs, root])
+    }
+
+    fn rename_all(compiler: &mut crate::compiler::Compiler, root: NodeId) {
+        let mut next = root
+            .get_first_child(compiler)
+            .and_then(|script| script.get_first_child(compiler));
+        while let Some(statement) = next {
+            next = statement.get_next(compiler);
+            let name = statement.get_first_child(compiler).unwrap();
+            name.set_string(compiler, "b");
+        }
+    }
+
+    #[test]
+    fn a_coarse_round_changes_all_nodes_but_those_of_untouched_snapshots() {
+        let (mut compiler, [snapshot, function, p, externs, root]) = snapshot_and_program(200);
+        let before = SyntacticScopeCache::change_clock(&compiler);
+        let mark = SyntacticScopeCache::change_mark(&mut compiler);
+        rename_all(&mut compiler, root);
+        // One node of the program does not change, and counts as changed nevertheless.
+        let statement = compiler.ast.new_node(Token::EMPTY);
+        SyntacticScopeCache::drain_changes_coarsely(&mut compiler);
+        let cache = &compiler.syntactic_scope_cache;
+        cache.verify_coarse_round(&compiler.ast, &[root.get_first_child(&compiler).unwrap()]);
+        for n in [snapshot, function, p] {
+            assert!(cache.recorded_unchanged_since(n, before));
+        }
+        assert!(!cache.recorded_unchanged_since(statement, before));
+        assert!(!cache.recorded_unchanged_since(root.get_first_child(&compiler).unwrap(), before));
+        assert!(cache.recorded_deep_stamp(root).structural > before.0);
+        assert!(SyntacticScopeCache::take_changed_functions(&mut compiler).is_none());
+        assert!(SyntacticScopeCache::nodes_changed_since(&mut compiler, &mark, false).is_none());
+        // The rounds after it are ordinary ones.
+        let after = SyntacticScopeCache::change_clock(&compiler);
+        p.set_string(&mut compiler, "q");
+        SyntacticScopeCache::drain_changes(&mut compiler);
+        let cache = &compiler.syntactic_scope_cache;
+        assert!(!cache.recorded_unchanged_since(function, after));
+        assert!(cache.recorded_unchanged_since(root, after));
+        assert!(cache.recorded_deep_stamp(externs).structural > after.0);
+    }
+
+    #[test]
+    fn a_coarse_round_stamps_what_changed_in_a_snapshot() {
+        let (mut compiler, [snapshot, function, p, externs, root]) = snapshot_and_program(200);
+        let before = SyntacticScopeCache::change_clock(&compiler);
+        rename_all(&mut compiler, root);
+        p.set_string(&mut compiler, "q");
+        SyntacticScopeCache::drain_changes_coarsely(&mut compiler);
+        let cache = &compiler.syntactic_scope_cache;
+        assert!(!cache.recorded_unchanged_since(function, before));
+        assert!(cache.recorded_unchanged_since(snapshot, before));
+        assert!(cache.recorded_deep_stamp(snapshot).structural > before.0);
+        assert!(cache.recorded_deep_stamp(externs).structural > before.0);
+    }
+
+    #[test]
+    fn a_coarse_round_stamps_snapshots_with_other_nodes_in_them() {
+        let (mut compiler, [snapshot, function, p, _, root]) = snapshot_and_program(200);
+        let ast = &mut compiler.ast;
+        let own = ast.new_string_with_token(Token::NAME, "own");
+        let statement = ast.new_node_with_child(Token::EXPR_RESULT, own);
+        let body = function.get_last_child(ast).unwrap();
+        body.add_child_to_back(ast, statement);
+        SyntacticScopeCache::drain_changes(&mut compiler);
+        let before = SyntacticScopeCache::change_clock(&compiler);
+        rename_all(&mut compiler, root);
+        own.set_string(&mut compiler, "other");
+        SyntacticScopeCache::drain_changes_coarsely(&mut compiler);
+        let cache = &compiler.syntactic_scope_cache;
+        cache.verify_coarse_round(&compiler.ast, &[own]);
+        for n in [snapshot, function, p] {
+            assert!(!cache.recorded_unchanged_since(n, before));
+        }
+    }
+
+    #[test]
+    fn a_few_changes_are_followed_one_by_one() {
+        let (mut compiler, [.., root]) = snapshot_and_program(2000);
+        let program = root.get_first_child(&compiler).unwrap();
+        let first = program.get_first_child(&compiler).unwrap();
+        let second = first.get_next(&compiler).unwrap();
+        let before = SyntacticScopeCache::change_clock(&compiler);
+        let name = first.get_first_child(&compiler).unwrap();
+        name.set_string(&mut compiler, "b");
+        SyntacticScopeCache::drain_changes_coarsely(&mut compiler);
+        let cache = &compiler.syntactic_scope_cache;
+        assert!(!cache.recorded_unchanged_since(first, before));
+        assert!(cache.recorded_unchanged_since(second, before));
     }
 
     fn stamped(ast: &Ast, n: NodeId) -> Vec<NodeId> {
