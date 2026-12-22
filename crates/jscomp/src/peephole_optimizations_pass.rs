@@ -1511,6 +1511,8 @@ struct FixpointRun {
     /// `CLOSURE_RS_PEEPHOLE_FN_BODY_SKIP=verify`: traverse skipped function bodies and panic if
     /// any change occurs.
     verify_fn_body: bool,
+    /// The statement that is being verified, as it was before its traversal.
+    verified_tree: Option<PrintedTree>,
     /// Above zero while a skipped statement is traversed for `verify`: nothing is decided or
     /// recorded then.
     verifying: u32,
@@ -1544,6 +1546,7 @@ impl Default for FixpointRun {
             verify: false,
             fn_body_skip: false,
             verify_fn_body: false,
+            verified_tree: None,
             verifying: 0,
             sensitive_met: 0,
             nested_fn_met: 0,
@@ -1644,6 +1647,7 @@ impl FixpointRun {
             verify: *FIXPOINT_MODE == FixpointMode::Verify,
             fn_body_skip: *FN_BODY_SKIP_MODE != FnBodySkipMode::Off,
             verify_fn_body: *FN_BODY_SKIP_MODE == FnBodySkipMode::Verify,
+            verified_tree: None,
             verifying: 0,
             sensitive_met: 0,
             nested_fn_met: 0,
@@ -1759,6 +1763,7 @@ impl FixpointRun {
                 };
             }
             let before = self.before(compiler);
+            self.verified_tree = Some(printed_tree(compiler, n));
             self.verifying += 1;
             compiler.statement_side_effects.set_suspended(true);
             return FixpointEntry::Verify(before, mark);
@@ -1999,6 +2004,11 @@ impl FixpointRun {
 
     /// `CLOSURE_RS_PEEPHOLE_FIXPOINT=verify`: the statement `n` the traversal would have skipped
     /// was traversed; it must have changed nothing.
+    ///
+    /// Stamps that moved do not prove a change: PeepholeFoldConstants#tryFoldObjectPropAccess puts
+    /// a temporary node in the place of the value to ask whether the rest of the object literal has
+    /// side effects, and then puts the value back. That moves the stamps on every visit, also when
+    /// nothing is folded. So the nodes and their printed tree are compared then.
     fn verify_unchanged(
         &mut self,
         compiler: &mut AbstractCompiler,
@@ -2009,7 +2019,7 @@ impl FixpointRun {
     ) {
         let after = self.before(compiler);
         let clock = self.records.clocks[(mark & MARK_CLOCK) as usize - 1];
-        let tree_unchanged = if mark & MARK_DEEP != 0 {
+        let stamps_unchanged = if mark & MARK_DEEP != 0 {
             self.records
                 .deep_stamps
                 .get(&n)
@@ -2024,6 +2034,9 @@ impl FixpointRun {
                 (clock.round, clock.flag_round, self.resets),
             )
         };
+        let tree_before = self.verified_tree.take();
+        let tree_unchanged =
+            stamps_unchanged || tree_before.is_some_and(|tree| tree == printed_tree(compiler, n));
         if after.change_stamp != before.change_stamp
             || after.reports_made != before.reports_made
             || pending_features
@@ -2032,7 +2045,7 @@ impl FixpointRun {
             panic!(
                 "CLOSURE_RS_PEEPHOLE_FIXPOINT=verify: a skipped statement changed when traversed: \
                  change stamp {} -> {}, errors reported {} -> {}, features pending {}, tree \
-                 unchanged since the record {}, statement {}",
+                 unchanged {}, statement {}",
                 before.change_stamp,
                 after.change_stamp,
                 before.reports_made,
@@ -2043,6 +2056,20 @@ impl FixpointRun {
             );
         }
     }
+}
+
+/// The nodes of a tree in preorder and the tree as `--print_tree` prints it.
+type PrintedTree = (Vec<NodeId>, String);
+
+fn printed_tree(compiler: &mut AbstractCompiler, root: NodeId) -> PrintedTree {
+    let mut nodes = Vec::new();
+    let mut pending = vec![root];
+    while let Some(n) = pending.pop() {
+        nodes.push(n);
+        pending.extend(n.get_next(compiler).filter(|_| n != root));
+        pending.extend(n.get_first_child(compiler));
+    }
+    (nodes, crate::node_printing::to_string_tree(compiler, root))
 }
 
 #[inline]

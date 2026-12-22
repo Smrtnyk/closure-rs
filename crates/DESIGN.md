@@ -2021,7 +2021,9 @@ named by crate and file: `jstype/property_map.rs` is `crates/jstype/src/property
   `peephole_remove_dead_code.rs` (`StatementSideEffects`): the side-effect answer for each
   statement of a block in `try_optimize_block` is kept in the same way.
   `CLOSURE_RS_PEEPHOLE_FIXPOINT=off` keeps nothing; `=verify` traverses every skipped statement as
-  well and panics if that changes anything (for one visited itself: if anything below it does),
+  well and panics if that changes anything (for one visited itself: if anything below it does; if
+  only the stamps moved, the tree itself is compared, because PeepholeFoldConstants takes a value out
+  of an object literal and puts it back to look at the rest),
   and computes every kept side-effect answer again; `CLOSURE_RS_PEEPHOLE_FIXPOINT_STATS=1` prints
   the statements checked, skipped and recorded per traversal.
 - `sourcemap/gson/stream/json_reader.rs` (`next_quoted_value`, `seek`): Gson reads a quoted value
