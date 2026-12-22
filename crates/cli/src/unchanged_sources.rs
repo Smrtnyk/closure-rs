@@ -209,7 +209,11 @@ mod tests {
         let (_reader, writer) = std::io::pipe().unwrap();
         let pipe = format!("/proc/self/fd/{}", std::os::fd::AsRawFd::as_raw_fd(&writer));
         if Path::new(&pipe).exists() {
-            assert!(!stay_unchanged(&this_file, &[pipe.clone()], false));
+            assert!(!stay_unchanged(
+                &this_file,
+                std::slice::from_ref(&pipe),
+                false
+            ));
             assert!(!is_regular_or_new(&pipe));
         }
         assert!(stay_unchanged(&this_file, &["/dev/null".into()], false));
