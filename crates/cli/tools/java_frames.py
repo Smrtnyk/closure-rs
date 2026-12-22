@@ -171,6 +171,21 @@ FRAMES = [
      r"Method java/nio/file/Files\.readString:", None),
     ("SOURCE_FILE_DECODE_ERROR", "SourceFile$CodeLoader$OnDisk", "loadUncachedCode",
      r'Method java/io/IOException\."<init>"', None),
+    # A --jszip file that cannot be opened.
+    ("SOURCE_FILE_FROM_ZIP_FILE", "SourceFile", "fromZipFile",
+     r'Method java/io/FileInputStream\."<init>"', None),
+    ("ABSTRACT_COMMAND_LINE_RUNNER_CREATE_INPUTS_FROM_ZIP_FILE", "AbstractCommandLineRunner",
+     "createInputs(java.util.List, java.util.List, boolean, java.util.List)", r"SourceFile\.fromZipFile:", None),
+    ("ABSTRACT_COMMAND_LINE_RUNNER_CREATE_INPUTS", "AbstractCommandLineRunner",
+     "createInputs(java.util.List, boolean, java.util.List)", r"Method createInputs:", None),
+    ("ABSTRACT_COMMAND_LINE_RUNNER_CREATE_INPUTS_WITH_JSON", "AbstractCommandLineRunner",
+     "createInputs(java.util.List, java.util.List, java.util.List)", r"Method createInputs:", None),
+    ("ABSTRACT_COMMAND_LINE_RUNNER_CREATE_SOURCE_INPUTS_WITH_JSON", "AbstractCommandLineRunner",
+     "createSourceInputs", r"Method createInputs:", 0),
+    ("ABSTRACT_COMMAND_LINE_RUNNER_CREATE_SOURCE_INPUTS", "AbstractCommandLineRunner",
+     "createSourceInputs", r"Method createInputs:", 1),
+    ("ABSTRACT_COMMAND_LINE_RUNNER_DO_RUN_CREATE_SOURCE_INPUTS", "AbstractCommandLineRunner", "doRun",
+     r"Method createSourceInputs:", None),
     ("SOURCE_FILE_ZIP_READ", "SourceFile$CodeLoader$AtZip", "loadUncachedCode", r"Method openUncachedReader:", None),
     ("SOURCE_FILE_ZIP_OPEN", "SourceFile$CodeLoader$AtZip", "openUncachedReader",
      r"JSCompZipFileCache\.getEntryStream:", None),
@@ -221,7 +236,8 @@ LINE = re.compile(r"^\s+line (\d+): (\d+)$")
 
 def disassemble(classes: list[str]) -> dict:
     """{class: {method key: (instructions [(bci, opcode, comment)], line table [(bci, line)])}};
-    a method key is "name" and "name(param types)" (a constructor's name is <init>)."""
+    a method key is "name" and "name(param types)", the types with and without their type arguments
+    (a constructor's name is <init>)."""
     r = subprocess.run([str(rt.JDK / "javap"), "-c", "-l", "-p", "-cp", rt.REF_JAR, *(PKG + c for c in classes)],
                        check=True, capture_output=True, text=True, env=rt.child_env())
     out, cls, method, section = {}, None, None, None
@@ -240,7 +256,10 @@ def disassemble(classes: list[str]) -> dict:
             if m and cls:
                 name = "<init>" if m.group(1) == PKG + cls else m.group(1)
                 method = ([], [])
-                for key in (name, f"{name}({m.group(2)})"):
+                erased = m.group(2)
+                while "<" in erased:
+                    erased = re.sub(r"<[^<>]*>", "", erased)
+                for key in dict.fromkeys((name, f"{name}({m.group(2)})", f"{name}({erased})")):
                     out[cls].setdefault(key, []).append(method)
             continue
         if line.strip() in ("Code:", "LineNumberTable:", "LocalVariableTable:", "Exception table:",

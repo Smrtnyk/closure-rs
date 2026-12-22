@@ -514,16 +514,8 @@ impl SourceFile {
     // port: SourceFile#fromZipFile
     pub fn from_zip_file(zip_name: &str, input_charset: Charset) -> Result<Vec<Self>, IOException> {
         validate_charset(input_charset);
-        let input = fs::File::open(zip_name).map_err(|e| {
-            IOException::new(format!(
-                "{zip_name} ({})",
-                if e.kind() == std::io::ErrorKind::NotFound {
-                    "No such file or directory".into()
-                } else {
-                    e.to_string()
-                }
-            ))
-        })?;
+        let input = fs::File::open(zip_name)
+            .map_err(|e| IOException::new(format!("{zip_name} ({})", IOException::reason(&e))))?;
         Self::from_zip_input(zip_name, input, input_charset)
     }
     // port: SourceFile#fromZipInput

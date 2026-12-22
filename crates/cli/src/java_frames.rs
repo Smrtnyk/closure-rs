@@ -229,6 +229,28 @@ pub const SOURCE_FILE_READ_STRING: &str = "com.google.javascript.jscomp.SourceFi
 /// `SourceFile$CodeLoader$OnDisk.loadUncachedCode` calling `java.io.IOException.<init>`.
 pub const SOURCE_FILE_DECODE_ERROR: &str = "com.google.javascript.jscomp.SourceFile$CodeLoader$OnDisk.loadUncachedCode(SourceFile.java:1004)";
 
+/// `SourceFile.fromZipFile` calling `java.io.FileInputStream.<init>`.
+pub const SOURCE_FILE_FROM_ZIP_FILE: &str =
+    "com.google.javascript.jscomp.SourceFile.fromZipFile(SourceFile.java:514)";
+
+/// `AbstractCommandLineRunner.createInputs` calling `SourceFile.fromZipFile`.
+pub const ABSTRACT_COMMAND_LINE_RUNNER_CREATE_INPUTS_FROM_ZIP_FILE: &str = "com.google.javascript.jscomp.AbstractCommandLineRunner.createInputs(AbstractCommandLineRunner.java:635)";
+
+/// `AbstractCommandLineRunner.createInputs` calling `createInputs`.
+pub const ABSTRACT_COMMAND_LINE_RUNNER_CREATE_INPUTS: &str = "com.google.javascript.jscomp.AbstractCommandLineRunner.createInputs(AbstractCommandLineRunner.java:583)";
+
+/// `AbstractCommandLineRunner.createInputs` calling `createInputs`.
+pub const ABSTRACT_COMMAND_LINE_RUNNER_CREATE_INPUTS_WITH_JSON: &str = "com.google.javascript.jscomp.AbstractCommandLineRunner.createInputs(AbstractCommandLineRunner.java:599)";
+
+/// `AbstractCommandLineRunner.createSourceInputs` calling `createInputs` (call 1 of 2).
+pub const ABSTRACT_COMMAND_LINE_RUNNER_CREATE_SOURCE_INPUTS_WITH_JSON: &str = "com.google.javascript.jscomp.AbstractCommandLineRunner.createSourceInputs(AbstractCommandLineRunner.java:828)";
+
+/// `AbstractCommandLineRunner.createSourceInputs` calling `createInputs` (call 2 of 2).
+pub const ABSTRACT_COMMAND_LINE_RUNNER_CREATE_SOURCE_INPUTS: &str = "com.google.javascript.jscomp.AbstractCommandLineRunner.createSourceInputs(AbstractCommandLineRunner.java:830)";
+
+/// `AbstractCommandLineRunner.doRun` calling `createSourceInputs`.
+pub const ABSTRACT_COMMAND_LINE_RUNNER_DO_RUN_CREATE_SOURCE_INPUTS: &str = "com.google.javascript.jscomp.AbstractCommandLineRunner.doRun(AbstractCommandLineRunner.java:1275)";
+
 /// `SourceFile$CodeLoader$AtZip.loadUncachedCode` calling `openUncachedReader`.
 pub const SOURCE_FILE_ZIP_READ: &str = "com.google.javascript.jscomp.SourceFile$CodeLoader$AtZip.loadUncachedCode(SourceFile.java:1047)";
 

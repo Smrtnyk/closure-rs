@@ -20,7 +20,7 @@
 //   src/com/google/javascript/jscomp/Compiler.java,
 //   src/com/google/javascript/jscomp/FlagUsageException.java.
 
-use crate::java_frames::{ABSTRACT_COMMAND_LINE_RUNNER_CREATE_JS_CHUNKS_ADD_INPUT, JS_CHUNK_ADD};
+use crate::java_frames::*;
 use crate::java_io::{OutputWriter, PrintStream};
 use closure_jscomp::check_level::CheckLevel;
 use closure_jscomp::source_map::{DetailLevel, Format, PrefixLocationMapping};
@@ -1227,6 +1227,11 @@ impl<A, B> AbstractCommandLineRunner<A, B> {
                     return Err(FlagUsageException("Can't use TypedASTs with --zip.".into()).into());
                 }
                 if filename != "-" {
+                    if let Err(e) = std::fs::File::open(filename) {
+                        return Err(crate::java_io::file_not_found(e, filename, false, true)
+                            .at(SOURCE_FILE_FROM_ZIP_FILE)
+                            .at(ABSTRACT_COMMAND_LINE_RUNNER_CREATE_INPUTS_FROM_ZIP_FILE));
+                    }
                     let new_files = SourceFile::from_zip_file(
                         filename,
                         self.input_charset.unwrap_or(Charset::UTF_8),
@@ -1387,7 +1392,14 @@ impl<A, B> AbstractCommandLineRunner<A, B> {
                 if e.1 == RunnerExceptionKind::FlagUsage {
                     e.0 = format!("Bad --js flag. {e}");
                 }
-                e
+                if json_files.is_none() {
+                    e.at(ABSTRACT_COMMAND_LINE_RUNNER_CREATE_INPUTS)
+                        .at(ABSTRACT_COMMAND_LINE_RUNNER_CREATE_SOURCE_INPUTS)
+                } else {
+                    e.at(ABSTRACT_COMMAND_LINE_RUNNER_CREATE_INPUTS_WITH_JSON)
+                        .at(ABSTRACT_COMMAND_LINE_RUNNER_CREATE_SOURCE_INPUTS_WITH_JSON)
+                }
+                .at(ABSTRACT_COMMAND_LINE_RUNNER_DO_RUN_CREATE_SOURCE_INPUTS)
             })
     }
     // port: AbstractCommandLineRunner#createJsChunks
