@@ -225,8 +225,8 @@ pub(crate) struct FunctionBodySites {
     /// The names of such a body resolve in more than one scope, and the scopes that declare
     /// bindings have exits a behavior acts on: only `collect_body_from_sites` handles that.
     pub(crate) declares_in_nested_scopes: bool,
-    /// Whether a spelling that a `let` or `const` of a nested scope declares also has a site
-    /// outside that scope: the replay, which binds a spelling once (`replay_scoped_body_sites`),
+    /// Whether a spelling that a nested scope declares also has a site outside that scope or is
+    /// also declared with `var`: the replay, which binds a spelling once (`replay_scoped_body_sites`),
     /// then cannot be used, and neither can the spellings of the sites tell the names declared in
     /// the body from the free ones. In a normalized tree every declared name is unique, but an
     /// undeclared name keeps its spelling.
@@ -422,6 +422,30 @@ impl NameTable {
         self.mask = new_mask;
     }
 
+    /// The slot of the spelling of the name node `name`, if it has one.
+    fn find(&self, ast: &Ast, name: NodeId) -> Option<usize> {
+        let spelling = name.string_payload(ast)?;
+        let hash = spelling.hash_bits_u32();
+        let is_spelling =
+            |slot: usize| self.first_nodes[slot].string_payload(ast) == Some(spelling);
+        if self.mask == 0 {
+            return (0..self.inline_len)
+                .find(|&slot| self.inline_hashes[slot] == hash && is_spelling(slot));
+        }
+        let mut idx = Self::mix(hash, self.mask);
+        loop {
+            let (entry_hash, slot_p1) = self.table[idx];
+            if slot_p1 == 0 {
+                return None;
+            }
+            let slot = (slot_p1 - 1) as usize;
+            if entry_hash == hash && is_spelling(slot) {
+                return Some(slot);
+            }
+            idx = (idx + 1) & self.mask;
+        }
+    }
+
     #[inline]
     fn intern(&mut self, ast: &Ast, spelling: &JsString, node: NodeId) -> Option<u32> {
         let hash = spelling.hash_bits_u32();
@@ -580,7 +604,7 @@ impl FunctionBodySites {
         }
         let declares_in_nested_scopes = state.declares_in_nested_scopes;
         let nested_names_escape = declares_in_nested_scopes
-            && Self::nested_declaration_escapes(ast, &state.sites, state.names.len());
+            && Self::nested_declaration_escapes(ast, &state.sites, &state.names);
         let has_delegates = DELEGATE && state.has_delegates;
         Some(Self {
             first_names: state.names.first_nodes.as_slice().into(),
@@ -591,13 +615,17 @@ impl FunctionBodySites {
         })
     }
 
-    /// Whether a spelling that a `let` or `const` of a nested scope declares has a site outside
-    /// that scope. A scope covers the sites between its entry and its exit.
-    fn nested_declaration_escapes(ast: &Ast, sites: &[Site], spellings: usize) -> bool {
+    /// Whether a spelling that a nested scope declares (with `let`, `const`, a function or a
+    /// class) has a site outside that scope, or is also declared with `var` in it: Java accepts
+    /// `{ function f() {} var f; }`, where `var f` belongs to the function around the block. A
+    /// scope covers the sites between its entry and its exit.
+    fn nested_declaration_escapes(ast: &Ast, sites: &[Site], names: &NameTable) -> bool {
+        let spellings = names.len();
         // Per spelling: its first and last site, and the entry and exit of the nested scope that
         // declares it, once found (the exit is filled in when the scope is left).
         let mut range: Vec<(u32, u32)> = vec![(u32::MAX, 0); spellings];
         let mut declared_in: Vec<Option<usize>> = vec![None; spellings];
+        let mut var_in_nested_scope: Vec<bool> = vec![false; spellings];
         // The entries and exits of the declaring scopes, and the open ones.
         let mut scopes: Vec<(u32, u32)> = Vec::new();
         let mut open: Vec<usize> = Vec::new();
@@ -610,10 +638,24 @@ impl FunctionBodySites {
                     *first = (*first).min(index);
                     *last = index;
                     if let Some(&scope) = open.last()
+                        && let Some(parent) = name.get_parent(ast)
+                    {
+                        if parent.is_var(ast) {
+                            var_in_nested_scope[slot] = true;
+                        } else if declared_in[slot].is_none()
+                            && (parent.is_let(ast) || parent.is_const(ast))
+                        {
+                            declared_in[slot] = Some(scope);
+                        }
+                    }
+                }
+                SiteKind::Delegate(n) => {
+                    if let Some(&scope) = open.last()
+                        && (NodeUtil::is_function_declaration(ast, n)
+                            || NodeUtil::is_class_declaration(ast, n))
+                        && let Some(name) = n.get_first_child(ast)
+                        && let Some(slot) = names.find(ast, name)
                         && declared_in[slot].is_none()
-                        && name
-                            .get_parent(ast)
-                            .is_some_and(|p| p.is_let(ast) || p.is_const(ast))
                     {
                         declared_in[slot] = Some(scope);
                     }
@@ -632,10 +674,11 @@ impl FunctionBodySites {
         declared_in
             .iter()
             .zip(&range)
-            .any(|(scope, &(first, last))| {
+            .zip(&var_in_nested_scope)
+            .any(|((scope, &(first, last)), &also_var)| {
                 scope.is_some_and(|scope| {
                     let (entry, exit) = scopes[scope];
-                    first < entry || last > exit
+                    also_var || first < entry || last > exit
                 })
             })
     }
