@@ -1000,17 +1000,18 @@ named by crate and file: `jstype/property_map.rs` is `crates/jstype/src/property
   paths handle in statement order.
 - `jscomp/var_check.rs`, `variable_reference_check.rs`, `reference_collector.rs`,
   `analyze_prototype_properties.rs`, `strict_mode_check.rs`: these passes leave out the original
-  statements of unchanged bundled extern scripts and visit only appended ones (Java traverses
-  them). VarCheck: in a `normalize_clean` prefix whose `extern_referenced_names` the global scope
-  declares, every name resolves and nothing is reported. VariableReferenceCheck
-  (`ReferenceCollector::skip_bundled_extern_prefixes`): when every bundled script precedes all
-  other non-empty scripts, declares every global name the bundled scripts use, and no other
-  script declares such a name (a conservative scan outside functions), a var a bundled script
-  declares is checked with its other references, starting as declared; a test shows the bundled
-  references report nothing on their own with every diagnostic of the pass enabled.
+  statements of unchanged bundled extern scripts and visit only appended ones (Java traverses them).
+  VarCheck: in a `normalize_clean` prefix whose `extern_referenced_names` the global scope declares,
+  every name resolves and nothing is reported. VariableReferenceCheck
+  (`ReferenceCollector::skip_bundled_extern_prefixes`): when every bundled script precedes all other
+  non-empty scripts, declares every global name the bundled scripts use, and no other script
+  declares such a name (a conservative scan outside functions), a var a bundled script declares is
+  checked with its other references, starting as declared (a `var arguments` in an arrow function,
+  the only declaration of such a name that scan passes over, redeclares it); a test shows the
+  bundled references report nothing on their own with every diagnostic of the pass enabled.
   AnalyzePrototypeProperties marks the `properties` summary of a `normalize_clean` prefix (only
-  GETPROPs there; a repeated mark adds an edge that changes nothing). StrictModeCheck has nothing
-  to report in a `normalize_clean` prefix (a test checks its shapes).
+  GETPROPs there; a repeated mark adds an edge that changes nothing). StrictModeCheck has nothing to
+  report in a `normalize_clean` prefix (a test checks its shapes).
   `CLOSURE_RS_BUNDLED_EXTERN_SKIPS=off` traverses those prefixes in all four passes.
 - `jscomp/scope.rs`, `var.rs`, `compiler.rs` (`scope_arena`, `scope_arena_loan`),
   `implicit_nullability_check.rs`, `typed_scope_creator.rs`: the compiler owns the syntactic
@@ -1911,20 +1912,22 @@ named by crate and file: `jstype/property_map.rs` is `crates/jstype/src/property
   scope exit in another statement splits anything (Java traverses every statement in every run).
   `CLOSURE_RS_IOL_STATEMENTS=off` traverses them all, `=verify` has every statement the collector
   would skip traversed instead and panics at a split inside it.
-- `jscomp/remove_unused_code.rs` (`CleanRun`, `try_skip_clean_run`, `verify_contribution`): a run
-  of RemoveUnusedCode in the optimizer that follows a run that changed nothing is skipped (Java
+- `jscomp/remove_unused_code.rs` (`CleanRun`, `try_skip_clean_run`, `verify_contribution`): a run of
+  RemoveUnusedCode in the optimizer that follows a run that changed nothing is skipped (Java
   traverses the program again) when every change the tree took since (structural or in the flags a
   run reads, `SyntacticScopeCache::nodes_changed_since`; the compiler's reported changes only make
   it give up early) lies in functions and the innermost function around each change that the
-  previous run replayed or recorded a summary for contributes the same: recorded again in the
-  scope a run gives it, with the properties pinned at the end of the previous run, its summary
-  passes the checks of a kept summary and has the same outer vars and marks, pinned and required
-  properties, name flags and parent. The end state of a run (marked vars, pinned properties, kept
-  removables) does not depend on the order of its steps except that a polyfill reference counts
-  only once the polyfill is registered, so functions reached before the last registration are not
-  covered. Options, accessor summary and extern properties must be those of the previous run; a
-  change at a script's top level, in the externs or in a function without such a summary around
-  it, or more than `MAX_CLEAN_SKIP_FUNCTIONS` (64) changed functions, make the run go ahead.
+  previous run replayed or recorded a summary for contributes the same: recorded again in the scope
+  a run gives it, with the properties pinned at the end of the previous run, its summary passes the
+  checks of a kept summary and has the same outer vars and marks, pinned and required properties,
+  name flags and parent. It must still pin those of its required properties that it pinned itself,
+  which a replay does not need to know: with its read of a property gone, the property may be
+  unused. The end state of a run (marked vars, pinned properties, kept removables) does not depend
+  on the order of its steps except that a polyfill reference counts only once the polyfill is
+  registered, so functions reached before the last registration are not covered. Options, accessor
+  summary and extern properties must be those of the previous run; a change at a script's top level,
+  in the externs or in a function without such a summary around it, or more than
+  `MAX_CLEAN_SKIP_FUNCTIONS` (64) changed functions, make the run go ahead.
   `CLOSURE_RS_RUC_CLEAN_SKIP=off` runs every time; `=verify` runs a skipped run and checks that it
   changes nothing.
 - `jscomp/normalize.rs` (`Normalize::process`): the traversal that propagates constant annotations
@@ -2562,11 +2565,13 @@ named by crate and file: `jstype/property_map.rs` is `crates/jstype/src/property
   when a structural interface of the externs has a property of that name, since types that did not
   change may then match others; the type of `Window` is exempt, because no check compares it with a
   structural interface (test `extern_types_compared_structurally`). Otherwise only the statements
-  about types with new properties and their subtypes are checked. Properties that the compiler
-  derives without the program do not count: `call`, `bind` and `apply` of a function type that was
-  asked for them, and what `addMissingInterfaceProperties` declares. When the recorded resolution
-  does not apply, `resolution_compare` resolves the types and compares what that changes with the
-  record; if anything differs, every statement is checked. Golden cases
+  about types with new properties and their subtypes are checked, and those whose names do not have
+  the types the externs give them (`has_bundled_types`): `Blob.prototype = null` or `/** @suppress
+  {duplicate} */ var PointerEvent = MouseEvent` in a program changes the type of a name and no type.
+  Properties that the compiler derives without the program do not count: `call`, `bind` and `apply`
+  of a function type that was asked for them, and what `addMissingInterfaceProperties` declares.
+  When the recorded resolution does not apply, `resolution_compare` resolves the types and compares
+  what that changes with the record; if anything differs, every statement is checked. Golden cases
   `cli/tests/data/fuzz_regressions/extern-*`; `CLOSURE_RS_SKIP_EXTERN_TYPECHECK=off` checks
   everything.
 - `jstype/js_type_registry/resolution.rs`, `jstype/js_type_resolver.rs` (`Closer::close_with`),
@@ -2769,7 +2774,10 @@ named by crate and file: `jstype/property_map.rs` is `crates/jstype/src/property
 - `jscomp/reference_collector/function_body.rs`: `VariableReferenceCheck` analyses functions without
   scope objects for every input, on the compiler thread if there is not enough code for several
   (before: only from a million characters and with two threads or more). Bodies that delegate to
-  nested functions are still prepared in parallel for large inputs only
+  nested functions are still prepared in parallel for large inputs only. A function with a `let` or
+  `const` of a `for`-`in` or `for`-`of` that the head of the loop also reads is left to the
+  traversal. The default values of a function without a block are looked up in the function block
+  that ended before it, as in Java, whichever way that was analysed
   (`CLOSURE_RS_VRC_PARALLEL_LEAF=off|verify`).
 - `jscomp/strict_mode_check.rs` (`ScriptWorker::is_quiet`, `WorkerScopeFrame`): the worker of the
   leading checks calls them only at nodes where one of them may do something: nodes with JSDoc, with
@@ -2807,10 +2815,12 @@ named by crate and file: `jstype/property_map.rs` is `crates/jstype/src/property
   is out again when it surely has two uses: nothing else writes it, two reads lie in later
   statements of the statement list its definition is in, and `needs_no_graph` holds, so that a
   statement of a list is entered from the one before it only and the definition reaches both reads.
-  A statement the walk does not know, a second write, a definition that is not in a BLOCK and types
-  without colors leave the function to the analysis. `CLOSURE_RS_FSIV_SCREEN=off` analyzes every
-  function; `CLOSURE_RS_FSIV_PARALLEL=verify` runs the serial analysis on those ruled out as well
-  and checks that it inlines nothing.
+  Reads that `computeMayUse` passes over do not count: those in the second or a later variable
+  declared in the head of a `for`, and in what a `for`-`in` or `for`-`of` assigns to, unless that is
+  a pattern. A statement the walk does not know, a second write, a definition that is not in a BLOCK
+  and types without colors leave the function to the analysis. `CLOSURE_RS_FSIV_SCREEN=off` analyzes
+  every function; `CLOSURE_RS_FSIV_PARALLEL=verify` runs the serial analysis on those ruled out as
+  well and checks that it inlines nothing.
 - `jscomp/structured_liveness.rs` (`visit_live_variables`), `dead_assignments_elimination.rs`: Java
   builds a control flow graph of every function `DeadAssignmentsElimination` looks at and iterates
   `LiveVariablesAnalysis` over it until nothing changes, nearly always to find every assigned
@@ -2818,14 +2828,15 @@ named by crate and file: `jstype/property_map.rs` is `crates/jstype/src/property
   `return` and `throw` the edges follow from the nesting of the statements. One walk lists what each
   graph node reads and writes; one pass over the list from its end, two over the body of a loop,
   finds what is live after each node (each node takes away and adds fixed sets, so a second round of
-  a loop finds the least fixed point the iteration ends with). `may_have_dead_assignment` asks this
-  with reads that are surely in the `gen` set and writes that may be in `kill`; only when some
-  assignment may be dead, or for `a = a`, are the scopes, the graph and the liveness computed as
-  before. `switch`, `try`, labels, `with`, synthetic blocks, a jump outside of a loop, nested
-  functions and classes, logical assignments, parameters with patterns or defaults, `arguments` and
-  more than 128 names give up. `CLOSURE_RS_DAE_STRUCTURED=off` never asks;
-  `CLOSURE_RS_DAE_PARALLEL=verify` checks that the serial pass removes nothing from the functions
-  left out.
+  a loop finds the least fixed point the iteration ends with). A `throw` that no edge leads to is no
+  node of the graph and is left out; other statements are nodes whether they are reached or not.
+  `may_have_dead_assignment` asks this with reads that are surely in the `gen` set and writes that
+  may be in `kill`; only when some assignment may be dead, or for `a = a`, are the scopes, the graph
+  and the liveness computed as before. `switch`, `try`, labels, `with`, synthetic blocks, a jump
+  outside of a loop, nested functions and classes, a function as a node in the head of a loop,
+  logical assignments, parameters with patterns or defaults, `arguments` and more than 128 names
+  give up. `CLOSURE_RS_DAE_STRUCTURED=off` never asks; `CLOSURE_RS_DAE_PARALLEL=verify` checks that
+  the serial pass removes nothing from the functions left out.
 - `jscomp/make_declared_names_unique.rs` (`name_root`): `ContextualRenameInverter` remembers for a
   variable to be renamed every variable its new name could shadow or be shadowed by, only to compare
   their names with the new one. The new name is the part of the old one before its last `$jscomp$`,
@@ -2840,8 +2851,8 @@ named by crate and file: `jstype/property_map.rs` is `crates/jstype/src/property
   same nodes, so that the sets are the same as those of the graph. The nodes it does not visit
   (`BLOCK`, `EMPTY`, `debugger`, `break`, `continue`) name no variable, and what is live around them
   is live before the node that follows. A function in which `arguments` lets parameters escape needs
-  its graph. `CLOSURE_RS_COALESCE_STRUCTURED=off` builds every graph; `=verify` also builds it and
-  compares the colors.
+  its graph. `CLOSURE_RS_COALESCE_STRUCTURED=off` builds every graph; `=verify` also builds it,
+  compares the colors and aborts the process at a difference.
 - `jscomp/disambiguate/{color_find_property_references,disambiguate_properties}.rs`,
   `rhino/node/skim.rs` (`skim_postorder`), `rhino/jscomp_colors/color.rs`
   (`Color::visit_own_properties`): the two walks for property references read only the tree links of
@@ -2948,4 +2959,5 @@ named by crate and file: `jstype/property_map.rs` is `crates/jstype/src/property
 - `scripts/pgo_build.sh --bolt`, `.github/workflows/release.yml`: the released Linux x64 binary is
   laid out again by LLVM BOLT after the profile-guided build: the training compiles of an
   instrumented copy count its branches, and the blocks and functions that run together are put next
-  to each other. The output is the same either way.
+  to each other. The new code takes the place of the old in the file, for which functions are
+  aligned to 16 bytes and the text to pages of 4 KiB. The output is the same either way.
