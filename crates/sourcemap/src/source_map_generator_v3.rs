@@ -523,6 +523,26 @@ impl SourceMapGeneratorV3 {
         }
     }
 
+    /// The entries with their indices, a long text in several parts of its code units.
+    fn source_content_pieces(
+        entries: &[Option<&SourceContent>],
+    ) -> Vec<(usize, Option<std::ops::Range<usize>>)> {
+        const PART: usize = 1 << 17;
+        let mut pieces = Vec::with_capacity(entries.len());
+        for (index, entry) in entries.iter().enumerate() {
+            match entry {
+                Some(SourceContent::Text(text)) if text.length() >= 2 * PART => {
+                    let parts = (0..text.length()).step_by(PART);
+                    pieces.extend(
+                        parts.map(|from| (index, Some(from..(from + PART).min(text.length())))),
+                    );
+                }
+                _ => pieces.push((index, None)),
+            }
+        }
+        pieces
+    }
+
     fn escape_source_content_to_string(content: &SourceContent, verify: bool) -> String {
         match content {
             SourceContent::Text(s) => {
@@ -562,7 +582,8 @@ impl SourceMapGeneratorV3 {
 
     /// Rust-only (performance divergence): reads and JSON-escapes `sourcesContent` entries in
     /// bounded parallel batches so multi-megabyte source lists parallelize across cores without
-    /// buffering every escaped file in RAM at once.
+    /// buffering every escaped file in RAM at once. A long text in memory is escaped in parts
+    /// (`Util::escape_part`), as the only source of a bundle's input map is one.
     fn write_sources_content_entries(
         out: &mut JavaAppendable<'_>,
         entries: &[Option<&SourceContent>],
@@ -576,7 +597,12 @@ impl SourceMapGeneratorV3 {
         out.write_char('[')?;
         let mode = parallel_sourcemap_mode();
         let verify = mode == ParallelSourcemapMode::Verify;
-        if mode != ParallelSourcemapMode::Off && threads >= 2 && non_empty >= 4 {
+        let pieces = if mode != ParallelSourcemapMode::Off && threads >= 2 {
+            Self::source_content_pieces(entries)
+        } else {
+            Vec::new()
+        };
+        if pieces.len() >= 4 && (non_empty >= 4 || pieces.len() > entries.len()) {
             // Rust-only (performance divergence): single persistent worker scope with a bounded
             // ring window overlaps parallel disk reads + JSON escaping with sequential output writes,
             // avoiding repeated OS thread spawn/join barriers across batches.
@@ -587,7 +613,15 @@ impl SourceMapGeneratorV3 {
                 aborted: bool,
                 slots: Vec<Option<EscapedResult>>,
             }
-            let total = entries.len();
+            let escape = |(entry, part): &(usize, Option<std::ops::Range<usize>>)| {
+                Some(match (entries[*entry]?, part) {
+                    (SourceContent::Text(text), Some(part)) => {
+                        Util::escape_part(text, part.clone())
+                    }
+                    (content, _) => Self::escape_source_content_to_string(content, verify),
+                })
+            };
+            let total = pieces.len();
             let workers = threads.min(total);
             let window = (workers * 4).min(total).max(1);
             let state = std::sync::Mutex::new(PipelineState {
@@ -619,14 +653,10 @@ impl SourceMapGeneratorV3 {
                                     guard = cvar_space.wait(guard).unwrap();
                                 }
                             };
-                            let res = match entries[idx] {
-                                Some(content) => {
-                                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                        Some(Self::escape_source_content_to_string(content, verify))
-                                    }))
-                                }
-                                None => Ok(None),
-                            };
+                            let res =
+                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                    escape(&pieces[idx])
+                                }));
                             let mut guard = state.lock().unwrap();
                             if guard.aborted {
                                 return;
@@ -646,8 +676,7 @@ impl SourceMapGeneratorV3 {
                 for write_idx in 0..total {
                     let res = if helpers == 0 {
                         // No helper could be started: this thread does their work too.
-                        Ok(entries[write_idx]
-                            .map(|content| Self::escape_source_content_to_string(content, verify)))
+                        Ok(escape(&pieces[write_idx]))
                     } else {
                         let mut guard = state.lock().unwrap();
                         loop {
@@ -661,7 +690,8 @@ impl SourceMapGeneratorV3 {
                     };
                     let step =
                         (|| -> Result<(), Result<fmt::Error, Box<dyn std::any::Any + Send>>> {
-                            if write_idx != 0 {
+                            let (entry, part) = &pieces[write_idx];
+                            if *entry != 0 && part.as_ref().is_none_or(|part| part.start == 0) {
                                 out.write_char(',').map_err(Ok)?;
                             }
                             match res {
@@ -2510,6 +2540,41 @@ mod fast_path_tests {
         tail.write_to(&mut actual).unwrap();
         assert!(expected.len() > 2 * 65_536);
         assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn long_sources_are_escaped_in_parts_as_a_whole() {
+        let long = |seed: usize, length: usize| {
+            let units = "x</script>\n<!-- \"q\" --> ]]> \u{e9}\u{1f600}\\"
+                .encode_utf16()
+                .collect::<Vec<_>>();
+            SourceContent::Text(JsString::from_units(
+                (0..length)
+                    .map(|i| units[(i + seed + i / 1009) % units.len()])
+                    .collect::<Vec<_>>(),
+            ))
+        };
+        let (a, b, c) = (long(0, 700_001), long(5, 1 << 18), long(9, 40));
+        let empty = SourceContent::Text(JsString::from(""));
+        for entries in [
+            vec![Some(&a)],
+            vec![None, Some(&a), None],
+            vec![Some(&c), Some(&b), Some(&empty), Some(&a), None, Some(&c)],
+        ] {
+            let write = |threads| {
+                let mut out = String::new();
+                SourceMapGeneratorV3::write_sources_content_entries(
+                    &mut JavaAppendable::new(&mut out, None),
+                    &entries,
+                    threads,
+                )
+                .unwrap();
+                out
+            };
+            let serial = write(1);
+            assert_eq!(write(2), serial);
+            assert_eq!(write(5), serial);
+        }
     }
 
     #[test]

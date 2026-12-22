@@ -1,0 +1,9 @@
+{
+"version":3,
+"file":"out/o.js",
+"lineCount":1,
+"mappings":"AAAAA,MCAAC,GDAA,CCAAD,MCAAE,GDAA,CCAA,CDAA,CCAAF,OAAAG,GAAA,E,CDAAH,MEAAI,GFAA,CEAAJ,MAAAK,GAAA,GAAAL,OAAAM,GAAA,E,CAAAN,MAAOO,GAAP,CAAYP,MAAOQ,GAAP,CAAU,CAAV;",
+"sources":["f1.js","x.ts","f0.js","f2.js"],
+"sourcesContent":["window.a1 = window.b1(1);\nwindow.c1 = 2;\n//# sourceMappingURL=f1b.map\n","X FROM INLINE MAP","window.a0 = window.b0(1);\nwindow.c0 = 2;\n","F2 FROM INLINE MAP"],
+"names":["window","a0","b0","c0","a1","b1","c1","a2","b2"]
+}

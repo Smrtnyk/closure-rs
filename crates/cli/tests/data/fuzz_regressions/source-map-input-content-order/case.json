@@ -1,0 +1,29 @@
+{
+ "argv": [
+  "--source_map_include_content",
+  "--create_source_map",
+  "out/o.map",
+  "--source_map_input",
+  "f0.js|f0.map",
+  "--source_map_input",
+  "f1.js|f1.map",
+  "--js",
+  "f0.js",
+  "--js",
+  "f1.js",
+  "--js",
+  "f2.js",
+  "--js_output_file",
+  "out/o.js"
+ ],
+ "env": {
+  "CLOSURE_RS_PARALLEL": "force",
+  "CLOSURE_RS_DEFER_INPUT_MAPS": "all"
+ },
+ "origin": "sourcesContent of a name that input maps and inputs give: --source_map_input maps first, then the inputs, then inline maps, the last one wins; also while a helper thread decodes the maps",
+ "exit_code": 0,
+ "outputs": [
+  "out/o.js",
+  "out/o.map"
+ ]
+}

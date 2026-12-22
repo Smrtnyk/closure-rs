@@ -3176,6 +3176,25 @@ named by crate and file: `jstype/property_map.rs` is `crates/jstype/src/property
 - `jscomp/head_start.rs` (`FIRST_BLOCK`): 16 MiB. The first 32 MiB of mimalloc's arena must also
   hold what the threads allocate meanwhile (about 5 MiB of JSDoc). What does not fit goes behind the
   blocks, and the allocator prefers that place afterwards, so a larger block raises the peak memory.
+- `jscomp/compiler.rs` (`source_map_additions`, `ready_source_map`, `decode_input_maps_later`):
+  with `--source_map_include_content` Java decodes each input source map as soon as the compiler knows
+  it, to add the sources it holds to the output's source map. Here one helper thread decodes the
+  maps while the compiler goes on; the additions (those of the inputs' own code too) wait in a list,
+  in Java's order, because the last content given for a name wins. The list is worked off before
+  anybody looks at the source map and before the errors are read or reported, always before any
+  output is written; a map that cannot be decoded is only a warning, and the reports are sorted, so
+  the later report cannot be told from Java's. Only if the text is the same until then: the runner
+  vouches for the sources (`sources_stay_unchanged`; not with expected diagnostics, whose error
+  manager depends on the order), each map file is in memory or a regular file, and a helper
+  thread is to be had (`CLOSURE_RS_PARALLEL=off` decodes in place). A decode that panics is done
+  again by the first user of the map, and panics there. The decoder's memory adds to the parser's,
+  so the runner's maps are deferred only from 1 MiB of text on (2 MiB with type checking): below, the
+  peak memory of some programs grew by 5% for 2 to 5% of the compiler thread's work.
+  `CLOSURE_RS_DEFER_INPUT_MAPS=off` never defers, `all` defers maps of any size.
+- `sourcemap/source_map_generator_v3.rs` (`source_content_pieces`), `sourcemap/util.rs`
+  (`escape_part`): the helpers that escape `sourcesContent` share a long text in memory (256 Ki code
+  units or more, such as the only source of a bundle's input map) in parts of 128 Ki. An escape
+  depends on the unit and its neighbours, which each part reads from the whole text.
 - `scripts/pgo_build.sh --bolt`, `.github/workflows/release.yml`: the released Linux x64 binary is
   laid out again by LLVM BOLT after the profile-guided build: the training compiles of an
   instrumented copy count its branches, and the blocks and functions that run together are put next

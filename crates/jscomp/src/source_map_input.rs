@@ -107,8 +107,14 @@ impl SourceMapInput {
             }
             state.in_progress = true;
         }
-        let decoded = self.decode_raw();
+        // If the decode panics, the first use of the map decodes it again, and panics there.
+        let decoded = crate::parallel_parse::catch_unwind_quietly(|| self.decode_raw());
         let mut state = self.state.lock().unwrap();
+        state.in_progress = false;
+        let Some(decoded) = decoded else {
+            self.ready.notify_all();
+            return;
+        };
         match decoded {
             Ok(map) => {
                 state.parsed_source_map = map;
@@ -122,8 +128,23 @@ impl SourceMapInput {
             }
         }
         state.decoded = true;
-        state.in_progress = false;
         self.ready.notify_all();
+    }
+    /// Rust-only (performance divergence): whether decoding this map later, on another thread,
+    /// reads the text that Java reads at once, as long as nobody writes its file.
+    pub(crate) fn can_be_decoded_later(&self) -> bool {
+        self.source_file.can_be_read_again()
+    }
+    /// Rust-only: about how long the text of the map is: the bytes of its file, or the code units
+    /// in memory.
+    pub(crate) fn size(&self) -> u64 {
+        match self.source_file.file_read() {
+            Some(path) => std::fs::metadata(path).map_or(0, |metadata| metadata.len()),
+            None => self
+                .source_file
+                .load_code_uncached()
+                .map_or(0, |code| code.length() as u64),
+        }
     }
     // port: SourceMapInput#getSourceMap
     pub fn get_source_map(

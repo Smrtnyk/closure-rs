@@ -1861,8 +1861,8 @@ impl<A, B> AbstractCommandLineRunner<A, B> {
             .map(Some)
     }
     /// Rust-only (performance divergence): whether the source maps of a run with the chunks `specs`
-    /// may read what they quote of `sources` when they are written
-    /// (`Compiler::set_sources_stay_unchanged`). What is written after the maps does not count: the
+    /// may read what they quote of `sources` when they are written, and the input source maps while
+    /// the compiler goes on (`Compiler::set_sources_stay_unchanged`). What is written after the maps does not count: the
     /// files of `processResults` that follow them, a saved state.
     pub(crate) fn sources_stay_unchanged(
         &mut self,
@@ -1879,6 +1879,9 @@ impl<A, B> AbstractCommandLineRunner<A, B> {
             || config.restored_compilation_stage != -1
             || config.typed_ast_list_input_filename.is_some()
             || config.skip_normal_outputs
+            // An error manager for which the order of the reports counts: an input map that cannot
+            // be decoded would be reported later than in Java.
+            || !config.expected_diagnostics.is_empty()
             || self.is_in_test_mode()
         {
             return false;
