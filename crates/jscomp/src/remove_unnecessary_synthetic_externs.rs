@@ -26,7 +26,7 @@ use crate::syntactic_scope_creator::{RedeclarationHandler, SyntacticScopeCreator
 use closure_rhino::check_argument;
 use closure_rhino::fast_hash::IndexSet;
 use closure_rhino::js_string::JsString;
-use closure_rhino::node::NodeId;
+use closure_rhino::node::{NodeId, Prop};
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -61,6 +61,13 @@ impl RemoveUnnecessarySyntheticExterns {
 impl CompilerPass for RemoveUnnecessarySyntheticExterns {
     // port: RemoveUnnecessarySyntheticExterns#process
     fn process(&mut self, compiler: &mut AbstractCompiler, externs: NodeId, _root: NodeId) {
+        // Rust-only (performance divergence): Java scans all global declarations with a handler
+        // that only acts on declarations with this property, which VarCheck gives to the externs
+        // it makes up for undeclared names. Mostly there are none.
+        if !NodeId::any_node_has_prop(compiler, Prop::SYNTHESIZED_UNFULFILLED_NAME_DECLARATION) {
+            return;
+        }
+
         let global_root = externs.get_parent(compiler).unwrap();
         let mut scope_creator = SyntacticScopeCreator::new_with_options(
             Box::new(RedeclarationCheckHandler {
