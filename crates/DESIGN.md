@@ -386,9 +386,8 @@ named by crate and file: `jstype/property_map.rs` is `crates/jstype/src/property
   bundled browser externs on the build host and embeds their syntax trees and JSDoc type trees.
   A compiler using the original resource text and matching parser configuration loads the
   snapshot when it first needs that file. Bundled snapshots use fixed-width node rows and a
-  packed string table when their indices fit. With a fixed relocation, the loader writes each
-  arena column directly and shares one mask and JSDoc lookup per property list. The first
-  file to introduce the implicit template bound uses the allocation-order decoder.
+  packed string table when their indices fit. The merged snapshot of all of them, which a compile
+  normally loads, holds them in columns (`FastBundle`, below).
   Standalone snapshots keep their existing decoder.
   Bundled SourceFiles obtain UTF-16 length and line count from the build and materialize their
   text on demand. Loading preserves node allocation order, source
@@ -2261,8 +2260,7 @@ named by crate and file: `jstype/property_map.rs` is `crates/jstype/src/property
   with parallel cold script sizing (`CLOSURE_RS_LARGE_SUBTREE_CACHE=off|verify`), stores
   `Prop::SOURCE_FILE` inline as `Vec<u16>` + `source_file_table`. `build.rs` packs the 128
   bundled browser externs into a single
-  zero-serde `bundled_externs_fast.bin` with a deduplicated string table batch-interned via
-  `THREAD_CACHE` and skips `LoadedProps` when type checking/inference is disabled
+  zero-serde `bundled_externs_fast.bin` (its format: `FastBundle`, below) and skips `LoadedProps` when type checking/inference is disabled
   (`CLOSURE_RS_FAST_EXTERN_LOAD=off|verify`); `DeclaredGlobalExternsOnWindow` hoists its suppression
   set to a `LazyLock` and uses a shallow direct walker.
 - `rhino/hamt_pmap.rs`, `jscomp/{linked_flow_scope,type_inference,control_flow_analysis}.rs`,
@@ -2553,3 +2551,209 @@ named by crate and file: `jstype/property_map.rs` is `crates/jstype/src/property
 - `cli/java_charset_names.rs`: `--charset` accepts the names `Charset.forName` knows in the
   reference JDK. Names of charsets other than US-ASCII and UTF-8 are a sorted table, because they
   only decide between the warning for an unsupported charset and the error for an unknown one.
+- `jstype/js_type_registry/resolution.rs`, `jstype/js_type_resolver.rs` (`Closer::close_with`),
+  `jstype/js_type_registry.rs` (`extern_watch`, `data_mut`, `property_mut`, `data_mut_memo`),
+  `jscomp/typed_scope_creator/typed_externs.rs` (`close_type_resolver`), `typed_externs.bin`: what
+  the types of the bundled externs resolve to is taken from the prepared data. Java's
+  `JSTypeResolver.Closer#close` resolves every type in the order of creation; the restored types of
+  the bundled externs come first, so their resolution reads only their own fields, the type names
+  and the global vars they mention. The data's last section holds what it changes in the canonical
+  compile: the changed fields, property types, the prototypes made for functions without one, the
+  new types, and the names added to the two sets of properties of unions. It is applied while the
+  resolver closes, before the rest of the queue, so the program's types keep the ids they have after
+  an ordinary resolution. It applies only when the externs were restored and no restored type or
+  property changed since (`ExternWatch`, noted by `data_mut` and `property_mut`; memos of pure
+  computations use `data_mut_memo`; the global this type is exempt, because no recorded name leads
+  through it and no extern union contains it), when the externs' own deferred stubs and function
+  scopes changed the same types as in the canonical compile, and when the type names and vars that
+  resolution looks up are the recorded ones. The generator refuses data when resolution reports
+  anything, does not find a name or refers to a type of the program.
+  `CLOSURE_RS_EXTERN_RESOLUTION=off` resolves as Java does, `=verify` does so and compares the
+  changes with the data; `CLOSURE_RS_TYPED_EXTERNS_LOG` also logs `resolution applied` or the reason
+  it did not apply. The section is made and checked with the rest of the data
+  (`typed_externs_data_is_current`), and `typed_externs_resolution_leaves_the_ordinary_state`
+  compares the registry after both ways.
+- `jscomp/type_inference.rs` (`traverse_linear_extern_statements`, `resolve_cached_extern_proto`,
+  `resolve_cached_extern_root`, `declared_qvar_type`), `jscomp/linked_flow_scope.rs`
+  (`may_have_simple_overlay_linked`): the fast path of plain extern statements stays in use after an
+  extern var got a flow type (it was left for good at the first one); a statement whose root or
+  assigned name has a flow type takes the ordinary traversal. It also covers names with a var
+  declared for the qualified name: the type of a declared var comes before the property's type
+  (`TypeInference#getPropertyType`), an inferred one does not count, and `Foo.bar;` declares a
+  missing property as `ensurePropertyDeclared` does. `CLOSURE_RS_COW_FLOW_SCOPE=off|verify` covers
+  both; `extern_statements_infer_as_the_ordinary_traversal` (closure-cli) compares the modes.
+- `jscomp/type_inference.rs` `has_inherited_property`: `addMissingInterfaceProperties` looks for a
+  property directly on the types of the prototype chain, where `hasProperty` would find it, and
+  calls `hasProperty` only when it is not there.
+- `jscomp/build/bundled_script_nodes.rs`, `source_file/bundled_script.rs` (`NodeTable`),
+  `source_file/bundled_externs.rs` (`ScriptNames`), `rhino/node/snapshot_watch.rs`
+  (`Ast::parsed_script_nodes`): `build.rs` records for each bundled extern script the positions, in
+  its parse, of its global declarations, its references by name and its parameters, when it has only
+  the shapes `bundled_script_nodes.rs` lists (all but `es3.js`, which declares `arguments`,
+  `asynccontext.js` and `whatwg_encoding.js`). While the parsed nodes are unchanged (`SnapshotUse`),
+  the global scope takes its declarations from the table; Normalize marks the names that are
+  constant by convention and renames the parameters (each is declared once, by its own function, and
+  nothing refers to it); InlineObjectLiterals, the scan for extern variable names and
+  DeclaredGlobalExternsOnWindow read the names from it. Java walks the externs in each of these
+  passes. The numbered names Normalize gives the parameters (`x$jscomp$1`, ...) are precomputed as
+  well; the number comes from the same counter as in Java. Normalize reports the renamed parameters
+  as a change of the script, not of each function. A test compares every table with a walk of its
+  script, and others compare whole compilations (tree, output, diagnostics) with ones whose externs
+  are ordinary files with the same text, for code that redeclares, assigns, extends or names extern
+  variables and parameters and for several options. `CLOSURE_RS_EXTERN_NODE_TABLES=off` walks the
+  scripts. The tables are made by every build, so there is no file to regenerate.
+- `jscomp/declared_global_externs_on_window.rs`, `rhino/node/snapshot_watch.rs`
+  (`Ast::watch_generated_statements`): the statements this pass appends to a bundled script
+  (`window.X;`, `window.X = X;`, `window.X = Y.Z;`) are registered and their edits tracked like
+  those of the parsed ones. The passes that leave out the parsed statements of an unchanged script
+  (VarCheck, VariableReferenceCheck, ConstCheck, StrictModeCheck, RewriteGoogJsImports, the getter
+  and setter collection, scope creation, Normalize, CheckSideEffects) leave these out as well: they
+  declare nothing, assign no variable and name only `window` and globals the script uses. Before,
+  every later pass walked them.
+- `jscomp/ast_validator.rs`: the parsed and the generated statements of an unchanged bundled extern
+  script are not validated: a test validates the parsed ones of all scripts, and without the
+  validation of types, of SCRIPT feature sets and of required inlinings their validity depends only
+  on what the snapshot watch tracks (tokens, children, strings) and on the validated properties,
+  which one scan of the property masks shows to be absent. Required inlinings are not looked for
+  when no JSDoc of the arena ever had `@requireInlining`.
+  `CLOSURE_RS_AST_VALIDATOR_EXTERNS=off|verify`.
+- `jscomp/remove_unnecessary_synthetic_externs.rs`: the pass returns at once when no node of the
+  arena has the property VarCheck gives the declarations it makes up (Java scans all globals).
+- `jscomp/make_declared_names_unique.rs`, `normalize.rs` (`is_numbered_name`): the renamers skip the
+  lookups of generated names while no reserved or declared name has the form
+  `<name>$jscomp$<digits>` that a generated name has. When such a name appears, the generated names
+  so far are added to the map and the lookups are done. Before, any name with `$jscomp$` in it, such
+  as those of a transpilation runtime library or a polyfill, ended the shortcut.
+- `jscomp/optimize_calls/bundled_references.rs`, `optimize_calls.rs`
+  (`ReferenceMap::lacks_unused_externs`), `pure_function_identifier.rs`: Java's
+  PureFunctionIdentifier collects every reference in the externs. It ignores those that read a value
+  and looks up only the names that the program calls and the names such a definition has as its
+  value. The build records the definitions of each name and property in the bundled externs (one
+  hash table over all scripts); only those of the names that the program or an extern file without a
+  table mentions are added to the map, with the names they are defined as in turn. When the pass
+  finds artificially pure functions that it may have to report, all references are collected again,
+  because the reports follow the order of the map. Other passes that use the reference map get all
+  references. `CLOSURE_RS_PFI_EXTERNS=off|verify`.
+- `rhino/node/skim.rs`, `jscomp/focused_traversal.rs`, `jscomp/node_traversal.rs`
+  (`Callback::mark_paths`), `jscomp/unique_id_supplier.rs`: many passes traverse every node of the
+  program to act on a few. Java visits all of them. `NodeId::skim_subtree` and `skim_visits` walk
+  only the dense tree links and give the nodes with one of a few tokens, `skim_visits` in the order
+  of a `NodeTraversal`'s visits. A pass that implements `FocusedCallback` marks the paths from the
+  script to the nodes where `shouldTraverse`, `visit` or a scope hook does anything or can fail
+  (`PathMarks`, a bit per node), and the ordinary `NodeTraversal` enters only marked nodes. Order,
+  scopes and change scopes are those of the full traversal, and nodes made during the traversal
+  count as marked. Where skipped nodes would have taken unique ids, `skip_unique_ids` takes them.
+  Used by `RewriteAsyncFunctions`, `RewriteAsyncIteration`, `Es7RewriteExponentialOperator`,
+  `RewriteObjectSpread`, `Es6NormalizeClasses`, `SubstituteEs6Syntax`, `FindModuleDependencies`,
+  `FindMutableExports`, `RenameGlobalVars`, `AliasesInliner` and
+  `RewriteSimpleDestructuringAliases`. `CombinedChecks` does the same when every check in it
+  implements `mark_paths` (`CheckSuspiciousCode`, `CheckDuplicateCase`, `CheckGlobalThis`,
+  `CheckUnreachableCode`, `CheckMissingReturn`); with any other check it traverses everything.
+  `CLOSURE_RS_FOCUSED_TRAVERSAL=off` traverses everything; `=verify` also panics when a callback
+  changes the tree, reports something or changes its `results()` at an unmarked node. When a focused
+  pass starts to act on another kind of node, extend its marks.
+- `jscomp/remove_property_renaming_calls.rs`, `jscomp/process_closure_primitives.rs`,
+  `jscomp/check_side_effects.rs` (`StripProtection`), `jscomp/peephole_transpilations_pass.rs`,
+  `jscomp/collapse_variable_declarations.rs`, `jscomp/denormalize.rs`,
+  `jscomp/convert_to_dotted_properties.rs`: find the nodes they act on with `skim_visits` instead of
+  a walk of their own.
+- `jscomp/strict_mode_check.rs`: the workers of `traverse_leading` also check inputs too small for
+  two threads, on the compiler thread, instead of the `Shared` traversal
+  (`CLOSURE_RS_CHECKS_PARALLEL=off|verify`).
+- `jscomp/normalize.rs`: the scope-free walker of pass 2 declares the names in destructuring
+  patterns, default values and rest parameters itself. Scripts with `with`, `eval`, imports,
+  exports, module bodies or `arguments` in a pattern still take the traversal
+  (`CLOSURE_RS_NORMALIZE_PASS2_PARALLEL=off|verify`).
+- `jscomp/polyfill_usage_finder.rs`, `jscomp/global_namespace.rs`: the polyfill scan and the
+  watched-roots filter first mark the paths to the names they look for and enter nothing else. The
+  polyfill scan also enters `RETURN`, `THROW` and `BLOCK` branches, which can pass on guards. The
+  filter enters everything when it also collects unfiltered extras or module boundaries, and below
+  nesting depth 512 (`CLOSURE_RS_POLYFILL_FAST=off|verify`,
+  `CLOSURE_RS_GLOBAL_NAMESPACE_FAST=off|verify`).
+- `jscomp/gather_getter_and_setter_properties.rs`: passes over subtrees whose recorded token groups
+  (`SubtreeTokens::is_known`) contain nothing to gather.
+- `jscomp/ast_validator.rs`, `rhino/node.rs` (`NodeId::is_plainly_valid`): names, property accesses,
+  strings, `this`, `true`, `false` and `null` with the right children and string and no validated
+  property are accepted with one check. Only when neither types nor required inlinings are
+  validated.
+- `rhino/java_lang.rs` (`string_compare_to`), `jscomp/lightweight_message_formatter.rs`: `compareTo`
+  tells equal strings at once and skips the common prefix in 8-byte steps; a message is written into
+  one UTF-8 string. `rhino/node.rs`: `getJSType` is inlined and its failure is a cold function.
+- `crates/rhino/src/jscomp_colors/{color,color_registry}.rs`,
+  `crates/rhino/src/node/range_conversion.rs`, `crates/jstype/src/property_map.rs`,
+  `crates/jscomp/build/runtime_libraries.rs`,
+  `crates/jscomp/src/serialization/{color_pool,js_type_reconserializer,convert_types_to_colors,runtime_libraries}.rs`,
+  `crates/jscomp/src/{type_check,infer_js_doc_info,check_access_controls}.rs`,
+  `crates/jscomp/src/typed_scope_creator/typed_externs.rs`: less work on the types of unchanged
+  bundled externs after inference. A color no longer holds the ordered set of its own property
+  names: it remembers which types it was made of (`OwnPropertySource`) and collects the names when
+  property disambiguation, a serializer or a comparison asks. The registry keeps the supertype edges
+  in one table (`SupertypeGraph`), and `build.rs` makes the color ids of the runtime library's types
+  and their index (test `prepared_color_ids_are_those_of_the_types`)
+  (`CLOSURE_RS_DIRECT_COLOR_POOL=off|verify`). `RemoveTypesAndApplyColors` converts the nodes of a
+  bundled script that nothing changed since it was loaded by arena position, without walking its
+  tree (`CLOSURE_RS_FAST_TYPES_TO_COLORS=off|verify`). When the typed externs were restored from
+  `typed_externs.bin`, `TypeCheck` also skips, for types that nothing outside the bundle changed,
+  the interface checks of classes declared by function expressions and the `window.X = X;`
+  statements `DeclaredGlobalExternsOnWindow` appends, which the restore has compared with the
+  recorded ones. `InferJSDocInfo` trusts the statement records of unchanged scripts
+  (`CLOSURE_RS_SKIP_EXTERN_TYPECHECK=off|verify` for both; test
+  `changed_interfaces_of_bundled_classes_are_checked`). `CheckAccessControls` checks the receiver of
+  consecutive extern declarations once and gives the appended statements the short path of the other
+  declarations; a property name with a visibility annotation, or an assigned one with a constant
+  annotation, takes the ordinary path (`CLOSURE_RS_FAST_ACCESS_CONTROLS=off|verify`).
+- `rhino/node/snapshot.rs` (`FastBundle`), `rhino/rhino_string_pool.rs` (`pack_unique`,
+  `intern_unique_packed`), `rhino/js_string.rs`: the merged snapshot of the bundled externs
+  (`CRSBEX03`) holds a script's nodes in columns (links, positions, property profiles, strings,
+  tokens), and each column of the arena is filled by one loop over a slice of exact length; the few
+  nodes with other kinds, original names or property lists are listed with their index and set
+  afterwards. A JSDoc, type expression or property list that has one reference is written at that
+  reference and built in place; only shared ones go through a table. The script that introduces the
+  implicit template bound appends its nodes before it decodes its properties, as before. The string
+  table is ordered by pool shard, with the pool keys computed by `build.rs` (the same
+  `JsString::key_of_units`), and is interned with one lock per shard and one block for all code
+  units. `build.rs` writes the file on every build; `CLOSURE_RS_FAST_EXTERN_LOAD=off|verify` and the
+  test `fast_bundle_matches_legacy_snapshots_across_all_bundled_externs` compare it with the
+  per-file snapshots.
+- `rhino/{jsdoc_info,js_type_expression,node}.rs`: `JSDocInfo` boxes its rare maps and sets (48
+  bytes), `JSTypeExpression` has a shared source name of one word (16 bytes), and `PropListItem` is
+  aligned to 16 bytes. With the reference counts they are 32 or 64 bytes: mimalloc v3's aligned
+  allocation (which Rust's `GlobalAlloc` uses) serves powers of two directly and over-allocates
+  through a slower path for other sizes.
+- `parsing/{parser_runner,config}.rs`, `jscomp/compiler_options.rs`, `rhino/java_lang/pattern.rs`,
+  `jscomp/polyfill_usage_finder.rs`: parser configurations without extra annotation names share
+  their name sets (cheap to compare with the configuration of the extern snapshots, once per file);
+  `Pattern::compile_on_use` compiles the default conformance path pattern when it is first matched;
+  `Polyfills.fromTable` removes `.*\.prototype\.` without the regular expression unless the symbol
+  has a line terminator.
+- `.cargo/config.toml` `[env] CFLAGS`: options of mimalloc's C code. `MI_ENABLE_LARGE_PAGES=0`:
+  blocks of more than 64 KiB are allocated one after the other instead of in a 4 MiB page per size
+  class, so they share huge pages (18 to 30 MB less peak memory in the measured benchmark jobs, and
+  less zeroing in the kernel). `MI_SKIP_COLLECT_ON_EXIT=1`: the heap is not collected when the
+  process ends. A `CFLAGS` in the environment replaces them; the output is the same either way.
+  (MSVC builds compile mimalloc as C++ and ignore `CFLAGS`.)
+- `jscomp/parallel_parse.rs` (`parallel_thread_count_for_long_pass`): Java runs every pass on one
+  thread. The read-only analyses that take longest for their input (normalize pass 1, the inversion
+  of unique names, coalescing, flow-sensitive inlining, dead property assignments, the
+  remove-unused-code prefill, the variable check, variable renaming, the peephole prescreen, the
+  polyfill scan, the const check and the shared checks traversal) get one worker thread from 500K
+  UTF-16 units of source (`LONG_PASS_MIN_CHARS`), where each saves about a millisecond or more;
+  starting a thread costs 0.1 to 0.3 ms and the memory of a new allocator heap. A third thread waits
+  for 1.5M units; the other analyses keep their limits. The number of threads never changes a
+  result: what the workers find is merged in source order. `CLOSURE_RS_PARALLEL=off` starts none;
+  `=force` starts them on a busy machine too, so that a check of the parallel paths does not
+  silently test the serial ones.
+- `jscomp/strict_mode_check.rs` (`run_parallel_leading`): the shared checks traversal (Java's
+  checkJsDocAndEs6Modules, script after script) splits a script of at least twice a worker's run
+  (total length / (5 x threads), at least 20,000 units). The compiler thread walks it first and
+  leaves runs of sibling statements as `DeferredStatements` with all the state the walk has there:
+  the populated scopes, the root of the hoist scope, the node of the `super` context and the module
+  imports. Only children of a SCRIPT, MODULE_BODY or BLOCK are left, and only where the `super`
+  context is `SuperNotAllowed`, which records nothing. Everything else a worker holds is only
+  written, and is merged at the position of the statements, so the diagnostics are in the order of
+  the serial walk. `CLOSURE_RS_CHECKS_PARALLEL=off|verify` (`verify` makes runs of 200 units and
+  compares every diagnostic with the serial traversal).
+- `scripts/pgo_build.sh --bolt`, `.github/workflows/release.yml`: the released Linux x64 binary is
+  laid out again by LLVM BOLT after the profile-guided build: the training compiles of an
+  instrumented copy count its branches, and the blocks and functions that run together are put next
+  to each other. The output is the same either way.
