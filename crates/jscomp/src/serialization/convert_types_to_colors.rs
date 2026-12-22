@@ -30,7 +30,7 @@ use closure_rhino::fast_hash::{IndexMap, LookupMap};
 use closure_rhino::jscomp_colors::color::Color;
 use closure_rhino::jsdoc_info::{JSDocInfo, OptimizationTagsKey};
 use closure_rhino::jstype::TypeId;
-use closure_rhino::node::{Ast, NodeId, Prop, SnapshotUse};
+use closure_rhino::node::{Ast, DocConversion, NodeId, Prop, SnapshotUse};
 use std::cell::RefCell;
 use std::ops::Range;
 use std::rc::Rc;
@@ -150,10 +150,14 @@ struct UntypedScanPlan {
     /// Container nodes `(after_unit, node)` whose own `UNTYPED_RELEVANT_MASK` check runs in
     /// post-order immediately after `unit_ranges[..after_unit]`.
     post_nodes: Vec<(usize, NodeId)>,
+    /// The nodes that are in no unit because they are converted by position
+    /// (`loaded_script_nodes`).
+    loaded_nodes: Vec<(u32, u32)>,
 }
 
 impl UntypedScanPlan {
-    fn build(ast: &Ast, externs_and_js_root: NodeId, js_root: NodeId) -> Self {
+    /// `by_position`: whether to leave the nodes of loaded scripts out.
+    fn build(ast: &Ast, externs_and_js_root: NodeId, js_root: NodeId, by_position: bool) -> Self {
         let mut js_script_count = 0usize;
         let mut s = js_root.get_first_child(ast);
         while let Some(c) = s {
@@ -165,6 +169,7 @@ impl UntypedScanPlan {
         let mut flat_roots = Vec::new();
         let mut unit_ranges = Vec::new();
         let mut post_nodes = Vec::new();
+        let mut loaded_nodes = Vec::new();
 
         let push_chunked_children =
             |container: NodeId,
@@ -197,6 +202,21 @@ impl UntypedScanPlan {
             if root_child.is_root(ast) || root_child == js_root {
                 let mut sc = root_child.get_first_child(ast);
                 while let Some(script) = sc {
+                    if by_position
+                        && let Some((nodes, mut added)) = loaded_script_nodes(ast, script)
+                    {
+                        loaded_nodes.push(nodes);
+                        let start = flat_roots.len();
+                        while let Some(statement) = added {
+                            flat_roots.push(statement);
+                            added = statement.get_next(ast);
+                        }
+                        if flat_roots.len() > start {
+                            unit_ranges.push((start..flat_roots.len(), flat_roots.len() - start));
+                        }
+                        sc = script.get_next(ast);
+                        continue;
+                    }
                     let script_len = script.get_length(ast).max(0) as usize;
                     let should_split = root_child == js_root
                         && script.is_script(ast)
@@ -235,6 +255,7 @@ impl UntypedScanPlan {
             flat_roots,
             unit_ranges,
             post_nodes,
+            loaded_nodes,
         }
     }
 
@@ -466,7 +487,7 @@ impl RemoveTypes {
             FastTypesToColorsMode::On => {
                 let user_chars = crate::parallel_parse::root_source_chars(ast, js_root);
                 if user_chars >= PARALLEL_REMOVE_TYPES_MIN_USER_CHARS {
-                    let plan = UntypedScanPlan::build(ast, externs_and_js_root, js_root);
+                    let plan = UntypedScanPlan::build(ast, externs_and_js_root, js_root, true);
                     let threads = crate::parallel_parse::parallel_thread_count_for_chars(
                         plan.unit_ranges.len(),
                         2,
@@ -480,6 +501,9 @@ impl RemoveTypes {
                         } else {
                             plan.collect_parallel::<false>(ast, threads)
                         };
+                        for nodes in plan.loaded_nodes {
+                            Self::convert_loaded_nodes(ast, nodes, &mut jsdoc_cache);
+                        }
                         for hit in hits {
                             Self::apply_untyped_hit(ast, hit, &mut jsdoc_cache);
                         }
@@ -487,17 +511,9 @@ impl RemoveTypes {
                     }
                 }
                 if has_types {
-                    Self::traverse_untyped_with_cache::<true>(
-                        ast,
-                        externs_and_js_root,
-                        &mut jsdoc_cache,
-                    );
+                    Self::traverse_untyped::<true>(ast, externs_and_js_root, &mut jsdoc_cache);
                 } else {
-                    Self::traverse_untyped_with_cache::<false>(
-                        ast,
-                        externs_and_js_root,
-                        &mut jsdoc_cache,
-                    );
+                    Self::traverse_untyped::<false>(ast, externs_and_js_root, &mut jsdoc_cache);
                 }
             }
         }
@@ -509,7 +525,31 @@ impl RemoveTypes {
         js_root: NodeId,
         jsdoc_cache: &mut LookupMap<u32, Arc<JSDocInfo>>,
     ) {
-        let plan = UntypedScanPlan::build(ast, externs_and_js_root, js_root);
+        // The conversion by position, against the conversion of each node.
+        for root in externs_and_js_root.children(ast).collect::<Vec<_>>() {
+            for script in root.children(ast).collect::<Vec<_>>() {
+                let Some((nodes, added)) = loaded_script_nodes(ast, script) else {
+                    continue;
+                };
+                let mut before = vec![(script, script.get_jsdoc_info(ast))];
+                for statement in script.children(ast).take_while(|&n| Some(n) != added) {
+                    collect_docs(ast, statement, &mut before);
+                }
+                Self::convert_loaded_nodes(ast, nodes, jsdoc_cache);
+                for (n, doc) in before {
+                    let expected =
+                        JSDocSerializer::convert_jsdoc_info_for_optimizations(ast, doc.as_deref());
+                    assert_opt_jsdoc_eq(
+                        n.get_jsdoc_info_ref(ast).map(Arc::as_ref),
+                        expected.as_deref(),
+                        "untyped JSDoc of a loaded script",
+                        n,
+                    );
+                }
+            }
+        }
+
+        let plan = UntypedScanPlan::build(ast, externs_and_js_root, js_root, false);
         let user_chars = crate::parallel_parse::root_source_chars(ast, js_root);
         let threads = crate::parallel_parse::parallel_thread_count_for_chars(
             plan.unit_ranges.len(),
@@ -571,13 +611,57 @@ impl RemoveTypes {
             n.set_jstype(ast, None);
         }
         if ast.node_has_any_prop(n, UNTYPED_RELEVANT_MASK) {
-            if ast.node_has_any_prop(n, TYPE_DECL_MASK) {
-                n.clear_type_declaration_props(ast);
-            }
-            if ast.node_has_any_prop(n, 1 << Prop::JSDOC_INFO as u8) {
-                Self::convert_jsdoc(ast, n, jsdoc_cache);
-            }
+            Self::convert_props(ast, n, jsdoc_cache);
         }
+    }
+
+    fn convert_props(ast: &mut Ast, n: NodeId, jsdoc_cache: &mut LookupMap<u32, Arc<JSDocInfo>>) {
+        if ast.node_has_any_prop(n, TYPE_DECL_MASK) {
+            n.clear_type_declaration_props(ast);
+        }
+        if ast.node_has_any_prop(n, 1 << Prop::JSDOC_INFO as u8) {
+            Self::convert_jsdoc(ast, n, jsdoc_cache);
+        }
+    }
+
+    /// `traverse_untyped_with_cache` with the nodes of loaded scripts converted by position.
+    fn traverse_untyped<const HAS_TYPES: bool>(
+        ast: &mut Ast,
+        externs_and_js_root: NodeId,
+        jsdoc_cache: &mut LookupMap<u32, Arc<JSDocInfo>>,
+    ) {
+        for root in externs_and_js_root.children(ast).collect::<Vec<_>>() {
+            for script in root.children(ast).collect::<Vec<_>>() {
+                let Some((nodes, mut added)) = loaded_script_nodes(ast, script) else {
+                    Self::traverse_untyped_with_cache::<HAS_TYPES>(ast, script, jsdoc_cache);
+                    continue;
+                };
+                Self::convert_loaded_nodes(ast, nodes, jsdoc_cache);
+                while let Some(statement) = added {
+                    added = statement.get_next(ast);
+                    Self::traverse_untyped_with_cache::<HAS_TYPES>(ast, statement, jsdoc_cache);
+                }
+            }
+            Self::visit_node(ast, root, jsdoc_cache);
+        }
+        Self::visit_node(ast, externs_and_js_root, jsdoc_cache);
+    }
+
+    /// Rust-only (performance divergence): Java visits every node. This goes through the nodes in
+    /// these slots (`loaded_script_nodes`) by position and gives those with the same tags one
+    /// property list.
+    fn convert_loaded_nodes(
+        ast: &mut Ast,
+        (start, end): (u32, u32),
+        jsdoc_cache: &mut LookupMap<u32, Arc<JSDocInfo>>,
+    ) {
+        ast.replace_jstypes_in_range(start, end, |_, _| None);
+        ast.convert_props_in_range(
+            (start, end),
+            UNTYPED_RELEVANT_MASK,
+            doc_conversion,
+            |ast, n| Self::convert_props(ast, n, jsdoc_cache),
+        );
     }
 
     fn traverse_with_cache(
@@ -631,8 +715,28 @@ const SLOT_NONE: u32 = u32::MAX - 1;
 /// those of its JSDoc type expressions are in these slots: they have neither types nor properties
 /// that a reader of the converted tree could reach, so all can be converted alike.
 fn loaded_script_nodes(ast: &Ast, script: NodeId) -> Option<((u32, u32), Option<NodeId>)> {
+    if !script.is_script(ast) {
+        return None;
+    }
     let (_, added) = ast.parsed_script_record::<BundledScript>(script, SnapshotUse::Syntax)?;
     Some((ast.parsed_script_range(script)?, added))
+}
+
+/// What `RemoveTypes::convert_jsdoc` makes of a JSDoc.
+fn doc_conversion(doc: &JSDocInfo) -> DocConversion {
+    match doc.optimization_tags_key() {
+        OptimizationTagsKey::Empty => DocConversion::Drop,
+        OptimizationTagsKey::TagsOnly(mask) => DocConversion::ByKey(mask),
+        OptimizationTagsKey::HasPayload => DocConversion::Other,
+    }
+}
+
+/// Rust-only (verification): the nodes of the subtree `n` with their JSDoc.
+fn collect_docs(ast: &Ast, n: NodeId, into: &mut Vec<(NodeId, Option<Arc<JSDocInfo>>)>) {
+    for child in n.children(ast) {
+        collect_docs(ast, child, into);
+    }
+    into.push((n, n.get_jsdoc_info(ast)));
 }
 
 /// Rust-only (verification): what `RemoveTypesAndApplyColors` reads of a node.
@@ -830,12 +934,14 @@ impl RemoveTypesAndApplyColors {
             }
             Some(*slot)
         });
-        ast.convert_props_in_range(
-            (start, end),
-            UNTYPED_RELEVANT_MASK,
-            |doc| doc.optimization_tags_key() == OptimizationTagsKey::Empty,
-            |ast, n| self.convert_props(ast, n),
-        );
+        self.convert_loaded_props(ast, (start, end));
+    }
+
+    /// `convert_props` for the nodes in these slots (`loaded_script_nodes`).
+    fn convert_loaded_props(&mut self, ast: &mut Ast, nodes: (u32, u32)) {
+        ast.convert_props_in_range(nodes, UNTYPED_RELEVANT_MASK, doc_conversion, |ast, n| {
+            self.convert_props(ast, n)
+        });
     }
 
     fn traverse_verified(

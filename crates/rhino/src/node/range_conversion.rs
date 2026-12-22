@@ -22,8 +22,18 @@ use super::{
     PropValue, snapshot_watch,
 };
 use crate::check_state;
+use crate::fast_hash::LookupMap;
 use crate::{jsdoc_info::JSDocInfo, jstype::TypeId};
 use std::sync::Arc;
+
+/// What `Ast::convert_props_in_range` makes of a JSDoc.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DocConversion {
+    Drop,
+    /// The result is the same for all JSDocs with this key.
+    ByKey(u32),
+    Other,
+}
 
 impl Ast {
     /// Gives each node in slots `[start, end)` that has a type the color in the slot
@@ -48,18 +58,18 @@ impl Ast {
         self.types = types;
     }
 
-    /// Drops the JSDoc for which `drops_doc` holds from the nodes in slots `[start, end)`, those of
-    /// a loaded script, that have no other property kept in a list, and calls `convert` for each
-    /// other node there with a property in `mask`, which includes JSDoc. `convert` has to drop such
-    /// JSDoc too. For a node whose property list is one that its loader gave to several nodes and
-    /// that was converted before, the result is copied. So `convert` may change only properties
+    /// Converts the JSDoc of the nodes in slots `[start, end)`, those of a loaded script, that
+    /// have no other property kept in a list, as `conversion` says, and calls `convert` for each
+    /// other node there with a property in `mask`, which includes JSDoc. `convert` has to do the
+    /// same to JSDoc. For a node whose property list is one that its loader gave to several nodes
+    /// and that was converted before, the result is copied. So `convert` may change only properties
     /// outside of `Prop::TYPE_BEFORE_CAST` that are kept in lists, in a way that depends only on the
     /// list.
     pub fn convert_props_in_range(
         &mut self,
         (start, end): (u32, u32),
         mask: u64,
-        drops_doc: impl Fn(&JSDocInfo) -> bool,
+        conversion: impl Fn(&JSDocInfo) -> DocConversion,
         mut convert: impl FnMut(&mut Ast, NodeId),
     ) {
         const DOC: u64 = 1 << Prop::JSDOC_INFO as u8;
@@ -73,6 +83,7 @@ impl Ast {
         let mut converted: Vec<Option<Arc<PropListItem>>> = Vec::new();
         // Whether `converted` has the result for the list; it may be the empty list.
         let mut is_converted: Vec<bool> = Vec::new();
+        let mut by_key: LookupMap<u32, Arc<PropListItem>> = LookupMap::default();
         if let Some(loaded) = &loaded {
             converted.resize(loaded.lists.len(), None);
             is_converted.resize(loaded.lists.len(), false);
@@ -87,12 +98,33 @@ impl Ast {
                 && let Some(list) = &self.props[slot]
                 && list.next.is_none()
                 && let PropValue::Object(ObjectProp::JSDocInfo(info)) = &list.value
-                && drops_doc(info)
             {
-                self.record_flag_change(n);
-                self.props[slot] = None;
-                self.prop_masks[slot] = present & !DOC;
-                continue;
+                match conversion(info) {
+                    DocConversion::Drop => {
+                        self.record_flag_change(n);
+                        self.props[slot] = None;
+                        self.prop_masks[slot] = present & !DOC;
+                        continue;
+                    }
+                    DocConversion::ByKey(key) => {
+                        if let Some(converted) = by_key.get(&key) {
+                            let converted = Some(Arc::clone(converted));
+                            self.record_flag_change(n);
+                            self.props[slot] = converted;
+                        } else {
+                            convert(self, n);
+                            // The JSDoc is still all there is in the list, unless it is gone.
+                            if let Some(list) = &self.props[slot]
+                                && list.next.is_none()
+                                && self.prop_masks[slot] == present
+                            {
+                                by_key.insert(key, Arc::clone(list));
+                            }
+                        }
+                        continue;
+                    }
+                    DocConversion::Other => {}
+                }
             }
             let list = loaded.as_deref().and_then(|loaded| {
                 let list = usize::from(loaded.index[slot - start as usize]);
@@ -168,7 +200,7 @@ mod tests {
         }));
         ast.watch_parsed_nodes(0, nodes[3], &0u8);
         let mut calls = Vec::new();
-        let keep = |_: &JSDocInfo| false;
+        let keep = |_: &JSDocInfo| DocConversion::Other;
         ast.convert_props_in_range((0, 4), mask, keep, |ast, n| {
             calls.push(n);
             n.set_jsdoc_info(ast, None);
@@ -206,7 +238,13 @@ mod tests {
         ast.convert_props_in_range(
             (0, 4),
             1 << Prop::JSDOC_INFO as u8,
-            |doc| !doc.is_no_inline(),
+            |doc| {
+                if doc.is_no_inline() {
+                    DocConversion::Other
+                } else {
+                    DocConversion::Drop
+                }
+            },
             |_, n| calls.push(n),
         );
         assert_eq!(calls, [nodes[2], nodes[3]]);
@@ -217,5 +255,49 @@ mod tests {
         assert!(nodes[1].get_boolean_prop(&ast, Prop::IS_PARENTHESIZED));
         assert_eq!(nodes[2].get_typedef_type_prop(&ast), Some(TypeId(1)));
         assert!(nodes[2].get_jsdoc_info(&ast).is_some());
+    }
+
+    #[test]
+    fn docs_with_the_same_key_get_one_property_list() {
+        let mut ast = Ast::new();
+        let nodes: Vec<_> = (0..6).map(|_| ast.new_node(Token::EMPTY)).collect();
+        for n in &nodes[..5] {
+            let mut doc = JSDocInfo::builder();
+            doc.record_no_side_effects();
+            let doc = doc.build();
+            n.set_jsdoc_info(&mut ast, doc);
+        }
+        nodes[2].put_boolean_prop(&mut ast, Prop::IS_PARENTHESIZED, true);
+        // Another property in the list, and one that `convert` removes.
+        nodes[3].set_typedef_type_prop(&mut ast, Some(TypeId(1)));
+        ast.watch_parsed_nodes(0, nodes[5], &0u8);
+        let mut calls = Vec::new();
+        ast.convert_props_in_range(
+            (0, 6),
+            1 << Prop::JSDOC_INFO as u8,
+            |_| DocConversion::ByKey(4),
+            |ast, n| {
+                calls.push(n);
+                let mut doc = JSDocInfo::builder();
+                doc.record_no_inline();
+                let doc = doc.build();
+                n.set_jsdoc_info(ast, doc);
+            },
+        );
+        assert_eq!(calls, [nodes[0], nodes[3]]);
+        for n in &nodes[..5] {
+            assert!(n.get_jsdoc_info(&ast).unwrap().is_no_inline());
+        }
+        for n in [1, 2, 4] {
+            let lists = (
+                &ast.props[nodes[0].arena_index()],
+                &ast.props[nodes[n].arena_index()],
+            );
+            assert!(matches!(lists, (Some(a), Some(b)) if Arc::ptr_eq(a, b)));
+        }
+        assert!(nodes[2].get_boolean_prop(&ast, Prop::IS_PARENTHESIZED));
+        assert!(!nodes[1].get_boolean_prop(&ast, Prop::IS_PARENTHESIZED));
+        assert_eq!(nodes[3].get_typedef_type_prop(&ast), Some(TypeId(1)));
+        assert!(nodes[5].get_jsdoc_info(&ast).is_none());
     }
 }

@@ -53,6 +53,7 @@ mod skim;
 pub mod snapshot;
 mod snapshot_watch;
 pub mod typed_snapshot;
+pub use range_conversion::DocConversion;
 pub use skim::TokenSet;
 pub use snapshot_watch::{ParsedNodes, ScriptRecord, SnapshotUse};
 
