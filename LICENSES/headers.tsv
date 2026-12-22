@@ -594,6 +594,7 @@ crates/jscomp/src/type_validator.rs	50ac9c961f6a2629	Apache-2.0	closure:src/com/
 crates/jscomp/src/typed_code_generator.rs	ce9b7a92b9dea5ac	Apache-2.0	closure:src/com/google/javascript/jscomp/TypedCodeGenerator.java
 crates/jscomp/src/typed_scope.rs	e5f556a7f7650ae8	Apache-2.0	closure:src/com/google/javascript/jscomp/TypedScope.java; closure:src/com/google/javascript/jscomp/AbstractScope.java; closure:src/com/google/javascript/jscomp/TypedVar.java
 crates/jscomp/src/typed_scope_creator.rs	04fa32ca11cef8aa	Apache-2.0	closure:src/com/google/javascript/jscomp/TypedScopeCreator.java; closure:src/com/google/javascript/jscomp/NodeTraversal.java
+crates/jscomp/src/typed_scope_creator/extern_checks.rs	322fc2ba37b98b96	Apache-2.0	-
 crates/jscomp/src/typed_scope_creator/extern_inference.rs	322fc2ba37b98b96	Apache-2.0	-
 crates/jscomp/src/typed_scope_creator/typed_externs.rs	322fc2ba37b98b96	Apache-2.0	-
 crates/jscomp/src/typed_scope_creator_rhino.rs	0e92f03bd97ce4b4	(MPL-1.1 OR GPL-2.0-or-later)	closure:src/com/google/javascript/rhino/jstype/StaticTypedScope.java
@@ -856,7 +857,9 @@ crates/jstype/src/js_type_iterations.rs	e76c57e4873cca6c	(MPL-1.1 OR GPL-2.0-or-
 crates/jstype/src/js_type_native.rs	de9447a1dbff7a64	(MPL-1.1 OR GPL-2.0-or-later)	closure:src/com/google/javascript/rhino/jstype/JSTypeNative.java
 crates/jstype/src/js_type_registry.rs	759854242b9c6d75	(MPL-1.1 OR GPL-2.0-or-later)	closure:src/com/google/javascript/rhino/jstype/JSTypeRegistry.java
 crates/jstype/src/js_type_registry/extern_changes.rs	322fc2ba37b98b96	Apache-2.0	-
+crates/jstype/src/js_type_registry/extern_checks.rs	322fc2ba37b98b96	Apache-2.0	-
 crates/jstype/src/js_type_registry/extern_inference.rs	322fc2ba37b98b96	Apache-2.0	-
+crates/jstype/src/js_type_registry/registered_types.rs	322fc2ba37b98b96	Apache-2.0	-
 crates/jstype/src/js_type_registry/resolution.rs	322fc2ba37b98b96	Apache-2.0	-
 crates/jstype/src/js_type_registry/snapshot.rs	322fc2ba37b98b96	Apache-2.0	-
 crates/jstype/src/js_type_resolver.rs	e53fc3de61c7c206	(MPL-1.1 OR GPL-2.0-or-later)	closure:src/com/google/javascript/rhino/jstype/JSTypeResolver.java
