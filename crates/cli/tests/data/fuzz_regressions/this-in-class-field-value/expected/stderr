@@ -1,19 +1,3 @@
-a.js:1:40: WARNING - [JSC_USED_GLOBAL_THIS] dangerous use of the global this object
-  1| class A { p1 = alert(0); p2 = this.p1; [this.zz]; ["x"] = this.p2; }
-                                             ^^^^
-
-a.js:1:45: WARNING - [JSC_ILLEGAL_PROPERTY_ACCESS] Cannot do '[]' access on a struct
-  1| class A { p1 = alert(0); p2 = this.p1; [this.zz]; ["x"] = this.p2; }
-                                                  ^^
-
-a.js:1:45: WARNING - [JSC_INEXISTENT_PROPERTY] Property zz never defined on global this
-  1| class A { p1 = alert(0); p2 = this.p1; [this.zz]; ["x"] = this.p2; }
-                                                  ^^
-
-a.js:1:51: WARNING - [JSC_ILLEGAL_PROPERTY_ACCESS] Cannot do '[]' access on a struct
-  1| class A { p1 = alert(0); p2 = this.p1; [this.zz]; ["x"] = this.p2; }
-                                                        ^^^
-
 a.js:3:0: WARNING - [JSC_WRONG_ARGUMENT_COUNT] Function alert: called with 7 argument(s). Function requires at least 1 argument(s) and no more than 1 argument(s).
   3| alert(v1, v2, v3, v4, v5, v6, v7);
      ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -22,4 +6,4 @@ a.js:4:0: WARNING - [JSC_WRONG_ARGUMENT_COUNT] Function alert: called with 7 arg
   4| alert(v1, v2, v3, v4, v5, v6, v7);
      ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-0 error(s), 6 warning(s), 98.1% typed
+0 error(s), 2 warning(s), 100.0% typed
