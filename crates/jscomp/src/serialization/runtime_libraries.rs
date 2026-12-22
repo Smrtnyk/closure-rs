@@ -102,8 +102,15 @@ pub(crate) fn prepare_types() {
         )
     {
         let bytes = stream.read_all_bytes();
-        decode_or_cached_strings(index, bytes);
-        cached_types(index, bytes);
+        let strings = decode_or_cached_strings(index, bytes);
+        let types = cached_types(index, bytes);
+        // The pool interns a string when somebody asks for it. The passes that disambiguate
+        // properties ask for the names of every type's properties.
+        for object in types.get_type_list().iter().filter(|t| t.has_object()) {
+            for &name in object.get_object().get_own_property_list() {
+                strings.get(name);
+            }
+        }
     }
 }
 
