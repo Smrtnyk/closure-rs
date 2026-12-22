@@ -3036,7 +3036,9 @@ impl<'a> InferenceTransfer<'a> {
                 }
             }
             for pname in all_keys.iter() {
-                if !proto.has_property(reg, ast, pname.clone()) {
+                if !Self::has_inherited_property(reg, ast, proto, pname)
+                    && !proto.has_property(reg, ast, pname.clone())
+                {
                     assert!(
                         !cached_hit,
                         "CLOSURE_RS_COW_FLOW_SCOPE=verify: add_missing_interface_properties cache missed {pname}"
@@ -3054,6 +3056,25 @@ impl<'a> InferenceTransfer<'a> {
                     .insert((proto, interf), (done_epoch, all_keys));
             }
         }
+    }
+
+    /// Rust-only (performance divergence): whether `t` or a type on its prototype chain has the
+    /// property itself: then `hasProperty` finds it. Most of the properties of an interface are
+    /// there, and this makes no key and no slot.
+    fn has_inherited_property(
+        reg: &mut JSTypeRegistry,
+        ast: &Ast,
+        t: TypeId,
+        name: &JsString,
+    ) -> bool {
+        let mut current = Some(t);
+        while let Some(t) = current {
+            if object_type::get_own_slot_by_name_ref(t, reg, name).is_some() {
+                return true;
+            }
+            current = t.get_implicit_prototype(reg, ast);
+        }
+        false
     }
 
     // port: TypeInference#updateScopeForAssignment(FlowScope,Node,JSType,AssignmentType)
