@@ -50,7 +50,7 @@ use closure_rhino::fast_hash::{IndexMap, IndexSet, LookupSet};
 use closure_rhino::js_string::JsString;
 use closure_rhino::jscomp_colors::color::Color;
 use closure_rhino::jscomp_colors::color_id::ColorId;
-use closure_rhino::node::{Ast, NodeId, Prop};
+use closure_rhino::node::{Ast, NodeId, Prop, TokenSet};
 use closure_rhino::token::Token;
 use closure_sourcemap::gson::stream::json_writer::JsonWriter;
 use std::cell::RefCell;
@@ -143,6 +143,38 @@ impl SerializeTypesToPointers {
             }
         }
         (color_pool, colors_by_type_id)
+    }
+
+    /// Rust-only (performance divergence): `gather_and_lower_direct` for a tree whose types were
+    /// gathered while they were replaced: `types` are the distinct types in the order of their
+    /// first node and `properties` the names of the properties in the tree. Returns the color of
+    /// each type.
+    pub(super) fn lower_gathered(
+        compiler: &mut AbstractCompiler,
+        types: &[TypeId],
+        properties: LookupSet<JsString>,
+        serialization_options: SerializationOptions,
+        color_pool_builder: &mut super::color_pool::Builder,
+    ) -> (Arc<super::color_pool::ColorPool>, Vec<Color>) {
+        let mismatches: Vec<TypeMismatch> = compiler.get_type_mismatches().to_vec();
+        let (registry, ast) = compiler.get_type_registry_and_ast();
+        let invalidating_types = invalidating_types::Builder::new(registry)
+            .add_all_type_mismatches(registry, ast, &mismatches)
+            .build(registry, ast);
+        let mut reconserializer =
+            JSTypeReconserializer::for_direct(registry, invalidating_types, serialization_options);
+        let pointers: Vec<i32> = types
+            .iter()
+            .map(|&ty| reconserializer.serialize_type(registry, ast, ty))
+            .collect();
+        for mismatch in &mismatches {
+            reconserializer.serialize_type(registry, ast, mismatch.found());
+            reconserializer.serialize_type(registry, ast, mismatch.required());
+        }
+        let (color_pool, direct_colors) =
+            reconserializer.into_color_pool_direct(registry, ast, properties, color_pool_builder);
+        let color_of = |pointer: i32| direct_colors[pointer as usize].clone().unwrap();
+        (color_pool, pointers.into_iter().map(color_of).collect())
     }
 
     /// Rust-only (verification): runs `gather_and_lower_direct` and also returns the reference
@@ -349,8 +381,19 @@ fn gson_to_json(mismatches: &[TypeMismatchJson]) -> String {
     writer.into_string().to_string_lossy()
 }
 
+/// The tokens of the nodes that `collect_property` looks at.
+pub(super) static PROPERTY_TOKENS: TokenSet = TokenSet::of(&[
+    Token::GETPROP,
+    Token::OPTCHAIN_GETPROP,
+    Token::STRING_KEY,
+    Token::MEMBER_FUNCTION_DEF,
+    Token::MEMBER_FIELD_DEF,
+    Token::GETTER_DEF,
+    Token::SETTER_DEF,
+]);
+
 // port: SerializeTypesToPointers.PropertySearchCallback#visit
-fn collect_property(properties: &mut LookupSet<JsString>, ast: &Ast, n: NodeId) {
+pub(super) fn collect_property(properties: &mut LookupSet<JsString>, ast: &Ast, n: NodeId) {
     match n.get_token(ast) {
         // "name" from (someObject.name)
         // "name" from (someObject?.name)
@@ -381,7 +424,7 @@ fn collect_property(properties: &mut LookupSet<JsString>, ast: &Ast, n: NodeId) 
     }
 }
 
-const SHADOW_PROP_MASK: u64 = 1u64 << (Prop::CLOSURE_UNAWARE_SHADOW as u8);
+pub(super) const SHADOW_PROP_MASK: u64 = 1u64 << (Prop::CLOSURE_UNAWARE_SHADOW as u8);
 const PARALLEL_GATHER_MIN_USER_CHARS: usize = 100_000;
 
 /// Rust-only (performance divergence): read-only LPT work plan for parallel post-order collection
@@ -616,6 +659,24 @@ impl DirectScanPlan {
         }
         (ordered_types, all_props)
     }
+}
+
+/// Rust-only (verification): the distinct types and properties below `root` in the order of the
+/// ordinary traversal.
+pub(super) fn gathered_for_verification(
+    ast: &Ast,
+    root: NodeId,
+) -> (Vec<TypeId>, LookupSet<JsString>) {
+    let (mut types, mut properties) = (Vec::new(), LookupSet::default());
+    scan_direct_readonly::<true>(
+        ast,
+        root,
+        &mut Vec::new(),
+        &mut types,
+        &mut properties,
+        &mut Vec::new(),
+    );
+    (types, properties)
 }
 
 fn scan_direct_readonly<const COLLECT_PROPS: bool>(

@@ -20,13 +20,17 @@
 use super::color_pool::{ColorPool, ShardView};
 use super::jsdoc_serializer::JSDocSerializer;
 use super::serialization_options::SerializationOptions;
-use super::serialize_types_to_pointers::SerializeTypesToPointers;
+use super::serialize_types_to_pointers::{
+    PROPERTY_TOKENS, SHADOW_PROP_MASK, SerializeTypesToPointers, collect_property,
+    gathered_for_verification,
+};
 use super::string_pool::StringPool;
 use crate::abstract_compiler::AbstractCompiler;
 use crate::compiler_pass::CompilerPass;
+use crate::node_util::NodeUtil;
 use crate::source_file::bundled_script::BundledScript;
 use closure_rhino::check_state;
-use closure_rhino::fast_hash::{IndexMap, LookupMap};
+use closure_rhino::fast_hash::{IndexMap, LookupMap, LookupSet};
 use closure_rhino::jscomp_colors::color::Color;
 use closure_rhino::jsdoc_info::{JSDocInfo, OptimizationTagsKey};
 use closure_rhino::jstype::TypeId;
@@ -707,6 +711,17 @@ static DIRECT_COLOR_POOL: std::sync::LazyLock<MemoMode> =
         },
     );
 
+/// Rust-only (performance divergence): `CLOSURE_RS_ONE_COLOR_WALK=off|verify` controls
+/// `ConvertTypesToColors::gather_and_convert`.
+static ONE_COLOR_WALK: std::sync::LazyLock<MemoMode> =
+    std::sync::LazyLock::new(
+        || match std::env::var("CLOSURE_RS_ONE_COLOR_WALK").as_deref() {
+            Ok("off") => MemoMode::Off,
+            Ok("verify") => MemoMode::Verify,
+            _ => MemoMode::On,
+        },
+    );
+
 const SLOT_UNCACHED: u32 = u32::MAX;
 const SLOT_NONE: u32 = u32::MAX - 1;
 
@@ -1065,6 +1080,118 @@ impl RemoveTypesAndApplyColors {
     }
 }
 
+impl ConvertTypesToColors {
+    /// Rust-only (performance divergence): Java walks the tree to gather its types and properties
+    /// and again to give the nodes the colors of their types. A node's color is an index into a
+    /// table here, so the first walk can already store the indices; the colors are put into the
+    /// table when the types are known. Nothing reads the types of nodes in between. The properties
+    /// of the nodes are converted after that, as in Java. Returns false, with nothing done, for a
+    /// tree with parts that only one of the two walks visits.
+    fn gather_and_convert(
+        &self,
+        compiler: &mut AbstractCompiler,
+        externs_and_js_root: NodeId,
+        color_pool_builder: &mut super::color_pool::Builder,
+    ) -> bool {
+        let mode = *ONE_COLOR_WALK;
+        if mode == MemoMode::Off
+            || fast_types_to_colors_mode() != FastTypesToColorsMode::On
+            || *DIRECT_COLOR_POOL != MemoMode::On
+            || compiler.any_node_has_prop(SHADOW_PROP_MASK)
+        {
+            return false;
+        }
+        let roots: Vec<NodeId> = externs_and_js_root.children(compiler).collect();
+        let mut scripts = Vec::new();
+        for &root in &roots {
+            for script in root.children(compiler) {
+                if !root.is_root(compiler)
+                    || !script.is_script(compiler)
+                    || NodeUtil::is_from_type_summary(compiler, script)
+                {
+                    return false;
+                }
+                scripts.push((script, loaded_script_nodes(compiler, script)));
+            }
+        }
+
+        let expected = (mode == MemoMode::Verify).then(|| {
+            let mut before = Vec::new();
+            NodeBeforeConversion::collect(compiler, externs_and_js_root, &mut before);
+            (
+                before,
+                gathered_for_verification(compiler, externs_and_js_root),
+            )
+        });
+
+        let type_count = compiler.get_type_registry().type_count();
+        let ast = &mut compiler.ast;
+        let mut pending = ast.pending_colors(type_count);
+        for &(script, loaded) in &scripts {
+            let nodes = loaded.map_or(0..0, |((start, end), _)| start..end);
+            ast.replace_jstypes_in_postorder(
+                script,
+                &PROPERTY_TOKENS,
+                UNTYPED_RELEVANT_MASK,
+                nodes,
+                &mut pending,
+            );
+        }
+        let mut properties =
+            LookupSet::with_capacity((ast.node_count() as usize / 16).clamp(256, 8192));
+        for &n in &pending.found {
+            collect_property(&mut properties, ast, n);
+        }
+        if let Some((_, (types, names))) = &expected {
+            assert_eq!(&pending.types, types, "CLOSURE_RS_ONE_COLOR_WALK=verify");
+            // Each of the properties is the name of one of these nodes.
+            let is_same = names.len() == properties.len()
+                && pending.found.iter().all(|n| {
+                    let name = n.get_string_ref(ast);
+                    names.contains(name) == properties.contains(name)
+                });
+            assert!(is_same, "CLOSURE_RS_ONE_COLOR_WALK=verify: properties");
+        }
+
+        let (color_pool, colors) = SerializeTypesToPointers::lower_gathered(
+            compiler,
+            &pending.types,
+            properties,
+            self.serialization_options.clone(),
+            color_pool_builder,
+        );
+        let ast = &mut compiler.ast;
+        ast.set_pending_colors(&pending, colors.iter());
+        let len = pending.types.iter().map(|t| t.0 as usize + 1).max();
+        let mut colors_by_type_id = vec![None; len.unwrap_or(0)];
+        for (t, color) in pending.types.iter().zip(colors) {
+            colors_by_type_id[t.0 as usize] = Some(color);
+        }
+        let mut callback = RemoveTypesAndApplyColors::from_colors(colors_by_type_id);
+        for (_, loaded) in scripts {
+            if let Some((nodes, _)) = loaded {
+                callback.convert_loaded_props(ast, nodes);
+            }
+        }
+        for &n in &pending.with_props {
+            callback.convert_props(ast, n);
+        }
+        for root in roots {
+            callback.visit_fast(ast, root);
+        }
+        callback.visit_fast(ast, externs_and_js_root);
+        if let Some((before, _)) = expected {
+            for node in before {
+                callback.check_converted(ast, &node, None);
+            }
+        }
+
+        compiler.clear_js_type_registry();
+        compiler.set_color_registry(Arc::clone(color_pool.get_registry()));
+        true
+    }
+}
+
 impl CompilerPass for ConvertTypesToColors {
     // port: ConvertTypesToColors#process
     fn process(&mut self, compiler: &mut AbstractCompiler, _externs: NodeId, root: NodeId) {
@@ -1097,6 +1224,10 @@ impl CompilerPass for ConvertTypesToColors {
         if direct_mode != MemoMode::Off && !compiler.is_debug_logging_enabled() {
             let mut color_pool_builder = ColorPool::builder();
             compiler.init_runtime_library_typed_asts(Some(&mut color_pool_builder));
+
+            if self.gather_and_convert(compiler, externs_and_js_root, &mut color_pool_builder) {
+                return;
+            }
 
             if direct_mode == MemoMode::Verify || fast_mode == FastTypesToColorsMode::Verify {
                 let mut ref_builder = color_pool_builder.clone_registered_shards_for_verify();

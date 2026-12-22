@@ -19,12 +19,46 @@
 //! over the bundled externs).
 use super::{
     Ast, INLINE_PROPS_MASK, NodeId, NodeType, ObjectProp, PROP_MASK_CONST_BITS, Prop, PropListItem,
-    PropValue, snapshot_watch,
+    PropValue, TokenSet, snapshot_watch,
 };
 use crate::check_state;
 use crate::fast_hash::LookupMap;
+use crate::jscomp_colors::color::Color;
 use crate::{jsdoc_info::JSDocInfo, jstype::TypeId};
+use std::ops::Range;
 use std::sync::Arc;
+
+/// The types of the nodes whose types `Ast::replace_jstypes_in_postorder` replaced with the slots
+/// of colors that are not known yet, and what else it found.
+pub struct PendingColors {
+    /// The distinct types in the order of their first node: the color of the i-th has the slot
+    /// `first_slot + i`.
+    pub types: Vec<TypeId>,
+    first_slot: u32,
+    /// By `TypeId`: the slot, or `NO_SLOT`.
+    slots: Vec<u32>,
+    /// The nodes with one of the tokens that were asked for.
+    pub found: Vec<NodeId>,
+    /// The nodes with one of the properties that were asked for.
+    pub with_props: Vec<NodeId>,
+}
+
+const NO_SLOT: u32 = u32::MAX;
+
+impl PendingColors {
+    #[cold]
+    #[inline(never)]
+    fn add_type(&mut self, t: TypeId) -> u32 {
+        let index = t.0 as usize;
+        if index >= self.slots.len() {
+            self.slots.resize(index + 1, NO_SLOT);
+        }
+        let slot = self.first_slot + self.types.len() as u32;
+        self.slots[index] = slot;
+        self.types.push(t);
+        slot
+    }
+}
 
 /// What `Ast::convert_props_in_range` makes of a JSDoc.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -36,6 +70,99 @@ pub enum DocConversion {
 }
 
 impl Ast {
+    /// Whether some node of the arena has one of the properties in `mask`.
+    pub fn any_node_has_prop(&self, mask: u64) -> bool {
+        self.prop_masks.iter().fold(0, |all, props| all | props) & mask != 0
+    }
+
+    /// `type_count` is the number of types there are.
+    pub fn pending_colors(&self, type_count: usize) -> PendingColors {
+        PendingColors {
+            types: Vec::new(),
+            first_slot: self.colors.len() as u32,
+            slots: vec![NO_SLOT; type_count],
+            found: Vec::new(),
+            with_props: Vec::new(),
+        }
+    }
+
+    /// Visits the nodes of the subtree `root`, a node after its children: gives each node with a
+    /// type the slot of the type's color, which `set_pending_colors` has to define before anything
+    /// reads colors, and lists the nodes with a token in `tokens` and those with a property in
+    /// `mask` outside of the slots `without_props`.
+    pub fn replace_jstypes_in_postorder(
+        &mut self,
+        root: NodeId,
+        tokens: &TokenSet,
+        mask: u64,
+        without_props: Range<u32>,
+        pending: &mut PendingColors,
+    ) {
+        let without_props = without_props.start as usize..without_props.end as usize;
+        let mut changed = Vec::new();
+        let tracking = self.tracking_data_changes;
+        let links = &self.links[..];
+        let props = &self.prop_masks[..];
+        let types = &mut self.types[..];
+        let mut n = root;
+        let mut link = &links[n.arena_index()];
+        loop {
+            while let Some(first) = link.first {
+                n = first;
+                link = &links[n.arena_index()];
+            }
+            loop {
+                let index = n.arena_index();
+                if tokens.contains(link.token) {
+                    pending.found.push(n);
+                }
+                if let Some(node_type) = types.get_mut(index)
+                    && let Some(NodeType::JSType(t)) = *node_type
+                {
+                    let slot = match pending.slots.get(t.0 as usize) {
+                        Some(&slot) if slot != NO_SLOT => slot,
+                        _ => pending.add_type(t),
+                    };
+                    *node_type = Some(NodeType::Color(slot));
+                    if tracking {
+                        changed.push(n);
+                    }
+                }
+                if props[index] & mask != 0 && !without_props.contains(&index) {
+                    pending.with_props.push(n);
+                }
+                if n == root {
+                    for n in changed {
+                        self.record_data_change_now(n);
+                    }
+                    return;
+                }
+                if let Some(next) = link.next {
+                    n = next;
+                    link = &links[n.arena_index()];
+                    break;
+                }
+                n = link.parent.expect("a node below the root of a subtree");
+                link = &links[n.arena_index()];
+            }
+        }
+    }
+
+    /// Defines the colors of `pending.types`.
+    pub fn set_pending_colors<'a>(
+        &mut self,
+        pending: &PendingColors,
+        colors: impl ExactSizeIterator<Item = &'a Color>,
+    ) {
+        check_state!(self.colors.len() == pending.first_slot as usize);
+        check_state!(colors.len() == pending.types.len());
+        for color in colors {
+            let slot = self.colors.len() as u32;
+            self.color_slots.entry(color.address()).or_insert(slot);
+            self.colors.push(color.clone());
+        }
+    }
+
     /// Gives each node in slots `[start, end)` that has a type the color in the slot
     /// `color_slot_of` tells (see `color_slot_of`), or none.
     pub fn replace_jstypes_in_range(
@@ -155,6 +282,42 @@ impl Ast {
 mod tests {
     use super::*;
     use crate::token::Token;
+
+    #[test]
+    fn types_become_the_slots_of_colors_to_come() {
+        use crate::jscomp_colors::standard_colors::{NUMBER, STRING};
+        let mut ast = Ast::new();
+        let nodes: Vec<_> = (0..5).map(|_| ast.new_node(Token::EMPTY)).collect();
+        // 4 (0 (1, 2)), and 3 apart.
+        let block = ast.new_node_with_children2(Token::BLOCK, nodes[1], nodes[2]);
+        nodes[0].add_child_to_back(&mut ast, block);
+        nodes[4].add_child_to_back(&mut ast, nodes[0]);
+        for (n, t) in [(1, 7), (2, 3), (0, 7), (3, 7)] {
+            nodes[n].set_jstype(&mut ast, Some(TypeId(t)));
+        }
+        nodes[2].put_boolean_prop(&mut ast, Prop::ADDED_BLOCK, true);
+        nodes[4].put_boolean_prop(&mut ast, Prop::ADDED_BLOCK, true);
+        let mask = 1 << Prop::ADDED_BLOCK as u8;
+        assert!(ast.any_node_has_prop(mask));
+        assert!(!ast.any_node_has_prop(1 << Prop::JSDOC_INFO as u8));
+        // The number of types is only a hint.
+        let mut pending = ast.pending_colors(4);
+        let tokens = TokenSet::of(&[Token::BLOCK]);
+        let skipped = nodes[4].arena_index() as u32;
+        let without_props = skipped..skipped + 1;
+        ast.replace_jstypes_in_postorder(nodes[4], &tokens, mask, without_props, &mut pending);
+        assert_eq!(pending.types, [TypeId(7), TypeId(3)]);
+        assert_eq!(pending.found, [block]);
+        assert_eq!(pending.with_props, [nodes[2]]);
+        ast.set_pending_colors(&pending, [&*STRING, &*NUMBER].into_iter());
+        let color = |n: usize| nodes[n].get_color(&ast);
+        assert_eq!(color(0).as_ref(), Some(&*STRING));
+        assert_eq!(color(1).as_ref(), Some(&*STRING));
+        assert_eq!(color(2).as_ref(), Some(&*NUMBER));
+        assert_eq!(color(4), None);
+        assert_eq!(nodes[3].get_jstype(&ast), Some(TypeId(7)));
+        assert_eq!(ast.color_slot_of(&NUMBER), 1);
+    }
 
     #[test]
     fn types_in_a_range_become_colors() {
