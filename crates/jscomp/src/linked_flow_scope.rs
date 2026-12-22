@@ -1336,9 +1336,15 @@ impl LinkedFlowScope {
         self.syntactic_scope.get_type_of_this(compiler)
     }
 
+    /// Rust-only: whether an overlay may hold a type of the simple name `name` (exact while only
+    /// one scope has an overlay, as in the global flow).
     #[inline]
-    pub(crate) fn is_empty_overlay(&self) -> bool {
-        self.scopes.is_empty()
+    pub(crate) fn may_have_simple_overlay_linked(&self, name: &JsString) -> bool {
+        match &self.scopes {
+            ScopeOverlayMap::Empty => false,
+            ScopeOverlayMap::Single(_, slots) => slots.get(name).is_some(),
+            ScopeOverlayMap::Small(_) | ScopeOverlayMap::Hamt(_) => true,
+        }
     }
 
     #[inline]
