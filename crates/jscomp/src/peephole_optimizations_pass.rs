@@ -1773,12 +1773,10 @@ impl FixpointRun {
             self.records.deep_stamps.get(&n).is_some_and(|&saved| {
                 compiler.syntactic_scope_cache.recorded_deep_stamp(n) == saved
             })
-        } else if clock.flag_round == cur_flag_round {
-            compiler.syntactic_scope_cache.recorded_subtree_stamp(n) <= clock.round
         } else {
-            let (round, flag_round) =
-                SyntacticScopeCache::cached_subtree_stamp_with_flags(compiler, n);
-            round <= clock.round && flag_round <= clock.flag_round
+            compiler
+                .syntactic_scope_cache
+                .recorded_unchanged_since(n, (clock.round, clock.flag_round, cur_resets))
         };
         unchanged.then_some(mark)
     }
@@ -3240,10 +3238,8 @@ struct PrescreenCtx<'a> {
     token_flags: [u8; 256],
     has_script_features: bool,
     script_features: &'a LookupMap<NodeId, u32>,
-    /// Current `SyntacticScopeCache` `flag_round` after draining changes: any non-deep mark whose
-    /// `clock.flag_round == cur_flag_round` can be validated in parallel using only
-    /// `scope_cache.recorded_subtree_stamp(n) <= clock.round`.
-    cur_flag_round: u32,
+    /// The `SyntacticScopeCache` resets every clock is from (`FixpointContext::resets`).
+    resets: u32,
     /// Existing `PeepholeFixpoint` state (when `!force_verify` and marks may already hold from
     /// an earlier round or donor context) so workers skip re-scanning unchanged statements and
     /// function bodies that `FixpointRun::holds()` will already accept.
@@ -3290,8 +3286,8 @@ impl PrescreenCtx<'_> {
                 .get(&n)
                 .is_some_and(|&saved| self.scope_cache.recorded_deep_stamp(n) == saved)
         } else {
-            clock.flag_round == self.cur_flag_round
-                && self.scope_cache.recorded_subtree_stamp(n) <= clock.round
+            self.scope_cache
+                .recorded_unchanged_since(n, (clock.round, clock.flag_round, self.resets))
         };
         unchanged.then_some((
             (mark & MARK_REVISIT) != 0,
@@ -3462,7 +3458,7 @@ impl FixpointRun {
             token_flags,
             has_script_features,
             script_features: &script_features_map,
-            cur_flag_round: flag_round,
+            resets: self.resets,
             existing_marks: can_reuse_marks.then_some(&self.records.marks),
             check_existing_stmts,
             deep_stamps: &self.records.deep_stamps,

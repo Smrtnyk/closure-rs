@@ -943,7 +943,10 @@ impl SyntacticScopeCache {
         n: NodeId,
         clock: (u32, u32, u32),
     ) -> bool {
-        if !Self::recorded_unchanged_since(&compiler.syntactic_scope_cache, n, clock) {
+        if !compiler
+            .syntactic_scope_cache
+            .recorded_unchanged_since(n, clock)
+        {
             return false;
         }
         if compiler
@@ -953,15 +956,21 @@ impl SyntacticScopeCache {
             return true;
         }
         Self::record_changes(compiler);
-        Self::recorded_unchanged_since(&compiler.syntactic_scope_cache, n, clock)
+        compiler
+            .syntactic_scope_cache
+            .recorded_unchanged_since(n, clock)
     }
 
+    /// `unchanged_since` as of the last `record_changes`. (The flag rounds of a clock are those of
+    /// one `flag_epoch`, which the resets tell apart; the flag stamps of
+    /// `cached_subtree_stamp_with_flags` have the epoch in them and do not compare with a clock.)
     #[inline]
-    fn recorded_unchanged_since(cache: &Self, n: NodeId, clock: (u32, u32, u32)) -> bool {
+    pub(crate) fn recorded_unchanged_since(&self, n: NodeId, clock: (u32, u32, u32)) -> bool {
         let idx = n.arena_index();
-        cache.resets == clock.2
-            && cache.stamps.get(idx).map_or(0, |s| s.shallow) <= clock.0
-            && u32::from(cache.flag_stamps.get(idx).map_or(0, |s| s.shallow)) <= clock.1
+        self.resets == clock.2
+            && self.stamps.get(idx).map_or(0, |s| s.shallow) <= clock.0
+            && (self.flag_round == clock.1
+                || u32::from(self.flag_stamps.get(idx).map_or(0, |s| s.shallow)) <= clock.1)
     }
 
     /// Reads the recorded stamp of `root` after `subtree_stamp` has already drained pending
@@ -1848,6 +1857,35 @@ mod tests {
         let scope = creator.create_scope(&mut compiler, root, None);
         assert!(scope.get_own_slot(&mut compiler, &before).is_none());
         assert!(scope.get_own_slot(&mut compiler, &after).is_some());
+    }
+
+    #[test]
+    fn a_flag_change_leaves_other_statements_unchanged_since_a_clock() {
+        let mut compiler = crate::compiler::Compiler::new();
+        let script = compiler.parse_test_code("f(); g();");
+        let first = script.get_first_child(&compiler).unwrap();
+        let second = first.get_next(&compiler).unwrap();
+        SyntacticScopeCache::drain_changes(&mut compiler);
+        // The first drain starts a new epoch, which is no part of a clock.
+        let old = SyntacticScopeCache::change_clock(&compiler);
+        let call = second.get_first_child(&compiler).unwrap();
+        let no_side_effects = closure_rhino::node::SideEffectFlags::NO_SIDE_EFFECTS;
+        call.set_side_effect_flags(&mut compiler, no_side_effects);
+        SyntacticScopeCache::drain_changes(&mut compiler);
+        let new = SyntacticScopeCache::change_clock(&compiler);
+        assert_ne!(old, new);
+        let cache = &compiler.syntactic_scope_cache;
+        assert!(cache.recorded_unchanged_since(first, old));
+        assert!(!cache.recorded_unchanged_since(second, old));
+        assert!(cache.recorded_unchanged_since(second, new));
+        // A clock from before a reset says nothing.
+        assert!(!cache.recorded_unchanged_since(first, (old.0, old.1, old.2.wrapping_sub(1))));
+
+        first.detach(&mut compiler);
+        SyntacticScopeCache::drain_changes(&mut compiler);
+        let cache = &compiler.syntactic_scope_cache;
+        assert!(!cache.recorded_unchanged_since(script, new));
+        assert!(cache.recorded_unchanged_since(second, new));
     }
 
     fn stamped(ast: &Ast, n: NodeId) -> Vec<NodeId> {
