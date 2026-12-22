@@ -163,6 +163,21 @@ impl StringPool {
         }
     }
 
+    /// Rust-only (performance divergence): calls `f` with `get(offset)`, without another reference
+    /// to the string.
+    #[inline]
+    pub(super) fn with_string<R>(&self, offset: i32, f: impl FnOnce(&JsString) -> R) -> R {
+        match &self.storage {
+            StringPoolStorage::Eager(pool) => f(&pool.get(offset)),
+            StringPoolStorage::LazyStatic {
+                slices, interned, ..
+            } => {
+                let idx = offset as usize;
+                f(interned[idx].get_or_init(|| intern_wtf8_slice(slices[idx])))
+            }
+        }
+    }
+
     // port: StringPool#getInternedStrings
     pub fn get_interned_strings(&self) -> &LazyInternedStringList {
         match &self.storage {

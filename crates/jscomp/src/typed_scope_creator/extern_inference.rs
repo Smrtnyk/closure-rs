@@ -431,21 +431,22 @@ pub(super) fn check_names(
         }
     }
     // The names that must not be properties or be declared.
-    let mut r = Reader::new(names);
+    let mut rest = names;
     for (what, targets) in [
         ("gives an extern type", &properties),
         ("declares", &declarations),
     ] {
-        let mut hash = 0u32;
-        let mut next = 0;
-        for _ in 0..r.u() {
-            hash += r.u() as u32;
-            while next < targets.len() && targets[next] < hash {
-                next += 1;
-            }
-            if targets.get(next) == Some(&hash) {
-                return Err(format!("the program {what} a name the externs look up"));
-            }
+        let (count, hashes) = rest.split_first_chunk::<4>().unwrap();
+        let hashes = hashes.as_chunks::<4>().0;
+        let (hashes, _) = hashes.split_at(u32::from_le_bytes(*count) as usize);
+        rest = &rest[4 + hashes.as_flattened().len()..];
+        // The program has few names, and the externs have many.
+        if targets.iter().any(|target| {
+            hashes
+                .binary_search_by_key(target, |&hash| u32::from_le_bytes(hash))
+                .is_ok()
+        }) {
+            return Err(format!("the program {what} a name the externs look up"));
         }
     }
     *seen = NamesSeen {
@@ -701,7 +702,8 @@ pub(crate) fn keep_test_state(compiler: &mut AbstractCompiler, root: NodeId) {
 
 /// The hashes of the names the statements of the externs look up: those of properties (and of all
 /// properties of the externs, which `addMissingInterfaceProperties` looks up), and the qualified
-/// names. The names without a dot have vars of the externs.
+/// names. The names without a dot have vars of the externs. Two sorted lists, each after its length,
+/// of four bytes each.
 fn names_looked_up(
     compiler: &AbstractCompiler,
     segment: &Segment,
@@ -780,16 +782,12 @@ fn names_looked_up(
     if registry.extern_types_read_global_this(types) {
         failure("an extern statement reads the type of the global this".into());
     }
-    let mut w = Writer::new();
+    let mut out = Vec::new();
     for mut hashes in [properties, names] {
         hashes.sort_unstable();
         hashes.dedup();
-        w.u(hashes.len() as u64);
-        let mut last = 0;
-        for hash in hashes {
-            w.u(u64::from(hash - last));
-            last = hash;
-        }
+        out.extend_from_slice(&(hashes.len() as u32).to_le_bytes());
+        out.extend(hashes.iter().flat_map(|hash| hash.to_le_bytes()));
     }
-    w.finish()
+    out
 }

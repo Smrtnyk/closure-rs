@@ -30,6 +30,7 @@
 //! Nodes, JSDoc, scopes of the compiler and the compiler's validators are written by a
 //! `SnapshotEnv`, which relocates node ids and knows the compiler's objects.
 
+use super::registered_types::RegisteredTypes;
 use super::{ClosureNamespace, JSTypeRegistry, SyntheticTemplateScope};
 use crate::{
     TypeId,
@@ -118,6 +119,8 @@ pub struct Writer {
     rust_strings: IndexSet<String>,
     shared: IndexMap<(u8, usize), u32>,
     shared_counts: [u32; SHARED_KINDS],
+    /// The first shared template map with each list of keys.
+    template_keys: IndexMap<Vec<TypeId>, u32>,
     labels: Option<Vec<(usize, String)>>,
     /// Type ids and property ids are written as the difference to the last one written.
     last_type: u32,
@@ -169,6 +172,7 @@ impl Writer {
             rust_strings: IndexSet::default(),
             shared: IndexMap::default(),
             shared_counts: [0; SHARED_KINDS],
+            template_keys: IndexMap::default(),
             labels: None,
             last_type: 0,
             last_prop: 0,
@@ -210,6 +214,14 @@ impl Writer {
 
     /// Makes a template map both sides have a shared value seen before.
     pub(super) fn prime_template_map(&mut self, map: &Arc<TemplateTypeMap>) {
+        self.end_template_map(map);
+    }
+
+    fn end_template_map(&mut self, map: &Arc<TemplateTypeMap>) {
+        let index = self.shared_counts[Shared::TemplateMap as usize];
+        if !self.template_keys.contains_key(&map.template_keys) {
+            self.template_keys.insert(map.template_keys.clone(), index);
+        }
         self.shared_end(Shared::TemplateMap, ptr(map));
     }
 
@@ -849,23 +861,39 @@ pub(super) fn write_template_map(w: &mut Writer, map: &Arc<TemplateTypeMap>) {
             resolved_template_values,
             sub_map_starts,
         } = &**map;
-        w.tys(template_keys);
+        // Most maps have the keys of an earlier one, and most values resolve to themselves.
+        match w.template_keys.get(template_keys) {
+            Some(&index) => w.u(u64::from(index) + 1),
+            None => {
+                w.u(0);
+                w.tys(template_keys);
+            }
+        }
         w.tys(template_values);
-        w.tys(resolved_template_values);
+        w.b(resolved_template_values == template_values);
+        if resolved_template_values != template_values {
+            w.tys(resolved_template_values);
+        }
         w.u(sub_map_starts.len() as u64);
         for &start in sub_map_starts {
             w.b(start);
         }
-        w.shared_end(Shared::TemplateMap, ptr(map));
+        w.end_template_map(map);
     }
 }
 
 fn read_template_map(r: &mut Reader<'_>) -> Arc<TemplateTypeMap> {
     match r.u() as usize {
         0 => {
-            let template_keys = r.tys();
+            let template_keys = match r.u() as usize {
+                0 => r.tys(),
+                index => r.template_maps[index - 1].template_keys.clone(),
+            };
             let template_values = r.tys();
-            let resolved_template_values = r.tys();
+            let resolved_template_values = match r.b() {
+                true => template_values.clone(),
+                false => r.tys(),
+            };
             let len = r.u() as usize;
             let sub_map_starts = (0..len).map(|_| r.b()).collect();
             let map = Arc::new(TemplateTypeMap {
@@ -2114,7 +2142,7 @@ type KeptEntries<'m> = (&'m JsString, Vec<(i32, TypeId)>);
 /// none is left out), and how many were left out.
 fn kept_entries<'m>(
     w: &Writer,
-    map: &'m IndexMap<JsString, Vec<(i32, TypeId)>>,
+    map: &'m IndexMap<JsString, RegisteredTypes>,
 ) -> (Vec<KeptEntries<'m>>, u64) {
     let mut kept = Vec::with_capacity(map.len());
     let mut left_out = 0;
@@ -2125,7 +2153,7 @@ fn kept_entries<'m>(
                 .copied()
                 .filter(|&(_, t)| !norm.is_synthetic_entry(name, t))
                 .collect(),
-            None => entries.clone(),
+            None => entries.to_vec(),
         };
         left_out += (map[name].len() - entries.len()) as u64;
         if !entries.is_empty() {
@@ -2138,7 +2166,7 @@ fn kept_entries<'m>(
 /// An index by property name, its keys in order: the index is only looked up (Java's `HashMap`),
 /// so the order in which a compile added the keys is no part of its state. The entries of a key
 /// keep their order.
-fn write_indexed_by_property(w: &mut Writer, map: &IndexMap<JsString, Vec<(i32, TypeId)>>) {
+fn write_indexed_by_property(w: &mut Writer, map: &IndexMap<JsString, RegisteredTypes>) {
     let (mut kept, _) = kept_entries(w, map);
     kept.sort_unstable_by(|a, b| a.0.cmp(b.0));
     w.u(kept.len() as u64);
@@ -2155,18 +2183,16 @@ fn write_indexed_by_property(w: &mut Writer, map: &IndexMap<JsString, Vec<(i32, 
 fn read_indexed_by_property(
     r: &mut Reader<'_>,
     headroom: usize,
-) -> IndexMap<JsString, Vec<(i32, TypeId)>> {
+) -> IndexMap<JsString, RegisteredTypes> {
     let len = r.u() as usize;
     let mut map = IndexMap::with_capacity_and_hasher(len + headroom, Default::default());
     for _ in 0..len {
         let name = r.js();
         let count = r.u() as usize;
-        let entries = (0..count)
-            .map(|_| {
-                let t = r.ty();
-                (r.type_hash(t), t)
-            })
-            .collect();
+        let entries = RegisteredTypes::from_entries(count, || {
+            let t = r.ty();
+            (r.type_hash(t), t)
+        });
         map.insert(name, entries);
     }
     map
@@ -2352,7 +2378,7 @@ impl SyntheticEntries {
                 match index.get_mut(key) {
                     Some(list) => list.insert(*list_index, *entry),
                     None => {
-                        index.insert(key.clone(), vec![*entry]);
+                        index.insert(key.clone(), RegisteredTypes::from_entries(1, || *entry));
                     }
                 }
                 epoch += 1;
@@ -2732,7 +2758,7 @@ impl JSTypeRegistry {
         self.sentinel_object_literal = r.oty();
         self.properties_of_supertypes_in_unions = read_string_set(r, 0);
         self.dropped_properties_of_unions = read_string_set(r, 0);
-        self.each_ref_type_indexed_by_property = read_indexed_by_property(r, headroom.1 / 4);
+        self.each_ref_type_indexed_by_property = read_indexed_by_property(r, headroom.1);
         self.property_registration_epoch = r.u();
         for key in [
             &mut self.i_object_index_template_key,
@@ -3022,6 +3048,7 @@ pub struct Verifier<'a> {
     actual_pooled: Vec<bool>,
     rust_strings: Vec<&'a str>,
     shared: [Vec<usize>; SHARED_KINDS],
+    template_maps: Vec<Arc<TemplateTypeMap>>,
     last_type: u32,
     last_prop: u32,
     type_hashes: Vec<Option<i32>>,
@@ -3073,6 +3100,7 @@ impl<'a> Verifier<'a> {
             expected_pooled,
             actual_pooled,
             rust_strings,
+            template_maps: Vec::new(),
             shared: std::array::from_fn(|_| Vec::new()),
             last_type: 0,
             last_prop: 0,
@@ -3309,14 +3337,25 @@ fn verify_template_map(v: &mut Verifier<'_>, map: &Arc<TemplateTypeMap>) -> bool
             resolved_template_values,
             sub_map_starts,
         } = &**map;
-        if !v.check_tys(template_keys)
+        let same_keys = match v.u() {
+            None => false,
+            Some(0) => v.check_tys(template_keys),
+            Some(index) => v
+                .template_maps
+                .get(index as usize - 1)
+                .is_some_and(|earlier| earlier.template_keys == *template_keys),
+        };
+        let resolved_differ = resolved_template_values != template_values;
+        if !same_keys
             || !v.check_tys(template_values)
-            || !v.check_tys(resolved_template_values)
+            || !v.check_b(!resolved_differ)
+            || (resolved_differ && !v.check_tys(resolved_template_values))
             || !v.check_u(sub_map_starts.len() as u64)
             || !sub_map_starts.iter().all(|&start| v.check_b(start))
         {
             return false;
         }
+        v.template_maps.push(map.clone());
         v.shared_end(Shared::TemplateMap, ptr(map));
     }
     true
@@ -4011,7 +4050,7 @@ fn verify_string_set(v: &mut Verifier<'_>, set: &IndexSet<JsString>) -> bool {
 
 fn verify_indexed_by_property(
     v: &mut Verifier<'_>,
-    map: &IndexMap<JsString, Vec<(i32, TypeId)>>,
+    map: &IndexMap<JsString, RegisteredTypes>,
 ) -> Option<u64> {
     let expected_len = v.u()? as usize;
     let mut total_non_synth_keys = 0usize;
@@ -4039,7 +4078,7 @@ fn verify_indexed_by_property(
         v.actual_pooled[str_idx] |= RhinoStringPool::is_pool_entry(actual_key);
         let expected_count = v.u()? as usize;
         let mut matched = 0usize;
-        for &(hash, t) in actual_entries {
+        for &(hash, t) in &**actual_entries {
             if v.synthetic
                 .as_ref()
                 .is_some_and(|norm| norm.is_synthetic_entry(actual_key, t))

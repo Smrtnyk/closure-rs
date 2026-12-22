@@ -93,8 +93,11 @@ pub const OBJECT_ELEMENT_TEMPLATE: &str = "IOBJECT_VALUE";
 pub mod extern_changes;
 pub mod extern_checks;
 pub mod extern_inference;
+mod registered_types;
 pub mod resolution;
 pub mod snapshot;
+
+use registered_types::RegisteredTypes;
 
 pub trait ForwardDeclaredTypeSet: Send + Sync {
     fn contains(&self, name: &JsString) -> bool;
@@ -157,12 +160,12 @@ pub struct JSTypeRegistry {
     // Java Set is lookup-only; Java shares the creator's Set (the Compiler adds to it later).
     forward_declared_types: Arc<dyn ForwardDeclaredTypeSet>,
     // Java hash keys are lookup-only; value sets retain insertion hashes and Java equals.
-    non_ref_types_indexed_by_property: IndexMap<JsString, Vec<(i32, TypeId)>>,
+    non_ref_types_indexed_by_property: IndexMap<JsString, RegisteredTypes>,
     sentinel_object_literal: Option<TypeId>,
     properties_of_supertypes_in_unions: IndexSet<JsString>,
     dropped_properties_of_unions: IndexSet<JsString>,
     // Java hash keys are lookup-only; value sets retain insertion hashes and Java equals.
-    each_ref_type_indexed_by_property: IndexMap<JsString, Vec<(i32, TypeId)>>,
+    each_ref_type_indexed_by_property: IndexMap<JsString, RegisteredTypes>,
     /// Rust-only (performance divergence): monotonic counter incremented whenever a new entry is
     /// inserted into `non_ref_types_indexed_by_property` or `each_ref_type_indexed_by_property`,
     /// allowing `TypeCheck` to safely cache `can_property_be_defined(UNKNOWN_TYPE, name)`.
@@ -977,11 +980,11 @@ impl JSTypeRegistry {
         let non_ref_len = self
             .non_ref_types_indexed_by_property
             .get(&property_name)
-            .map_or(0, Vec::len);
+            .map_or(0, |types| types.len());
         let ref_len = self
             .each_ref_type_indexed_by_property
             .get(&property_name)
-            .map_or(0, Vec::len);
+            .map_or(0, |types| types.len());
         for i in 0..non_ref_len {
             let Some(&(_, alternative)) = self
                 .non_ref_types_indexed_by_property

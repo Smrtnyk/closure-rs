@@ -85,6 +85,8 @@ impl ColorGraphNodeFactory {
         arena: &mut DisambiguateArena,
         color_registry: Arc<ColorRegistry>,
     ) -> ColorGraphNodeFactory {
+        // Rust-only (performance divergence): nearly every color with a supertype gets a node.
+        arena.nodes.reserve(color_registry.subtype_count());
         let mut type_index = IndexMap::<_, _>::default();
         let unknown_color_node = ColorGraphNode::create(arena, standard_colors::UNKNOWN.clone(), 0);
         type_index.insert(standard_colors::UNKNOWN.clone(), unknown_color_node);

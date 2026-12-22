@@ -100,7 +100,7 @@ use std::{
 /// The prepared data (`generate` writes it; a test checks that it is current).
 static DATA: &[u8] = include_bytes!("typed_externs.bin");
 
-const MAGIC: &[u8; 8] = b"CRSTXT05";
+const MAGIC: &[u8; 8] = b"CRSTXT06";
 
 include!(concat!(env!("OUT_DIR"), "/bundled_externs_fingerprint.rs"));
 
@@ -2803,8 +2803,10 @@ impl ProgramRest {
         self.nodes / 8
     }
 
+    /// With those that the externs get later: 2,069 from the inference, about 130 from the
+    /// resolution and their declarations without a type.
     fn properties(&self) -> usize {
-        self.nodes / 16
+        self.nodes / 16 + 2_300
     }
 
     fn vars(&self) -> usize {

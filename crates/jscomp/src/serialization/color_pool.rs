@@ -345,6 +345,14 @@ impl ShardStrings {
             Self::Interned(names) => names[offset as usize].clone(),
         }
     }
+
+    #[inline]
+    fn with_string<R>(&self, offset: i32, f: impl FnOnce(&JsString) -> R) -> R {
+        match self {
+            Self::Serialized(pool) => pool.with_string(offset, f),
+            Self::Interned(names) => f(&names[offset as usize]),
+        }
+    }
 }
 
 struct ShardInputs {
@@ -417,14 +425,12 @@ struct PoolOwnProperties {
 }
 
 impl PoolOwnProperties {
-    fn runtime_names(&self, index: u32) -> impl Iterator<Item = JsString> {
-        let definition = (index != NO_DEFINITION).then(|| {
+    /// The offsets of the names of the runtime library's definition, and its strings.
+    fn runtime_names(&self, index: u32) -> Option<(&[i32], &ShardStrings)> {
+        (index != NO_DEFINITION).then(|| {
             let (types, strings) = self.runtime.as_ref().unwrap();
-            (types.get_type_list()[index as usize].get_object(), strings)
-        });
-        definition.into_iter().flat_map(|(object, strings)| {
-            (0..object.get_own_property_count())
-                .map(move |i| strings.get(object.get_own_property(i)))
+            let object = types.get_type_list()[index as usize].get_object();
+            (object.get_own_property_list(), strings)
         })
     }
     fn direct_names(&self, index: u32) -> &[OwnPropertyNames] {
@@ -438,7 +444,10 @@ impl PoolOwnProperties {
 
 impl OwnPropertySource for PoolOwnProperties {
     fn own_properties(&self, (direct, runtime): (u32, u32)) -> IndexSet<JsString> {
-        let mut names: IndexSet<JsString> = self.runtime_names(runtime).collect();
+        let mut names: IndexSet<JsString> = IndexSet::default();
+        if let Some((offsets, strings)) = self.runtime_names(runtime) {
+            names.extend(offsets.iter().map(|&offset| strings.get(offset)));
+        }
         for of_type in self.direct_names(direct) {
             of_type.for_each_filtered(
                 |name| self.ast_properties.contains(name),
@@ -457,7 +466,13 @@ impl OwnPropertySource for PoolOwnProperties {
             .iter()
             .any(|names| names.contains(name))
             && self.ast_properties.contains(name))
-            || self.runtime_names(runtime).any(|other| other == *name)
+            || self
+                .runtime_names(runtime)
+                .is_some_and(|(offsets, strings)| {
+                    let is_name =
+                        |&offset: &i32| strings.with_string(offset, |other| other == name);
+                    offsets.iter().any(is_name)
+                })
     }
     fn visit_own_properties(
         &self,
@@ -465,9 +480,13 @@ impl OwnPropertySource for PoolOwnProperties {
         wanted: &dyn Fn(&JsString) -> bool,
         visit: &mut dyn FnMut(&JsString),
     ) {
-        for name in self.runtime_names(runtime) {
-            if wanted(&name) {
-                visit(&name);
+        if let Some((offsets, strings)) = self.runtime_names(runtime) {
+            for &offset in offsets {
+                strings.with_string(offset, |name| {
+                    if wanted(name) {
+                        visit(name);
+                    }
+                });
             }
         }
         for of_type in self.direct_names(direct) {

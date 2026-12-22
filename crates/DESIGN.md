@@ -3165,6 +3165,12 @@ named by crate and file: `jstype/property_map.rs` is `crates/jstype/src/property
   controls applied` or the reason. Test `typed_externs_checks_leave_the_ordinary_state` compares the
   types, JSDoc, node types, constants and diagnostics after both ways; golden cases
   `cli/tests/data/fuzz_regressions/extern-checks-*`.
+- `jstype/js_type_registry/registered_types.rs`: the types registered for a property name (Java's
+  `Map<Integer, JSType>`) are one entry without an allocation where a name has one type (6,300 of
+  the externs' 8,600 lists). `jstype/js_type_registry/snapshot.rs`: a template type map in the data refers to an earlier
+  one with the same keys, and says if the values resolve to themselves; the names that the externs
+  look up are sorted arrays that the few names of the program are searched in. The tables of the
+  registry, of `JSTypeReconserializer` and of the disambiguation graph get their usual size at once.
 - `jscomp/head_start.rs`, `jscomp/compiler_executor.rs` (`run_on_waiting_thread`): the process's
   first thread only waits for the compiler thread. For a compilation with the browser externs
   (`SIMPLE` and `ADVANCED`) it prepares, with a few short-lived threads, what every such compilation
