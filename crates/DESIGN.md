@@ -833,7 +833,10 @@ named by crate and file: `jstype/property_map.rs` is `crates/jstype/src/property
   `ProcessDefines` inspects live attached `@define` nodes directly, skips `GlobalNamespace` when no
   live `@define` exists, builds a root-filtered namespace (`GlobalNamespace::new_filtered_roots`)
   pruning off-path containers when defines exist, and skips invalid-location rescans once all live
-  `@define` nodes are accounted for.
+  `@define` nodes are accounted for. The whole namespace is built when the value of a `@define`
+  contains an assignment: `NodeUtil#getBestJSDocInfo` finds the `@define` for the target of that
+  assignment as well, so that Java takes it for a define (`/** @define {number} */ var X = a.b =
+  y;`; cases `define-value-assigns-*`).
 - `jscomp/abstract_peephole_optimization.rs`, `peephole_optimizations_pass.rs`,
   `peephole_substitute_alternate_syntax.rs`, `peephole_fold_constants.rs`,
   `minimize_exit_points.rs`, `statement_fusion.rs`, `exploit_assigns.rs`: all built-in peephole
@@ -1146,14 +1149,15 @@ named by crate and file: `jstype/property_map.rs` is `crates/jstype/src/property
   never taken; the count is every line terminator less the CRLF pairs (looked for only in a text
   with a CR), in passes the compiler can vectorize, equal to Java's loop.
 - `jscomp/source_map_input.rs` `adopt_decoded_from`, `compiler.rs` `add_input_source_map`: an input
-  source map that replaces an earlier one of the same input (the file an input's
-  `//# sourceMappingURL` names, after `--source_map_input` gave it) takes the earlier map's decoded
+  source map that replaces an earlier one of the same input (the file an input's `//#
+  sourceMappingURL` names, after `--source_map_input` gave it) takes the earlier map's decoded
   consumer when that decode succeeded and the two texts are equal (Java reads and decodes the map
-  twice; decoding depends on the text alone and the consumer is immutable). A decode in progress
-  on the background worker is waited for, one not started yet is done first on the compiler
-  thread (as the worker does it, reporting nothing) when the compiler decodes both maps anyway; a
-  failed one is not shared, so each map still reports its own error.
-  `CLOSURE_RS_SHARED_INPUT_MAPS=off` decodes every map.
+  twice; decoding depends on the text alone and the consumer is immutable). A decode in progress on
+  the background worker is waited for, one not started yet is done first on the compiler thread (as
+  the worker does it, reporting nothing) when the compiler decodes both maps anyway; a failed one is
+  not shared, so each map still reports its own error. `CLOSURE_RS_SHARED_INPUT_MAPS=off` decodes
+  every map. Only if both files can be read again (`SourceFile::can_be_read_again`): what a pipe
+  holds is read once, where Java decodes the map.
 - `jscomp/type_inference.rs` `declare_module_imports`, `typed_scope.rs` `VarWatch`, `typed_var.rs`,
   `module_import_resolver.rs`: TypeInference declares an ES module's imports at the first node of
   the module body it flows through and again only when something the declaration reads or writes
@@ -1373,9 +1377,21 @@ named by crate and file: `jstype/property_map.rs` is `crates/jstype/src/property
   `is_current_cfg_skipped`), and the check neither computes their graph nor looks nodes up in it
   (at least 64 roots per thread; `CLOSURE_RS_PARALLEL_ANALYSIS=off` turns it off, `=verify`
   computes the skipped graphs and checks that they report nothing).
-- `jscomp/parallel_parse.rs`: `available_cpus` asks `std::thread::available_parallelism` once per
-  process (on Linux each call reads the affinity mask and the cgroup quota files) for
-  `parallel_thread_count`, `can_spawn_background_worker` and the parse workers.
+- `rhino/helper_threads.rs` (`available_cpus`): asks `std::thread::available_parallelism` once per
+  process (on Linux each call reads the affinity mask and the cgroup quota files), for all parallel
+  sections of the compiler, the source map writer and the runner. It is one if `/proc/self/limits`
+  limits the address space or the data size: the stacks of helper threads count there although they
+  are hardly used, and the compilation would run out of memory.
+- `rhino/helper_threads.rs` (`run_on_threads`, `run_beside`): how parallel sections start their
+  helpers. The system may refuse a thread (a limit on tasks or on the address space). The calling
+  thread always takes part, takes items from the same source as the helpers and does alone what no
+  helper does; no further helper is started after the first refusal. `run_beside` keeps its closure,
+  so that the caller can run it if the helper does not start. Places that start threads themselves
+  do the same: the prebuild of `compiler_input.rs` does the chunk of a refused thread on the caller,
+  the sourcesContent writer of `source_map_generator_v3.rs` escapes the text itself without helpers,
+  the parse workers, the background decode of input source maps and `head_start.rs` only prepare
+  what the compiler otherwise makes itself. Only the compiler thread has to start. Tests: the
+  module's unit tests, `cli/tests/limited_memory_cli_test.rs`.
 - `jscomp/syntactic_scope_cache.rs` (`stamp_declaration_change`), `scope.rs` (`set_parent`,
   `set_depth_below_parent`): in a function's change scope, a kept syntactic scope goes stale only
   through a change that a scan of its root can see (the statement lists of blocks and control
@@ -1469,17 +1485,19 @@ named by crate and file: `jstype/property_map.rs` is `crates/jstype/src/property
 - `jscomp/reference_collector/function_body.rs` (`FunctionBodySites::collect_delegating`,
   `SiteKind::Delegate`, `FunctionReferenceCache::delegating_sites`), `reference_collector.rs`
   (`collect_body_from_sites`, `replay_scoped_body_sites`), `node_traversal.rs`
-  (`traverse_replayed_child`): a block that holds functions, classes, catch clauses, default
-  values or destructuring targets is replayed from sites too (they ended the collection of
-  sites). Each such node is a delegate: the replay, with the block's nested scopes entered
-  (`push_scope_root_quietly`) and the basic blocks around the node on the block stack, hands
-  it to the traversal at its place, so its subtree is traversed (or replayed) as before; map
-  entries are made at the first site of each spelling, so the entries a delegate makes keep
-  their place, and a function or class declared in a nested scope makes that scope one that
-  declares bindings. These sites are kept apart from the others (whose users rely on a body
-  without functions), under the block's stamp, which covers the place of each delegate.
-  `CLOSURE_RS_DELEGATING_SITES=off` collects such blocks with the ordinary visitor, `=verify`
-  collects the sites again at every use and checks that they are the same.
+  (`traverse_replayed_child`): a block that holds functions, classes, catch clauses, default values
+  or destructuring targets is replayed from sites too (they ended the collection of sites). Each
+  such node is a delegate: the replay, with the block's nested scopes entered
+  (`push_scope_root_quietly`) and the basic blocks around the node on the block stack, hands it to
+  the traversal at its place, so its subtree is traversed (or replayed) as before; map entries are
+  made at the first site of each spelling, so the entries a delegate makes keep their place, and a
+  function or class declared in a nested scope makes that scope one that declares bindings. These
+  sites are kept apart from the others (whose users rely on a body without functions), under the
+  block's stamp, which covers the place of each delegate. `CLOSURE_RS_DELEGATING_SITES=off` collects
+  such blocks with the ordinary visitor, `=verify` collects the sites again at every use and checks
+  that they are the same. A spelling is bound once per body, so a body is traversed instead when a
+  name declared in a nested scope has a site outside that scope or is also declared with `var` in it
+  (`{ function f() {} var f; }`, which Java accepts; `nested_names_escape`).
 - `jscomp/reference_collector/function_body.rs` (`collect_node`): the sites of a destructuring
   ASSIGN (`[x] = rhs`) are collected right side first, the order in which the reference
   collector's traversal, which obeys evaluation order, visits them
@@ -1919,17 +1937,24 @@ named by crate and file: `jstype/property_map.rs` is `crates/jstype/src/property
   it give up early) lies in functions and the innermost function around each change that the
   previous run replayed or recorded a summary for contributes the same: recorded again in the scope
   a run gives it, with the properties pinned at the end of the previous run, its summary passes the
-  checks of a kept summary and has the same outer vars and marks, pinned and required properties,
-  name flags and parent. It must still pin those of its required properties that it pinned itself,
-  which a replay does not need to know: with its read of a property gone, the property may be
-  unused. The end state of a run (marked vars, pinned properties, kept removables) does not depend
-  on the order of its steps except that a polyfill reference counts only once the polyfill is
-  registered, so functions reached before the last registration are not covered. Options, accessor
-  summary and extern properties must be those of the previous run; a change at a script's top level,
-  in the externs or in a function without such a summary around it, or more than
-  `MAX_CLEAN_SKIP_FUNCTIONS` (64) changed functions, make the run go ahead.
-  `CLOSURE_RS_RUC_CLEAN_SKIP=off` runs every time; `=verify` runs a skipped run and checks that it
-  changes nothing.
+  checks of a kept summary and has the same outer vars and marks, pinned properties, name flags and
+  parent. It must contribute that whatever the rest of the run does (`contributes_unconditionally`):
+  it requires no pinned property, the functions nested in it included, and each outer var it
+  requires not to be removable never is (extern, exported, `arguments`, or not removed with these
+  options). Otherwise the run goes ahead, because what is assumed from the end of the previous run
+  may support itself: in `this.p = q.p`, `x = [x]` or a method `m` that calls `q.m`, also across
+  functions, the only read left can be the one in a removable assignment, which Java then removes. A
+  function whose recording ended early is covered only if its kept summary requires no polyfill. The
+  end state of a run (marked vars, pinned properties, kept removables) does not depend on the order
+  of its steps, with two exceptions. A polyfill reference counts only once the polyfill is
+  registered, so functions reached before the last registration are not covered. And `v.p = ...` can
+  be removed by itself only if a function or class was assigned to `v` earlier in the run; neither
+  the summaries replayed late nor this check see to that order (a known gap, for a var that is
+  assigned a function after its declaration). Options, accessor summary and extern properties must
+  be those of the previous run; a change at a script's top level, in the externs or in a function
+  without such a summary around it, or more than `MAX_CLEAN_SKIP_FUNCTIONS` (64) changed functions,
+  make the run go ahead. `CLOSURE_RS_RUC_CLEAN_SKIP=off` runs every time; `=verify` runs a skipped
+  run and checks that it changes nothing.
 - `jscomp/normalize.rs` (`Normalize::process`): the traversal that propagates constant annotations
   (with the duplicate declaration handler) starts a new scope handout round, so it may receive the
   scopes the traversal of `NormalizeStatements` just received and left unchanged (with the
@@ -2045,16 +2070,27 @@ named by crate and file: `jstype/property_map.rs` is `crates/jstype/src/property
   the string when first asked); short strings are unchanged.
 - `sourcemap/source_map_generator_v3.rs` (`add_sources_content_read_later`, `SourceContent`),
   `jscomp/compiler.rs` (`add_files_to_source_map`): with `--source_map_include_content` an input's
-  code is read (`getCode`, the same code Java reads when the map is reset) when a map that names
-  the input is written, instead of for every input at every reset: an input whose nodes all map
-  through its input source map is not decoded again, nor kept. A file that cannot be read any more
-  by then fails when its map is written instead of at the reset.
+  code is read (`getCode`, the same code Java reads when the map is reset) when a map that names the
+  input is written, instead of for every input at every reset: an input whose nodes all map through
+  its input source map is not decoded again, nor kept. This holds only if the text cannot be
+  different by then (`Compiler::set_sources_stay_unchanged`, `cli/unchanged_sources.rs`): the runner
+  knows all sources and all outputs beforehand (a map path is given; no `--chunk=auto`, debug log
+  directory, restored stage or TypedAST list), every source is in memory or a regular file
+  (`SourceFile::can_be_read_again`), no output, standard output and error included, is the same file
+  as a source, and the code goes into no pipe, whose reader may replace a source. Files are compared
+  by device and inode, elsewhere by length and times; an output that does not exist yet and has `..`
+  in its path counts as doubt. Otherwise the code is read where Java reads it, at the start and at
+  every reset of the map, and `prepare_chunk_outputs` is not used, because Java resets the map after
+  it opened the files of the first chunk, one of which may be a source. A file that cannot be read
+  is reported by the parser.
 - `jscomp/source_map_input.rs` (`decode_raw`, `adopt_decoded_from`), `jscomp/source_file.rs`
-  (`has_code_of_by_bytes`): an input source map's text is read without keeping it in its source
-  file (Java keeps it until the end) and dropped once parsed; a map that replaces another of the
-  same input is compared with it by the files' bytes when both are files on disk in the same
-  charset (equal bytes decode to equal text), else by the texts, read again without keeping them.
-  Only an inline map's text is asked for again (`getBase64SourceMapContents`), and it is in memory.
+  (`has_code_of_by_bytes`): an input source map's text is read without keeping it in its source file
+  (Java keeps it until the end) and dropped once parsed; a map that replaces another of the same
+  input is compared with it by the files' bytes when both are files on disk in the same charset
+  (equal bytes decode to equal text), else by the texts, read again without keeping them. Only an
+  inline map's text is asked for again (`getBase64SourceMapContents`), and it is in memory. Only if
+  both files can be read again (`SourceFile::can_be_read_again`): what a pipe holds is read once,
+  where Java decodes the map.
 - `rhino/java_lang/charset.rs` (`ascii_string`, used by `utf8_encoded_text` and
   `JsString::to_string_lossy`): a string of ASCII units becomes a Rust string by narrowing every
   unit to its byte in a string of the exact size (tests and copy that vectorize); other strings
@@ -2151,10 +2187,14 @@ named by crate and file: `jstype/property_map.rs` is `crates/jstype/src/property
   `parallel_parse::start_early` starts parse workers at the end of `Compiler::init_chunks`
   (overlapping input parsing with source-map decoding and extern restoration;
   `CLOSURE_RS_EARLY_PREPARSE=off` restores the old start); `OptimizeCalls::UnitReferences` groups
-  per-unit name and property references into flat `(keys, nodes)` slices on workers
-  (`GroupedRefs`) and stores units in `LookupMap` so the serial merge probes each distinct
-  spelling once per unit without cloning `JsString` on occupied entries
-  (`CLOSURE_RS_OPTIMIZE_CALLS_CACHE=verify`).
+  per-unit name and property references into flat `(keys, nodes)` slices on workers (`GroupedRefs`)
+  and stores units in `LookupMap` so the serial merge probes each distinct spelling once per unit
+  without cloning `JsString` on occupied entries (`CLOSURE_RS_OPTIMIZE_CALLS_CACHE=verify`). Helper
+  threads read only what can be read again (`SourceFile::can_be_read_again`: code in memory or a
+  regular file, not below `/dev` or `/proc`, links followed). A pipe, a FIFO or `/dev/stdin` is left
+  to the compiler thread, which reads it once, where Java does, and keeps the text as Java's
+  `SourceFile` does. To find externs that a snapshot replaces, only the bundled externs are read;
+  their code is in memory. Golden case: `extern-from-stdin-read-once`.
 - `parsing/parser/*`, `parsing/ir_factory.rs`, `parsing/js_doc_info_parser.rs`,
   `parsing/js_doc_token_stream.rs`, `rhino/jscomp_parsing_parser/util/source_position.rs`:
   `SourceFileId` uses `NonZeroU32` (`SourcePosition` 16B, `SourceRange` 32B); `Parser` allocates
@@ -2168,13 +2208,14 @@ named by crate and file: `jstype/property_map.rs` is `crates/jstype/src/property
   bounds, stack-validate short parameter lists, normalize numbers/strings on `&[u16]`, and fast-path
   prose-only JSDoc comments.
 - `rhino/rhino_string_pool.rs`, `jscomp/parallel_parse.rs`, `jscomp/compiler_executor.rs`:
-  `parallel_parse::work` keeps one `RhinoStringPool::with_thread_cache` per worker thread across
-  all jobs (instead of per file) and `CompilerExecutor` scopes a re-entrant thread cache on the
-  compiler thread; `hash_units` hashes 4 UTF-16 code units per `u64` word. `run_scoped_indexed`
-  and `run_scoped_for_each` execute work on the calling thread alongside `worker_count - 1`
-  spawned workers; `Preparser::start_jobs` scales parse workers by on-disk source bytes (skipping
-  background workers below `200 KiB`); `parallel_thread_count_for_chars` and `root_source_chars`
-  gate intra-pass parallelism on actual user-code source size rather than total `Ast::node_count()`.
+  `parallel_parse::work` keeps one `RhinoStringPool::with_thread_cache` per worker thread across all
+  jobs (instead of per file) and `CompilerExecutor` scopes a re-entrant thread cache on the compiler
+  thread; `hash_units` hashes 4 UTF-16 code units per `u64` word. `run_scoped_indexed` and
+  `run_scoped_for_each` execute work on the calling thread alongside up to `worker_count - 1`
+  helpers (`helper_threads::run_on_threads`); `Preparser::start_jobs` scales parse workers by
+  on-disk source bytes (skipping background workers below `200 KiB`);
+  `parallel_thread_count_for_chars` and `root_source_chars` gate intra-pass parallelism on actual
+  user-code source size rather than total `Ast::node_count()`.
 - `jscomp/code_generator.rs`, `jscomp/code_consumer.rs`, `jscomp/code_printer.rs`:
   `CodeGenerator::add_expr` omits unconditional O(N) `get_child_count`; `print_leading_comments_in_order`
   short-circuits before reading/cloning comment `Arc`s when comment printing is off; `CodeConsumer`
@@ -2220,11 +2261,16 @@ named by crate and file: `jstype/property_map.rs` is `crates/jstype/src/property
   `jscomp/inline_functions.rs`, `jscomp/optimize_calls.rs`, `jscomp/inline_object_literals.rs`:
   `RemoveUnusedCode` stores `u32` prop IDs in `LeafRecorder`, caches per-`ScopeId` outer-var
   resolutions, splits large top-level IIFEs/UMD factories into balanced parallel prefill work units,
-  and expands parallel `CleanRun` verification; `InlineFunctions` adds `HAS_LOCAL_NAMES` fast-reject,
-  attaches 64/4096-bit name Bloom masks to `CachedReferenceUnit` with parallel event filtering, and
-  splits large top-level IIFEs into finer cache units; `OptimizeCalls` splits large top-level IIFEs
-  and merges large reference buckets in parallel; `InlineObjectLiterals` caches clean nested
-  functions (`CLOSURE_RS_IOL_NESTED_CLEAN=off|verify`) and pre-screens uncached leaf functions.
+  and expands parallel `CleanRun` verification; `InlineFunctions` adds `HAS_LOCAL_NAMES`
+  fast-reject, attaches 64/4096-bit name Bloom masks to `CachedReferenceUnit` with parallel event
+  filtering, and splits large top-level IIFEs into finer cache units; `OptimizeCalls` splits large
+  top-level IIFEs and merges large reference buckets in parallel; `InlineObjectLiterals` caches
+  clean nested functions (`CLOSURE_RS_IOL_NESTED_CLEAN=off|verify`) and pre-screens uncached leaf
+  functions. A function is kept as clean only if no object literal in it is assigned to a variable
+  from outside it. That is read from the list of the object literals
+  (`CandidateNames::assigned_names`), not learned while traversing: a replayed body does not visit
+  them. `verify` also checks, when a variable is split, that no assignment to it lies in a function
+  kept as clean.
 - `jscomp/peephole_optimizations_pass.rs`, `jscomp/peephole_fold_constants.rs`,
   `jscomp/peephole_substitute_alternate_syntax.rs`, `jscomp/default_pass_config.rs`,
   `jscomp/normalize.rs`, `jscomp/make_declared_names_unique.rs`,
@@ -2313,12 +2359,14 @@ named by crate and file: `jstype/property_map.rs` is `crates/jstype/src/property
   `sourcemap/{source_map_consumer_v3,source_map_object_parser,source_map_json_lexer,source_map_object,source_map_generator_v3,java_string}.rs`,
   `cli/{abstract_command_line_runner,command_line_runner}.rs`: `start_early` shares decoded source
   and prebuilt `SimpleDependencyInfo` via `take_unified` (`CLOSURE_RS_UNIFIED_PREPARSE=off|verify`),
-  runs iterative `SourceInformationAnnotator::annotate_ast` inside preparse workers for `DevMode::OFF`
-  (`CLOSURE_RS_PARALLEL_SRCINFO=off|verify`), and overlaps `PRUNE` builds `>= 200 KiB`; input
-  source maps use streaming `parse_fast_for_consumer` with `Gson` error fallback
-  (`CLOSURE_RS_FAST_INPUT_SOURCEMAP=off|verify`); `ParallelV3` adds intra-script slicing, single-binary
-  `HeldCode::Narrow` streaming, and chunk parallel streaming; `VariableMap::to_bytes` streams escaped
-  UTF-8 directly; `CommandLineRunner::walk_files` hoists `current_dir()`.
+  runs iterative `SourceInformationAnnotator::annotate_ast` inside preparse workers for
+  `DevMode::OFF` (`CLOSURE_RS_PARALLEL_SRCINFO=off|verify`), and overlaps `PRUNE` builds `>= 200
+  KiB`; input source maps use streaming `parse_fast_for_consumer` with `Gson` error fallback
+  (`CLOSURE_RS_FAST_INPUT_SOURCEMAP=off|verify`); `ParallelV3` adds intra-script slicing,
+  single-binary `HeldCode::Narrow` streaming, and chunk parallel streaming (not if an output is a
+  pipe or two of them are the same file: Java writes one chunk after another,
+  `cli/tests/output_pipes_cli_test.rs`); `VariableMap::to_bytes` streams escaped UTF-8 directly;
+  `CommandLineRunner::walk_files` hoists `current_dir()`.
 - `jscomp/{code_generator,code_printer,code_consumer}.rs`,
   `jscomp/{convert_to_dotted_properties,collapse_variable_declarations,rename_labels,collapse_anonymous_functions,gather_raw_exports,inject_transpilation_runtime_libraries,process_closure_primitives,gather_getter_and_setter_properties,inline_properties}.rs`:
   `CodeGenerator<'a, C: CodeConsumer + ?Sized>` monomorphizes `CompactCodePrinter`,
@@ -2432,14 +2480,17 @@ named by crate and file: `jstype/property_map.rs` is `crates/jstype/src/property
   arity fast paths and `SubtypeChecker` primitive/variance shortcuts, and lazy `runtime_libs`
   colors + filtered own-property sorting + parallel LPT `SerializeTypesToPointers` scanning.
 - `jscomp/{inline_object_literals,inline_variables,infer_consts,reference_collector,syntactic_scope_cache,syntactic_scope_creator,scope}.rs`,
-  `jscomp/reference_collector/{clean_subtree,function_body,leaf_screen}.rs`:
-  per-scope active-candidate screening (`CLOSURE_RS_IOL_SCOPED_SKIP=off|verify`) and parallel
-  global-hoisted reachability in `InlineObjectLiterals`, flag-sensitive selective eviction +
-  lvalue-bit clean-skip bypass + direct-mapped `KeptVarMeta` + replay delegation skips in
-  `InlineVariables`/`ReferenceCollector`, nested-block parallel VRC/`InferConsts` + extern-redeclared
-  global summaries, fused `SyntacticScopeCache::record_changes` + compact ~1.25× column growth + 4B
-  `NodeFlagStamp`, and fast-scan `SyntacticScopeCreator` + 2-bit Bloom / enlarged
-  `ScopeLookupCache`.
+  `jscomp/reference_collector/{clean_subtree,function_body,leaf_screen}.rs`: per-scope
+  active-candidate screening (`CLOSURE_RS_IOL_SCOPED_SKIP=off|verify`) and parallel global-hoisted
+  reachability in `InlineObjectLiterals`, flag-sensitive selective eviction + lvalue-bit clean-skip
+  bypass + direct-mapped `KeptVarMeta` + replay delegation skips in
+  `InlineVariables`/`ReferenceCollector`, nested-block parallel VRC/`InferConsts` +
+  extern-redeclared global summaries, fused `SyntacticScopeCache::record_changes` + compact ~1.25×
+  column growth + 4B `NodeFlagStamp`, and fast-scan `SyntacticScopeCreator` + 2-bit Bloom / enlarged
+  `ScopeLookupCache`. The screening counts names by spelling; whether a variable is collected is
+  decided by the variable itself (`active_vars`), so a hoisted function with the name of a candidate
+  is not split. A function is passed over as a whole only where no scope around it declares a
+  candidate, blocks of a script included.
 - `jscomp/{peephole_optimizations_pass,peephole_minimize_conditions,peephole_remove_dead_code,peephole_collect_property_assignments}.rs`:
   zero-drain `FixpointRun::holds` with O(1) current-round bypass, `MARK_DEEP` nested-function
   sealing, inline clean-child/leaf skipping in `PeepWalker`, dynamic chunked parallel prescreening
@@ -2717,10 +2768,14 @@ named by crate and file: `jstype/property_map.rs` is `crates/jstype/src/property
   bundled script that nothing changed since it was loaded by arena position, without walking its
   tree (`CLOSURE_RS_FAST_TYPES_TO_COLORS=off|verify`). When the typed externs were restored from
   `typed_externs.bin`, `TypeCheck` also skips, for types that nothing outside the bundle changed
-  (next item), the interface checks of classes declared by function expressions and the `window.X = X;`
-  statements `DeclaredGlobalExternsOnWindow` appends, which the restore has compared with the
-  recorded ones. `InferJSDocInfo` trusts the statement records of unchanged scripts
-  (`CLOSURE_RS_SKIP_EXTERN_TYPECHECK=off|verify` for both; test
+  (next item), the interface checks of classes declared by function expressions and the `window.X =
+  X;` statements `DeclaredGlobalExternsOnWindow` appends, which the restore has compared with the
+  recorded ones. A bare property statement (`window.opera;`, `Foo.prototype.bar;`) is passed over
+  only when the type of the property node itself is one of the bundled externs' types, too
+  (`ExternTypes::contains`): a property without a type in the externs can have one of the program
+  while no type of the externs changed (cases `extern-property-type-in-a-function`,
+  `extern-name-is-a-closure-namespace`). `InferJSDocInfo` trusts the statement records of unchanged
+  scripts (`CLOSURE_RS_SKIP_EXTERN_TYPECHECK=off|verify` for both; test
   `changed_interfaces_of_bundled_classes_are_checked`). `CheckAccessControls` checks the receiver of
   consecutive extern declarations once and gives the appended statements the short path of the other
   declarations; a property name with a visibility annotation, or an assigned one with a constant
@@ -3027,13 +3082,23 @@ named by crate and file: `jstype/property_map.rs` is `crates/jstype/src/property
   scripts. They apply only when the externs were restored and resolved from the data, every var of
   the externs is still declared (`VarWatch`) and has the recorded type, the program has given
   properties only to the type of the global `this`, which no statement of the externs reads, or to
-  instances of named classes with names that no statement looks up, and the program declares no
-  global name that a statement looks up and the externs do not declare. The generator refuses data
-  when a statement has a token it does not know, reads an undeclared name or the type of the global
-  `this`, or changes anything else in the registry. `CLOSURE_RS_EXTERN_INFERENCE=off` infers as Java
-  does, `=verify` does so and compares the changes with the data; `CLOSURE_RS_TYPED_EXTERNS_LOG`
-  also logs `inference applied` or the reason it did not apply. The section is made and checked with
-  the rest of the data (`typed_externs_data_is_current`), and
+  instances of named classes with names that no statement looks up, the program declares no var with
+  a qualified name that a statement looks up, and no global type with such a name, no type name of
+  the externs got another type, and no Closure namespace starts with the name of a var of the
+  externs. The data lists every qualified name of the statements, also those that have a var in the
+  canonical compile: a statement without JSDoc (`opera.postError;`) declares its name at the end of
+  the global scope and only when nobody did before, so the check leaves out only the vars whose name
+  node is in the bundled externs. The types and namespaces matter because
+  `TypeInference#getPropertyType` asks the registry for the qualified name of a property of unknown
+  type; a `@constructor` or `@typedef` inside a function, or a `goog.module`, gives such a name a
+  type without a new global var and without a change of an extern type
+  (`JSTypeRegistry::type_names_after_externs`, `closure_namespace_names`; cases
+  `cli/tests/data/fuzz_regressions/extern-stub-declared-by-*`, `extern-name-is-a-*`). The generator
+  refuses data when a statement has a token it does not know, reads an undeclared name or the type
+  of the global `this`, or changes anything else in the registry. `CLOSURE_RS_EXTERN_INFERENCE=off`
+  infers as Java does, `=verify` does so and compares the changes with the data;
+  `CLOSURE_RS_TYPED_EXTERNS_LOG` also logs `inference applied` or the reason it did not apply. The
+  section is made and checked with the rest of the data (`typed_externs_data_is_current`), and
   `typed_externs_inference_leaves_the_ordinary_state` compares the registry, the vars, the node
   types and the output after both ways.
 - `jscomp/head_start.rs`, `jscomp/compiler_executor.rs` (`run_on_waiting_thread`): the process's
