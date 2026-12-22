@@ -506,7 +506,8 @@ const TC_FLAG_IS_LOW_CONFIDENCE: u16 = 1 << 9;
 struct BundledExternCheckState {
     fast_extern_active: bool,
     typed_externs_restored: bool,
-    /// Sorted coalesced `[start, end)` arena-index ranges of verified `BundledScript` prefixes.
+    /// Sorted coalesced `[start, end)` arena-index ranges of verified `BundledScript` prefixes, and
+    /// that of the statements appended to them when `typed_externs_restored`.
     bundled_ranges: Vec<(u32, u32)>,
     /// Memoized per-`TypeId`: 0 = unknown, 1 = clean bundled type, 2 = dirty, 3 = visiting.
     clean_bundled_types: Vec<u8>,
@@ -533,6 +534,10 @@ impl BundledExternCheckState {
                 }
                 child = script.get_next(compiler);
             }
+        }
+        if typed_externs_restored {
+            // The restore has compared the statements appended to these scripts, too.
+            ranges.push(compiler.typed_externs.appended);
         }
         ranges.sort_unstable();
         let mut bundled_ranges: Vec<(u32, u32)> = Vec::with_capacity(ranges.len());
@@ -1107,7 +1112,14 @@ impl TypeCheck {
                     }
                     stmt = next;
                 }
-                t.traverse_script_suffix(n, parent, suffix, self);
+                let mut appended = suffix;
+                while let Some(s) = appended {
+                    appended = s.get_next(t);
+                    if !self.try_check_appended_extern_stmt(t, s) {
+                        t.traverse_replayed_child(s, n, self);
+                    }
+                }
+                t.traverse_script_suffix(n, parent, None, self);
                 return false;
             }
         } else if n.is_function(t) {
@@ -1245,9 +1257,9 @@ impl TypeCheck {
 
         match declarations::kind(record) {
             declarations::PROPERTY => {
-                let Some(leaf_gp) = declarations::bare_property(t, stmt) else {
-                    return false;
-                };
+                // The record of an unchanged script, or the caller, vouches for this.
+                debug_assert!(declarations::bare_property(t, stmt).is_some());
+                let leaf_gp = stmt.get_first_child(t).unwrap();
                 if stmt.get_jstype(t).is_some() || stmt.get_jsdoc_info_ref(t).is_some() {
                     return false;
                 }
@@ -1401,8 +1413,8 @@ impl TypeCheck {
                 true
             }
             declarations::FUNCTION => {
+                debug_assert!(declarations::is_plain_function_stub(t, stmt));
                 if !typed_externs_restored
-                    || !declarations::is_plain_function_stub(t, stmt)
                     || stmt.is_async_function(t)
                     || stmt.is_generator_function(t)
                 {
@@ -1497,6 +1509,58 @@ impl TypeCheck {
         }
     }
 
+    /// Rust-only (performance divergence): `try_check_bundled_extern_stmt` for a statement that
+    /// `DeclaredGlobalExternsOnWindow` appended to a bundled extern: `window.x;`, or `window.X = X;`
+    /// for a class, an enum or a namespace.
+    fn try_check_appended_extern_stmt(&mut self, t: &mut NodeTraversal<'_>, stmt: NodeId) -> bool {
+        if !stmt.is_expr_result(t) || !stmt.has_one_child(t) {
+            return false;
+        }
+        let expr = stmt.get_first_child(t).unwrap();
+        if expr.is_get_prop(t) {
+            return declarations::bare_property(t, stmt).is_some()
+                && self.try_check_bundled_extern_stmt(t, stmt, declarations::PROPERTY);
+        }
+        if !expr.is_assign(t)
+            || !expr.has_two_children(t)
+            || stmt.get_jstype(t).is_some()
+            || stmt.get_jsdoc_info_ref(t).is_some()
+            || !self
+                .bundled_extern_state
+                .as_ref()
+                .is_some_and(|state| state.typed_externs_restored && state.in_bundled_ranges(stmt))
+        {
+            return false;
+        }
+        let target = expr.get_first_child(t).unwrap();
+        let value = expr.get_second_child(t).unwrap();
+        if !target.is_get_prop(t) || !value.is_name(t) || value.has_children(t) {
+            return false;
+        }
+        let receiver = target.get_first_child(t).unwrap();
+        if !receiver.is_name(t) || receiver.has_children(t) {
+            return false;
+        }
+        let (Some(receiver_type), Some(target_type), Some(value_type)) = (
+            receiver.get_jstype(t),
+            target.get_jstype(t),
+            value.get_jstype(t),
+        ) else {
+            return false;
+        };
+        let compiler = t.get_compiler();
+        if target_type != value_type
+            || !self.is_bundled_type_clean(compiler, receiver_type)
+            || !self.is_bundled_type_clean(compiler, value_type)
+        {
+            return false;
+        }
+        if expr.get_jstype(compiler).is_none() {
+            expr.set_jstype(compiler, Some(value_type));
+        }
+        true
+    }
+
     /// Rust-only (performance divergence): verifies (with memoization) that a bundled browser
     /// extern type `ty` and all of its own properties, prototype/instance properties, and
     /// recursive supertypes/interfaces originate strictly from verified bundled extern ranges
@@ -1528,6 +1592,26 @@ impl TypeCheck {
         }
         state.clean_bundled_types[idx] = if clean { 1 } else { 2 };
         clean
+    }
+
+    /// Rust-only (performance divergence): whether `function_type` is the constructor or interface
+    /// of a function of an unchanged bundled extern and as clean as the types of the function
+    /// statements that `try_check_bundled_extern_stmt` skips. Java checks its supertypes and all
+    /// interface properties again, which never finds anything in the types of the bundle.
+    fn is_known_good_nominal_type(
+        &mut self,
+        compiler: &mut AbstractCompiler,
+        n: NodeId,
+        function_type: TypeId,
+    ) -> bool {
+        self.bundled_extern_state
+            .as_ref()
+            .is_some_and(|state| state.in_bundled_ranges(n))
+            && {
+                let reg = compiler.get_type_registry();
+                function_type.is_constructor(reg) || function_type.is_interface(reg)
+            }
+            && self.is_bundled_type_clean(compiler, function_type)
     }
 
     fn object_own_props_in_bundled_ranges(
@@ -4885,6 +4969,9 @@ impl TypeCheck {
         }
 
         let function_type = Self::to_maybe_function_type_of_node(compiler, n);
+        if self.is_known_good_nominal_type(compiler, n, function_type) {
+            return;
+        }
         let reg = compiler.get_type_registry();
         if function_type.is_constructor(reg) {
             self.check_constructor(compiler, n, function_type);

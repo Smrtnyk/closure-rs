@@ -128,6 +128,9 @@ pub(crate) struct Control {
     /// The outcome of the last segment: "restored", "verified", "captured", or why the data did
     /// not apply.
     pub(crate) outcome: Option<String>,
+    /// When the outcome is "restored": the slots of the statements `DeclaredGlobalExternsOnWindow`
+    /// appended to the bundled externs, which are the recorded ones.
+    pub(crate) appended: (u32, u32),
     /// Tests: in verify mode, compare even where `check` refuses the data, and record a
     /// difference in `outcome` instead of failing.
     pub(crate) force_verify: bool,
@@ -2764,6 +2767,8 @@ fn restore(
                 .clone()
         })
     };
+    let (start, len) = layout.block();
+    compiler.typed_externs.appended = (start, start + len);
     let count = read_new_nodes(&mut r, compiler);
     layout.set_new_nodes(count);
     let layout = &*layout;
@@ -3123,6 +3128,43 @@ mod tests {
             "{:?}",
             restored.diagnostics
         );
+    }
+
+    /// `TypeCheck#is_known_good_nominal_type`: with restored externs, the classes of the bundle whose
+    /// types a program's externs change are checked against their interfaces like all others.
+    #[test]
+    fn changed_interfaces_of_bundled_classes_are_checked() {
+        let mismatches = |declaration: &str, mode: Mode| -> Vec<String> {
+            let mut all = externs();
+            all.push(Arc::new(SourceFile::from_code("changed.js", declaration)));
+            let mut options = options();
+            options.set_checks_only(true);
+            let (_, outcome, mut compiler) = run(all, "var lane = 1;", options, with_mode(mode));
+            assert_eq!(outcome.is_some(), mode == Mode::Restore);
+            let found = compiler.get_type_mismatches();
+            let (reg, ast) = compiler.get_type_registry_and_ast();
+            found
+                .iter()
+                .map(|m| {
+                    let types = [m.found(), m.required()].map(|t| t.to_string(reg, ast));
+                    format!("{types:?} {}", m.location().get_location(ast))
+                })
+                .collect()
+        };
+        // Array has the property with a type that the interface does not allow; every class that
+        // is checked against ReadonlyArray reports that: Array and its subclasses in the bundle.
+        let changed = "/** @type {number} */ ReadonlyArray.prototype.lane;
+            /** @type {string} */ Array.prototype.lane;";
+        for (declaration, at_least) in [("/** @type {number} */ var lane2;", 0), (changed, 3)] {
+            let restored = mismatches(declaration, Mode::Restore);
+            assert_eq!(restored, mismatches(declaration, Mode::Off));
+            let of_lane = |m: &&String| m.starts_with("[\"string\", \"number\"] changed.js");
+            let count = restored.iter().filter(of_lane).count();
+            assert!(
+                count >= at_least && (at_least > 0 || count == 0),
+                "{restored:?}"
+            );
+        }
     }
 
     /// The guard refuses the data, and the state the ordinary path computes there is not the
