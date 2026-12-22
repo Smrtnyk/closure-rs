@@ -83,7 +83,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 mod typed_externs;
-pub(crate) use typed_externs::Control as TypedExternsControl;
+pub(crate) use typed_externs::{Control as TypedExternsControl, close_type_resolver};
 
 // port: TypedScopeCreator#MALFORMED_TYPEDEF
 pub static MALFORMED_TYPEDEF: DiagnosticType = DiagnosticType::warning(
@@ -3213,9 +3213,11 @@ impl Callback for AbstractScopeBuilder<'_> {
                 .iter()
                 .map(|(_, action)| action.clone())
                 .collect();
-            for action in actions {
+            for (i, action) in actions.into_iter().enumerate() {
+                self.typed_externs.before_deferred(t.get_compiler(), i);
                 self.run_deferred_action(t.get_compiler(), action);
             }
+            self.typed_externs.after_deferred(t.get_compiler());
         }
         typed_externs::after_visit(self, t, n);
     }

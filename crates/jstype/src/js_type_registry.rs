@@ -90,6 +90,7 @@ pub const OBJECT_ELEMENT_TEMPLATE: &str = "IOBJECT_VALUE";
 
 /// Rust-only: the `Set<String> forwardDeclaredTypes` Java's registry shares with its creator; the
 /// registry only asks `contains`.
+pub mod resolution;
 pub mod snapshot;
 
 pub trait ForwardDeclaredTypeSet: Send + Sync {
@@ -173,6 +174,9 @@ pub struct JSTypeRegistry {
     property_mutation_epoch: u64,
     /// Rust-only: the lookups of compile inputs recorded for a snapshot (see `snapshot`).
     snapshot_lookups: Option<Box<Mutex<snapshot::LookupLog>>>,
+    /// Rust-only (performance divergence): whether a type or property restored for the bundled
+    /// externs changed before they resolve (see `resolution`).
+    extern_watch: resolution::ExternWatch,
     i_object_index_template_key: Option<TypeId>,
     i_object_element_template_key: Option<TypeId>,
     iterable_value_template: Option<TypeId>,
@@ -1101,6 +1105,10 @@ impl JSTypeRegistry {
         crate::js_type::object_data_mut(id, self)
     }
     #[inline]
+    pub(crate) fn object_data_mut_memo(&mut self, id: TypeId) -> &mut ObjectTypeData {
+        crate::js_type::object_data_mut_memo(id, self)
+    }
+    #[inline]
     pub(crate) fn prototype_data(
         &self,
         id: TypeId,
@@ -1199,6 +1207,7 @@ impl JSTypeRegistry {
             prototype_mutation_epoch: 0,
             property_mutation_epoch: 0,
             snapshot_lookups: None,
+            extern_watch: resolution::ExternWatch::default(),
             i_object_index_template_key: None,
             i_object_element_template_key: None,
             iterable_value_template: None,
@@ -1243,6 +1252,15 @@ impl JSTypeRegistry {
     }
     #[inline]
     pub(crate) fn data_mut(&mut self, id: TypeId) -> &mut JSTypeData {
+        if id.0 < self.extern_watch.types {
+            self.note_watched_type(id);
+        }
+        &mut self.types[id.0 as usize]
+    }
+    /// Rust-only (performance divergence): `data_mut` to change a memo that resolving the
+    /// externs does not depend on (see `resolution`).
+    #[inline]
+    pub(crate) fn data_mut_memo(&mut self, id: TypeId) -> &mut JSTypeData {
         &mut self.types[id.0 as usize]
     }
     #[inline]
@@ -1272,6 +1290,9 @@ impl JSTypeRegistry {
         &self.properties[id.0 as usize]
     }
     pub(crate) fn property_mut(&mut self, id: PropertyId) -> &mut PropertyData {
+        if id.0 < self.extern_watch.properties {
+            self.note_watched_property(id);
+        }
         &mut self.properties[id.0 as usize]
     }
     pub(crate) fn alloc_property(&mut self, data: PropertyData) -> PropertyId {
@@ -1605,8 +1626,15 @@ impl JSTypeRegistry {
         }
         let declaration_scope = self.get_lookup_scope(ast, scope, name);
         if let Some(type_) = self.get_type_for_scope_internal(ast, declaration_scope, name) {
+            self.note_lookup(|log| {
+                let root = self.get_root_node_for_scope(ast, declaration_scope);
+                log.types.registered.insert((root, name.clone()), type_);
+            });
             return Some(type_);
         }
+        self.note_lookup(|log| {
+            log.types.through_vars.insert(name.clone());
+        });
         self.resolve_via_components(ast, declaration_scope.or(scope), name)
     }
     // port: JSTypeRegistry#resolveViaComponents

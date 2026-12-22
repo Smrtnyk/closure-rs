@@ -322,6 +322,9 @@ fn resolve_typeof(
         .reference
         .substring_from("typeof ".len());
     let scope = named_data(id, reg).resolution_scope.clone().unwrap();
+    reg.note_lookup(|log| {
+        log.types.type_of.insert(scope_name.clone());
+    });
     let type_ = scope.lookup_qualified_name(reg, ast, &QualifiedName::of(scope_name.clone()));
     if type_.is_none() || type_.unwrap().is_unknown_type(reg, ast) {
         if reg.is_forward_declared_type(scope_name) {

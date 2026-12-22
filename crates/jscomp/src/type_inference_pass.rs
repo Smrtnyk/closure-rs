@@ -42,7 +42,9 @@ use crate::{
     typed_scope::TypedScope,
     typed_scope_creator::TypedScopeCreator,
 };
-use closure_jstype::{JSTypeNative, TypeId, prelude::JSType};
+use closure_jstype::{
+    JSTypeNative, TypeId, js_type_registry::resolution::EXTERN_SCOPES, prelude::JSType,
+};
 use closure_rhino::fast_hash::IndexMap;
 use closure_rhino::{
     check_state,
@@ -134,7 +136,7 @@ impl TypeInferencePass {
         // In this code, we need to build the symbol table for the inner scope in
         // order to propagate the type of ns.method in the outer scope.
         {
-            let mut closer = compiler
+            let closer = compiler
                 .get_type_registry()
                 .get_resolver()
                 .open_for_definition();
@@ -166,8 +168,7 @@ impl TypeInferencePass {
                 .borrow()
                 .resolve_weak_imports_pre_resolution(compiler);
             // try-with-resources: the closer closes when the block ends.
-            let (reg, ast) = compiler.get_type_registry_and_ast();
-            closer.close(reg, ast);
+            crate::typed_scope_creator::close_type_resolver(compiler, closer, top_scope);
         }
         self.scope_creator.borrow_mut().finish_and_freeze(compiler);
 
@@ -554,6 +555,10 @@ impl Callback for FirstScopeBuildingCallback<'_> {
         else {
             return true;
         };
+        // Rust-only: these scopes may give the extern types properties, the same in every compile.
+        t.get_compiler()
+            .get_type_registry()
+            .resolution_watch_deferred(Some(EXTERN_SCOPES));
         let mut child = script.get_first_child(t);
         for &record in facts.declarations {
             let statement = child.expect("recorded extern statement");
@@ -579,6 +584,9 @@ impl Callback for FirstScopeBuildingCallback<'_> {
             }
         }
         debug_assert_eq!(child, suffix);
+        t.get_compiler()
+            .get_type_registry()
+            .resolution_watch_deferred(None);
         t.traverse_script_suffix(script, parent, suffix, self);
         false
     }

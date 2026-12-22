@@ -385,7 +385,18 @@ pub(crate) fn object_data_mut(
     t: TypeId,
     reg: &mut JSTypeRegistry,
 ) -> &mut crate::object_type::ObjectTypeData {
-    match &mut reg.data_mut(t).kind {
+    object_data_of_mut(&mut reg.data_mut(t).kind)
+}
+/// Rust-only (performance divergence): `object_data_mut` to change a memo (see
+/// `JSTypeRegistry::data_mut_memo`).
+pub(crate) fn object_data_mut_memo(
+    t: TypeId,
+    reg: &mut JSTypeRegistry,
+) -> &mut crate::object_type::ObjectTypeData {
+    object_data_of_mut(&mut reg.data_mut_memo(t).kind)
+}
+pub(crate) fn object_data_of_mut(kind: &mut JSTypeKind) -> &mut crate::object_type::ObjectTypeData {
+    match kind {
         JSTypeKind::Enum(d) => &mut d.prototype.object,
         JSTypeKind::EnumElement(d) => &mut d.object,
         JSTypeKind::Function(d) => &mut d.prototype.object,
