@@ -31,8 +31,9 @@
 //!   the global `this`, which no statement of the externs reads, and to instances of nominal
 //!   classes, with names that none looks up (`extern_inference_additions`);
 //! * every var of the externs is still declared and has the recorded type;
-//! * the program declares no global name that a statement of the externs looks up and the externs
-//!   do not declare.
+//! * the program declares no var with a qualified name that a statement of the externs looks up. A
+//!   statement without JSDoc (`opera.postError;`) declares its name only after the program had the
+//!   chance to.
 //!
 //! `CLOSURE_RS_EXTERN_INFERENCE=off` infers as Java does; `=verify` does so and compares what
 //! changed with the data. The section is made and checked with the rest of the data.
@@ -348,12 +349,16 @@ fn check<'d>(
         .filter(|(_, node)| node.is_none_or(|node| segment.layout.node_ref(node).is_none()))
         .map(|(name, _)| name_hash(name))
         .collect();
-    // The program's vars were made after those of the externs.
-    let mut names: Vec<u32> = arena.scopes[segment.global.index()]
-        .abstract_scope
-        .vars
+    let vars = &arena.scopes[segment.global.index()].abstract_scope.vars;
+    // The program's vars were made after those of the externs, and so were the vars of the externs'
+    // own deferred declarations.
+    let in_externs = |var: TypedVar| {
+        let node = arena.vars[var.index()].abstract_var.name_node;
+        node.is_some_and(|node| segment.layout.node_ref(node).is_some())
+    };
+    let mut names: Vec<u32> = vars
         .iter()
-        .filter(|(_, var)| var.index() >= segment.vars)
+        .filter(|&(_, &var)| var.index() >= segment.vars && !in_externs(var))
         .map(|(name, _)| name_hash(name))
         .collect();
     let mut r = Reader::new(parts.names);
@@ -583,8 +588,8 @@ pub(crate) fn keep_test_state(compiler: &mut AbstractCompiler, root: NodeId) {
 }
 
 /// The hashes of the names the statements of the externs look up: those of properties (and of all
-/// properties of the externs, which `addMissingInterfaceProperties` looks up), and the names
-/// (qualified ones too) that no var of the externs has.
+/// properties of the externs, which `addMissingInterfaceProperties` looks up), and the qualified
+/// names. The names without a dot have vars of the externs.
 fn names_looked_up(
     compiler: &AbstractCompiler,
     segment: &Segment,
@@ -631,11 +636,7 @@ fn names_looked_up(
                 }
                 Token::GETPROP => {
                     properties.push(name_hash(n.get_string_ref(compiler)));
-                    if let Some(name) = n.get_qualified_name(compiler)
-                        && vars.get(&name).is_none()
-                    {
-                        names.push(name_hash(&name));
-                    }
+                    names.extend(n.get_qualified_name(compiler).as_ref().map(name_hash));
                 }
                 // Properties named by a symbol: the program gave no type one.
                 Token::GETELEM

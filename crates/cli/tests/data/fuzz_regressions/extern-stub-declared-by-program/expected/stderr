@@ -1,0 +1,9 @@
+a.js:1:17: WARNING - [JSC_UNSUPPORTED_BOUNDED_GENERIC_TYPES] Bounded generic semantics are currently still in development
+  1| /** @constructor @template {string} T */ function B(){}
+                      ^
+
+externs.zip//deprecated.js:24:6: WARNING - [JSC_BOUNDED_GENERIC_TYPE_ERROR] Bounded generic type error. number assigned to template type T is not a subtype of bound string
+  24| opera.postError;
+            ^^^^^^^^^
+
+0 error(s), 2 warning(s), 75.0% typed

@@ -3770,6 +3770,27 @@ mod tests {
                 "alert(document.querySelector);",
                 "not applicable: ",
             ),
+            // The extern statement declares the name only when nobody did before.
+            (
+                "",
+                "/** @type {number} */ opera.postError;",
+                "not applicable: the program declares a name the externs look up",
+            ),
+            (
+                "/** @enum {number} */ opera.postError = {A: 1};",
+                "alert(opera.postError);",
+                "not applicable: the program declares a name the externs look up",
+            ),
+            (
+                "",
+                "/** @suppress {duplicate} */ var opera = {postError: 1}; alert(opera);",
+                "not applicable: the program declares a name the externs look up",
+            ),
+            (
+                "",
+                "opera.postError = 1; alert(opera.postError);",
+                "applied",
+            ),
             (
                 "/** @type {number} */ Element.prototype.onlane;",
                 "/** @type {string} */ window.location.lane = ''; alert(window.location.lane);",

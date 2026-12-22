@@ -1,0 +1,1 @@
+opera.postError=new function(){};
