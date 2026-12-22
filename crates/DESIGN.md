@@ -1383,6 +1383,12 @@ named by crate and file: `jstype/property_map.rs` is `crates/jstype/src/property
   sections of the compiler, the source map writer and the runner. It is one if `/proc/self/limits`
   limits the address space or the data size: the stacks of helper threads count there although they
   are hardly used, and the compilation would run out of memory.
+- `jscomp/rename_vars.rs`, `rename_properties.rs`, `normalize.rs`, `denormalize.rs`,
+  `coalesce_variable_names.rs`, `make_declared_names_unique.rs` (`ContextualRenameInverter`): a
+  change scope in which these passes change several nodes is recorded as changed once, so the change
+  stamp counts fewer steps than in Java. Its value is seen only as the `change_time` of nodes that
+  `--print_tree` and `--print_tree_json` print: with these flags the passes work as in Java
+  (`ChangeTracker::set_change_times_are_shown`).
 - `cli/abstract_command_line_runner.rs` (`output_name_maps`, `open_together`): the two renaming
   reports are written at the same time, after both files were opened in Java's order, if they are
   two regular files (or new ones); else one after another, as in Java, which writes no property map

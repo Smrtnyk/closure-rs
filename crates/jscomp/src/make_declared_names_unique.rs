@@ -1119,7 +1119,9 @@ impl CompilerPass for ContextualRenameInverter {
     // port: MakeDeclaredNamesUnique.ContextualRenameInverter#process
     fn process(&mut self, compiler: &mut AbstractCompiler, _externs: NodeId, js: NodeId) {
         let par_mode = *INVERT_RENAME_PARALLEL;
-        if par_mode == InvertRenameParallelMode::Off {
+        if par_mode == InvertRenameParallelMode::Off
+            || compiler.get_change_tracker_ref().change_times_are_shown()
+        {
             NodeTraversal::traverse(compiler, js, self);
             return;
         }

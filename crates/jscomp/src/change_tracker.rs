@@ -39,6 +39,8 @@ pub struct ChangeTracker {
     /// (`ReferenceCollector`'s `ExternsReferenceSummary`) is known to be still valid.
     externs_root: Option<NodeId>,
     externs_changes: u64,
+    /// See `set_change_times_are_shown`.
+    change_times_are_shown: bool,
 }
 
 impl ChangeTracker {
@@ -50,12 +52,24 @@ impl ChangeTracker {
             code_change_handlers: Vec::new(),
             externs_root: None,
             externs_changes: 0,
+            change_times_are_shown: false,
         }
     }
 
     /// Rust-only: the root whose changes `get_externs_change_count` counts.
     pub fn set_externs_root(&mut self, externs_root: NodeId) {
         self.externs_root = Some(externs_root);
+    }
+
+    /// Rust-only (performance divergence): some passes record one change for all they do in a change
+    /// scope, where Java records each. `shown` makes them do as Java, because the `change_time` of
+    /// nodes is printed (`--print_tree`).
+    pub fn set_change_times_are_shown(&mut self, shown: bool) {
+        self.change_times_are_shown = shown;
+    }
+
+    pub(crate) fn change_times_are_shown(&self) -> bool {
+        self.change_times_are_shown
     }
 
     /// Rust-only: how many changes were recorded to change scopes inside the externs root.

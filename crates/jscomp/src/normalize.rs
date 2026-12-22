@@ -219,7 +219,12 @@ impl Normalize {
 impl CompilerPass for Normalize {
     // port: Normalize#process
     fn process(&mut self, compiler: &mut AbstractCompiler, externs: NodeId, root: NodeId) {
-        let pass1_mode = *NORMALIZE_PASS1_FAST;
+        let as_in_java = compiler.get_change_tracker_ref().change_times_are_shown();
+        let pass1_mode = if as_in_java {
+            Pass1FastMode::Off
+        } else {
+            *NORMALIZE_PASS1_FAST
+        };
         let global_root = root.get_parent(compiler);
         if pass1_mode != Pass1FastMode::Off
             && !self.assert_on_change
@@ -253,7 +258,11 @@ impl CompilerPass for Normalize {
             compiler.start_scope_handout_round();
         }
 
-        let pass2_mode = *NORMALIZE_PASS2_PARALLEL;
+        let pass2_mode = if as_in_java {
+            Pass2ParallelMode::Off
+        } else {
+            *NORMALIZE_PASS2_PARALLEL
+        };
         if pass2_mode != Pass2ParallelMode::Off
             && !self.assert_on_change
             && let Some(global_root) = global_root

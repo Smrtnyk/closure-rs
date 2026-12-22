@@ -3658,6 +3658,14 @@ impl CommandLineRunner {
             .as_mut()
             .unwrap()
             .set_sources_stay_unchanged(unchanged);
+        self.base
+            .compiler
+            .as_mut()
+            .unwrap()
+            .get_change_tracker()
+            .set_change_times_are_shown(
+                self.base.config.print_tree || self.base.config.print_tree_json,
+            );
         let mut chunks = None;
         if !specs.is_empty() {
             if !self.base.is_in_test_mode()

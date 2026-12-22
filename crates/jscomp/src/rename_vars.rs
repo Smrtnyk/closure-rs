@@ -487,12 +487,13 @@ impl RenameVars {
         // Rust-only (performance divergence): deduplicate change-scope reports across renamed
         // nodes using pre-captured enclosing change scopes so each changed scope updates
         // `change_timeline` once instead of walking parent/externs chains on every renamed node.
+        let report_each = compiler.get_change_tracker_ref().change_times_are_shown();
         let mut last_cs: Option<NodeId> = None;
         let mut reported_cs: LookupSet<NodeId> = LookupSet::default();
         let mut report_cs = |compiler: &mut AbstractCompiler, cs: NodeId| {
-            if last_cs != Some(cs) {
+            if last_cs != Some(cs) || report_each {
                 last_cs = Some(cs);
-                if reported_cs.insert(cs) {
+                if reported_cs.insert(cs) || report_each {
                     compiler.report_change_to_change_scope(cs);
                 }
             }

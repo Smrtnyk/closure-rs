@@ -491,6 +491,7 @@ impl RenameProperties {
         // Rust-only (performance divergence): deduplicate change-scope reports via pre-captured
         // enclosing change scopes instead of walking parent/externs chains on every renamed node.
         let has_filtered = !self.filtered_out_names.is_empty();
+        let report_each = compiler.get_change_tracker_ref().change_times_are_shown();
         let mut last_cs: Option<NodeId> = None;
         let mut reported_cs: LookupSet<NodeId> = LookupSet::default();
         for &(n, prop_idx, change_scope) in &self.string_nodes_to_rename {
@@ -505,9 +506,9 @@ impl RenameProperties {
                 n.set_string(compiler, new_name.clone());
                 if changed {
                     if let Some(cs) = change_scope {
-                        if last_cs != Some(cs) {
+                        if last_cs != Some(cs) || report_each {
                             last_cs = Some(cs);
-                            if reported_cs.insert(cs) {
+                            if reported_cs.insert(cs) || report_each {
                                 compiler.report_change_to_change_scope(cs);
                             }
                         }
