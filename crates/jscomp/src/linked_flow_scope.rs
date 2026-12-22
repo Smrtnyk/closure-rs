@@ -1223,12 +1223,6 @@ impl LinkedFlowScope {
 
         let declared_type = v.and_then(|v| v.get_type(compiler));
         if let Some(v) = v {
-            if known_overlay_scope.is_none() {
-                let s = v.get_scope(compiler);
-                if !s.is_global(compiler) {
-                    known_overlay_scope = Some(s);
-                }
-            }
             if !v.is_type_inferred(compiler) {
                 // Use the inferred type over the declared type only if the
                 // inferred type is a strict subtype of the declared type.
@@ -1252,6 +1246,9 @@ impl LinkedFlowScope {
                 }
             }
         }
+        // The overlay belongs to the scope of the name's root, not to the scope of `v`: for
+        // `function(n) { var n = {b: 1}; }` the parameter is in the function's scope and `n.b` in
+        // its body's (and `getSlot` looks for the overlay in the scope of `v`, as in Java).
         let overlay_scope =
             known_overlay_scope.unwrap_or_else(|| self.get_scope_for_name(compiler, symbol));
         self.infer_slot_type_in_owned(overlay_scope, symbol, Some(inferred_type))
