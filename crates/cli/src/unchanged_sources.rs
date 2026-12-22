@@ -24,13 +24,25 @@ use std::{fs, path::Path, sync::Arc};
 /// Whether each of `sources` gives the same text however often it is read, as long as this run
 /// writes no other files than `outputs` and its standard streams: all are regular files, or in
 /// memory, and none of them is written, whatever name it has as an output. Empty names stand for no
-/// output. False if in doubt.
-pub(crate) fn stay_unchanged(sources: &[Arc<SourceFile>], outputs: &[String]) -> bool {
+/// output; `code_to_stdout` tells whether the standard output gets the code. The program that reads
+/// an output from a pipe may write a source before the maps are written, so no output may be one.
+/// False if in doubt.
+pub(crate) fn stay_unchanged(
+    sources: &[Arc<SourceFile>],
+    outputs: &[String],
+    code_to_stdout: bool,
+) -> bool {
+    if sources.iter().all(|source| source.file_read().is_none()) {
+        return true;
+    }
     let mut written = Vec::new();
     for output in outputs.iter().filter(|output| !output.is_empty()) {
         let path = Path::new(output);
-        if let Some(identity) = identity(path) {
-            written.push(identity);
+        if let Ok(metadata) = fs::metadata(path) {
+            if !metadata.is_file() && output != "/dev/null" {
+                return false;
+            }
+            written.push(of_metadata(&metadata));
         } else if path
             .components()
             .any(|c| c == std::path::Component::ParentDir)
@@ -40,10 +52,13 @@ pub(crate) fn stay_unchanged(sources: &[Arc<SourceFile>], outputs: &[String]) ->
         }
         // Any other file that is not there yet is no source.
     }
-    let Some(streams) = standard_streams() else {
+    let Some([out, err]) = standard_streams() else {
         return false;
     };
-    written.extend(streams);
+    if code_to_stdout && !out.as_ref().is_some_and(fs::Metadata::is_file) {
+        return false;
+    }
+    written.extend([out, err].iter().flatten().map(of_metadata));
     sources.iter().all(|source| {
         source.can_be_read_again()
             && source.file_read().is_none_or(|path| {
@@ -84,8 +99,29 @@ fn of_metadata(metadata: &fs::Metadata) -> Identity {
     )
 }
 
-/// The files behind the standard output and error streams, `None` if they cannot be known.
-fn standard_streams() -> Option<Vec<Identity>> {
+/// Whether `path` leads to a regular file, or to none yet: opening it does not wait for a program
+/// at the other end, as that of a named pipe does.
+pub(crate) fn is_regular_or_new(path: &str) -> bool {
+    fs::metadata(path).map_or(true, |metadata| metadata.is_file())
+}
+
+/// Whether no two of the open `files` are the same one, which links can make of different names.
+#[cfg(unix)]
+pub(crate) fn are_distinct<'a>(files: impl Iterator<Item = &'a fs::File>) -> bool {
+    let mut seen = closure_rhino::fast_hash::LookupSet::default();
+    files
+        .map(fs::File::metadata)
+        .all(|metadata| metadata.is_ok_and(|metadata| seen.insert(of_metadata(&metadata))))
+}
+/// Files have no number that is known here.
+#[cfg(not(unix))]
+pub(crate) fn are_distinct<'a>(_: impl Iterator<Item = &'a fs::File>) -> bool {
+    true
+}
+
+/// What is behind the standard output and error streams, `None` if it cannot be known. A stream
+/// without metadata is no file (a console).
+fn standard_streams() -> Option<[Option<fs::Metadata>; 2]> {
     let (out, err) = (std::io::stdout(), std::io::stderr());
     #[cfg(unix)]
     let streams = {
@@ -103,9 +139,7 @@ fn standard_streams() -> Option<Vec<Identity>> {
             err.as_handle().try_clone_to_owned().ok()?,
         ]
     };
-    // A stream without metadata is no file (a console).
-    let metadata = streams.map(|stream| fs::File::from(stream).metadata().ok());
-    Some(metadata.iter().flatten().map(of_metadata).collect())
+    Some(streams.map(|stream| fs::File::from(stream).metadata().ok()))
 }
 
 #[cfg(test)]
@@ -126,9 +160,9 @@ mod tests {
             .into();
         let spares = |outputs: &[&str]| {
             let outputs: Vec<String> = outputs.iter().map(|name| path(name)).collect();
-            stay_unchanged(&sources, &outputs)
+            stay_unchanged(&sources, &outputs, false)
         };
-        assert!(stay_unchanged(&sources, &[String::new()]));
+        assert!(stay_unchanged(&sources, &[String::new()], false));
         assert!(spares(&["out.js", "out.js.map", "new/out.js"]));
         #[cfg(unix)]
         assert!(spares(&["other.js"]));
@@ -144,8 +178,8 @@ mod tests {
             assert!(!spares(&["dir/b.js"]));
             assert!(spares(&["dir/out.js"]));
             let linked = [Arc::new(SourceFile::from_file(&path("link.js")))];
-            assert!(!stay_unchanged(&linked, &[path("a.js")]));
-            assert!(stay_unchanged(&linked, &[path("b.js")]));
+            assert!(!stay_unchanged(&linked, &[path("a.js")], false));
+            assert!(stay_unchanged(&linked, &[path("b.js")], false));
         }
         fs::hard_link(path("b.js"), path("hard.js")).unwrap();
         assert!(!spares(&["hard.js"]));
@@ -157,11 +191,41 @@ mod tests {
         let in_memory = Arc::new(SourceFile::from_code("a.js", "var a;"));
         assert!(stay_unchanged(
             std::slice::from_ref(&in_memory),
-            &["a.js".into()]
+            &["a.js".into()],
+            false
         ));
         for name in ["/dev/stdin", "/dev/null", "no-such-file.js"] {
             let sources = [in_memory.clone(), Arc::new(SourceFile::from_file(name))];
-            assert!(!stay_unchanged(&sources, &[]), "{name}");
+            assert!(!stay_unchanged(&sources, &[], false), "{name}");
         }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn an_output_with_a_program_at_the_other_end_may_change_a_source() {
+        let this_file = [Arc::new(SourceFile::from_file(
+            &std::env::current_exe().unwrap().to_string_lossy(),
+        ))];
+        let (_reader, writer) = std::io::pipe().unwrap();
+        let pipe = format!("/proc/self/fd/{}", std::os::fd::AsRawFd::as_raw_fd(&writer));
+        if Path::new(&pipe).exists() {
+            assert!(!stay_unchanged(&this_file, &[pipe.clone()], false));
+            assert!(!is_regular_or_new(&pipe));
+        }
+        assert!(stay_unchanged(&this_file, &["/dev/null".into()], false));
+        assert!(is_regular_or_new("no-such-file.js"));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn two_names_of_one_file_are_not_distinct() {
+        let dir = std::env::temp_dir().join(format!("closure-rs-distinct-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        std::os::unix::fs::symlink(dir.join("a"), dir.join("link")).unwrap();
+        let [a, b, link] = ["a", "b", "link"].map(|name| fs::File::create(dir.join(name)).unwrap());
+        assert!(are_distinct([&a, &b].into_iter()));
+        assert!(!are_distinct([&a, &b, &link].into_iter()));
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

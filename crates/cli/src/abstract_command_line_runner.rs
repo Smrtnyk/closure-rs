@@ -1854,7 +1854,8 @@ impl<A, B> AbstractCommandLineRunner<A, B> {
             outputs.push(code);
             outputs.extend(map);
         }
-        crate::unchanged_sources::stay_unchanged(sources, &outputs)
+        let code_to_stdout = specs.is_empty() && outputs[1].is_empty();
+        crate::unchanged_sources::stay_unchanged(sources, &outputs, code_to_stdout)
     }
     // port: AbstractCommandLineRunner#openExternExportsStream
     pub fn open_extern_exports_stream(
@@ -2846,7 +2847,9 @@ impl AbstractCommandLineRunner<closure_jscomp::compiler::Compiler, CompilerOptio
         // Rust-only (performance divergence): when writing >= 2 prepared chunks with per-chunk
         // source maps to distinct files, open all files in exact sequential chunk order first (so
         // any flag/path/create error fires identically to Java), then write `.js` and `.js.map`
-        // payloads concurrently across chunks.
+        // payloads concurrently across chunks. Not with named pipes, where opening one waits for a
+        // reader that may still wait for the end of the chunk before, nor with links to one file,
+        // of which Java leaves the chunk it wrote last.
         let can_parallel_write = !self.is_output_in_json()
             && !self.is_in_test_mode()
             && Self::should_generate_map_per_chunk(options)
@@ -2876,34 +2879,53 @@ impl AbstractCommandLineRunner<closure_jscomp::compiler::Compiler, CompilerOptio
                 let wrapper = self.chunk_wrapper(chunk, &filename);
                 specs.push((map_path, filename, wrapper));
             }
-            if paths_distinct && specs.len() == active_chunks.len() {
-                let prepared_vec = prepared.take().unwrap();
-                let mut open_tasks = Vec::with_capacity(specs.len());
-                for ((map_path, filename, wrapper), mut prepared_chunk) in
-                    specs.into_iter().zip(prepared_vec)
-                {
-                    let map_file = std::fs::File::create(&map_path).map_err(|error| {
+            let mut files = Vec::with_capacity(specs.len());
+            if paths_distinct
+                && specs.len() == active_chunks.len()
+                && specs.iter().all(|(map_path, filename, _)| {
+                    crate::unchanged_sources::is_regular_or_new(map_path)
+                        && crate::unchanged_sources::is_regular_or_new(filename)
+                })
+            {
+                for (map_path, filename, _) in &specs {
+                    let map_file = std::fs::File::create(map_path).map_err(|error| {
                         RunnerException::from(std::io::Error::other(
-                            crate::java_io::file_not_found(error, &map_path, true, true)
+                            crate::java_io::file_not_found(error, map_path, true, true)
                                 .at(crate::java_frames::ABSTRACT_COMMAND_LINE_RUNNER_OUTPUT_STREAM)
                                 .at(
                                     crate::java_frames::ABSTRACT_COMMAND_LINE_RUNNER_OUTPUT_WRITER2,
                                 ),
                         ))
                     })?;
-                    Self::maybe_create_dirs_for_path(&filename);
-                    let js_file = std::fs::File::create(&filename).map_err(|error| {
+                    Self::maybe_create_dirs_for_path(filename);
+                    let js_file = std::fs::File::create(filename).map_err(|error| {
                         RunnerException::from(std::io::Error::other(
-                            crate::java_io::file_not_found(error, &filename, true, true)
+                            crate::java_io::file_not_found(error, filename, true, true)
                                 .at(crate::java_frames::ABSTRACT_COMMAND_LINE_RUNNER_OUTPUT_STREAM)
                                 .at(
                                     crate::java_frames::ABSTRACT_COMMAND_LINE_RUNNER_LEGACY_OUTPUT_WRITER,
                                 ),
                         ))
                     })?;
-                    let code = prepared_chunk.take_ready_code_bytes_or_js();
-                    open_tasks.push((js_file, map_file, wrapper, code, prepared_chunk));
+                    files.push((map_file, js_file));
                 }
+            }
+            if !files.is_empty()
+                && crate::unchanged_sources::are_distinct(
+                    files
+                        .iter()
+                        .flat_map(|(map_file, js_file)| [map_file, js_file]),
+                )
+            {
+                let open_tasks: Vec<_> = specs
+                    .into_iter()
+                    .zip(files)
+                    .zip(prepared.take().unwrap())
+                    .map(|(((_, _, wrapper), (map_file, js_file)), mut chunk)| {
+                        let code = chunk.take_ready_code_bytes_or_js();
+                        (js_file, map_file, wrapper, code, chunk)
+                    })
+                    .collect();
                 let legacy_charset = self.legacy_output_charset.unwrap_or(Charset::UTF_8);
                 let map_charset = self.output_charset2.unwrap_or(Charset::UTF_8);
                 let include_trailing_newline = self.config.include_trailing_newline;
