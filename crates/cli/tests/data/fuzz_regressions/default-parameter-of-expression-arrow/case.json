@@ -1,0 +1,11 @@
+{
+ "argv": [
+  "--js",
+  "a.js",
+  "--js_output_file",
+  "out/out.js"
+ ],
+ "origin": "review of the performance work of 20261216.1.0: an arrow function without a block looks its default values up in the variables of the function block that ended before it, which need not have a parameter with a default value (wrong in earlier releases)",
+ "exit_code": 2,
+ "outputs": []
+}

@@ -1,0 +1,9 @@
+a.js:4:13: ERROR - [JSC_REFERENCE_BEFORE_DECLARE_ERROR] Illegal variable reference before declaration: bb
+  4| var g = (a = bb) => a;
+                  ^^
+
+a.js:6:13: ERROR - [JSC_REFERENCE_BEFORE_DECLARE_ERROR] Illegal variable reference before declaration: dd
+  6| var i = (a = dd) => a;
+                  ^^
+
+2 error(s), 0 warning(s)

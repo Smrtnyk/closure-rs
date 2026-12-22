@@ -2046,8 +2046,12 @@ impl<B: Behavior> CollectorCallback<'_, B> {
                 &mut pushed_block,
             );
         }
-        self.behavior
-            .replay_vrc_leaf(t.get_compiler(), &leaf.diags, &leaf.infer_consts_decisions);
+        self.behavior.replay_vrc_leaf(
+            t.get_compiler(),
+            body,
+            &leaf.diags,
+            &leaf.infer_consts_decisions,
+        );
         if pushed_block {
             self.pop_last_block(t, fn_node);
         }
@@ -4597,10 +4601,11 @@ pub trait Behavior {
     }
 
     /// Rust-only (performance divergence): replays diagnostics and `InferConstsHandoff` decisions
-    /// from a precomputed `VariableReferenceCheck` leaf function.
+    /// from a precomputed `VariableReferenceCheck` leaf function with the block `body`.
     fn replay_vrc_leaf(
         &mut self,
         _compiler: &mut AbstractCompiler,
+        _body: NodeId,
         _diags: &[VrcLeafDiag],
         _infer_consts_decisions: &[(NodeId, bool, bool)],
     ) {
@@ -4847,10 +4852,11 @@ impl<T: Behavior + ?Sized> Behavior for &mut T {
     fn replay_vrc_leaf(
         &mut self,
         compiler: &mut AbstractCompiler,
+        body: NodeId,
         diags: &[VrcLeafDiag],
         infer_consts_decisions: &[(NodeId, bool, bool)],
     ) {
-        (**self).replay_vrc_leaf(compiler, diags, infer_consts_decisions);
+        (**self).replay_vrc_leaf(compiler, body, diags, infer_consts_decisions);
     }
     fn vrc_verify_handoff_count(&self) -> usize {
         (**self).vrc_verify_handoff_count()

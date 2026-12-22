@@ -2831,6 +2831,23 @@ fn compute_vrc_fn(
         if refs.is_empty() {
             return Some(());
         }
+        // Java reports each other reference in the head of a `for`-`in` or `for`-`of` too, which is
+        // left to the ordinary path.
+        if decl_scope_root != body && NodeUtil::is_enhanced_for(ast, decl_scope_root) {
+            let in_head = |mut n: NodeId| {
+                while let Some(parent) = n.get_parent(ast)
+                    && parent != decl_scope_root
+                {
+                    n = parent;
+                }
+                Some(n) != decl_scope_root.get_last_child(ast)
+            };
+            if refs.iter().any(|&(n, _, from_nested_fn)| {
+                (from_nested_fn || !Reference::is_declaration_node(ast, n)) && in_head(n)
+            }) {
+                return None;
+            }
+        }
         blocks_with_decl.clear();
         let name_ref = decl_node.get_string_ref(ast);
         let mut name_str: Option<String> = None;

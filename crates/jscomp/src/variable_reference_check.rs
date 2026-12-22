@@ -502,11 +502,59 @@ impl CompilerPass for VariableReferenceCheck {
     }
 }
 
+/// Rust-only: the function block whose variables are Java's `varsInFunctionBody`.
+#[derive(Clone, Copy)]
+enum FunctionBlock {
+    Scope(ScopeId),
+    /// The block of a function that `replay_vrc_leaf` checked without a scope. None of its
+    /// variables has the name of a parameter.
+    Leaf(NodeId),
+}
+
+impl FunctionBlock {
+    fn declares(self, compiler: &AbstractCompiler, name: &JsString) -> bool {
+        match self {
+            Self::Scope(scope) => scope.has_own_slot(compiler, name),
+            Self::Leaf(block) => block
+                .children(&compiler.ast)
+                .any(|n| Self::declares_in_block(&compiler.ast, n, true, name)),
+        }
+    }
+
+    /// Whether the statement `n` declares `name` in the block of its function; `in_block` when it
+    /// is a child of that block.
+    fn declares_in_block(ast: &Ast, n: NodeId, in_block: bool, name: &JsString) -> bool {
+        match n.get_token(ast) {
+            Token::FUNCTION | Token::CLASS => {
+                in_block && n.get_first_child(ast).unwrap().is_name(ast) && {
+                    n.get_first_child(ast).unwrap().get_string_ref(ast) == name
+                }
+            }
+            Token::VAR | Token::LET | Token::CONST => {
+                let mut found = false;
+                if in_block || n.is_var(ast) {
+                    NodeUtil::visit_lhs_nodes_in_node_readonly(ast, n, &mut |lhs| {
+                        found |= lhs.is_name(ast) && lhs.get_string_ref(ast) == name;
+                    });
+                }
+                found
+            }
+            _ => n
+                .children(ast)
+                .any(|child| Self::declares_in_block(ast, child, false, name)),
+        }
+    }
+}
+
 /// Behavior that checks variables for redeclaration or early references just after they go out
 /// of scope.
 struct ReferenceCheckingBehavior<'a> {
     outer: &'a mut VariableReferenceCheck,
-    vars_in_function_body: IndexSet<JsString>,
+    /// Rust-only (performance divergence): what `varsInFunctionBody` has the names of. Java fills
+    /// that set at the end of every function block; few functions have a parameter with a default
+    /// value that is looked up in it. For a function without a block of its own, an arrow function
+    /// with an expression, these are the names of the function that ended before it.
+    last_function_block: Option<FunctionBlock>,
     /// Rust-only (performance divergence): the bundled extern scripts whose original statements
     /// the collector left out (`ReferenceCollector::skip_bundled_extern_prefixes`). Java checks a
     /// global var they declare with their references first: those are references from the
@@ -532,7 +580,7 @@ impl<'a> ReferenceCheckingBehavior<'a> {
     fn new(outer: &'a mut VariableReferenceCheck) -> Self {
         Self {
             outer,
-            vars_in_function_body: IndexSet::<_>::default(),
+            last_function_block: None,
             bundled_scripts: IndexSet::default(),
             bundled_extern_var_cache: LookupMap::default(),
             handoff: None,
@@ -558,7 +606,9 @@ impl<'a> ReferenceCheckingBehavior<'a> {
                 .and_then(|n| NodeUtil::get_enclosing_script(compiler, n))
                 .is_some_and(|script| self.bundled_scripts.contains(&script))
             && !var.is_const(compiler)
-            && !var.is_let(compiler);
+            && !var.is_let(compiler)
+            // A `var arguments` in an arrow function counts as a declaration of the extern.
+            && var.get_name(compiler) != "arguments";
         self.bundled_extern_var_cache.insert(var, skippable);
         skippable
     }
@@ -568,7 +618,7 @@ impl<'a> ReferenceCheckingBehavior<'a> {
         compiler: &mut AbstractCompiler,
         param: VarId,
         scope: ScopeId,
-        vars_in_function_body: &IndexSet<JsString>,
+        last_function_block: Option<FunctionBlock>,
     ) {
         let default_value = param
             .get_parent_node(compiler)
@@ -592,7 +642,8 @@ impl<'a> ReferenceCheckingBehavior<'a> {
                         return;
                     }
                     let ref_name = n.get_string(t);
-                    if vars_in_function_body.contains(&ref_name)
+                    if last_function_block
+                        .is_some_and(|block| block.declares(t.get_compiler(), &ref_name))
                         && !scope.has_slot(t.get_compiler(), ref_name.clone())
                     {
                         let compiler = t.get_compiler();
@@ -688,6 +739,18 @@ impl<'a> ReferenceCheckingBehavior<'a> {
         let mut has_errors = false;
         let mut is_read = false;
         let mut unused_assignment: Option<&Reference> = None;
+
+        if declared_in_skipped_script
+            && references.iter().any(|r| r.is_declaration(compiler))
+            && let Some(mut block) = references[0].get_basic_block()
+        {
+            // `var arguments` in an arrow function, the one declaration the collector does not
+            // look for: it declares again what the externs declare in the outermost block.
+            while let Some(parent) = block.get_parent() {
+                block = parent;
+            }
+            self.outer.add_block_with_declaration(block);
+        }
 
         let hoisted_fn = self.outer.look_for_hoisted_function(compiler, references);
         if hoisted_fn.is_some() {
@@ -842,6 +905,7 @@ impl Behavior for ReferenceCheckingBehavior<'_> {
     fn replay_vrc_leaf(
         &mut self,
         compiler: &mut AbstractCompiler,
+        body: NodeId,
         diags: &[crate::reference_collector::VrcLeafDiag],
         infer_consts_decisions: &[(NodeId, bool, bool)],
     ) {
@@ -875,6 +939,7 @@ impl Behavior for ReferenceCheckingBehavior<'_> {
         if let Some(handoff) = &mut self.handoff {
             handoff.note_leaf_decisions(infer_consts_decisions);
         }
+        self.last_function_block = Some(FunctionBlock::Leaf(body));
     }
 
     fn vrc_verify_handoff_count(&self) -> usize {
@@ -987,28 +1052,7 @@ impl Behavior for ReferenceCheckingBehavior<'_> {
         let is_function_scope = scope.get_root_node(compiler).is_function(compiler);
         let check_skipped = !self.bundled_scripts.is_empty() && is_global;
         if scope.is_function_block_scope(compiler) {
-            self.vars_in_function_body.clear();
-            // Rust-only (performance divergence): `vars_in_function_body` is only read by
-            // `check_default_param` when the enclosing function has a `DEFAULT_VALUE` parameter.
-            let has_default_param = scope
-                .get_root_node(compiler)
-                .get_parent(compiler)
-                .and_then(|f| f.get_second_child(compiler))
-                .is_some_and(|params| {
-                    let mut p = params.get_first_child(compiler);
-                    while let Some(c) = p {
-                        if c.is_default_value(compiler) {
-                            return true;
-                        }
-                        p = c.get_next(compiler);
-                    }
-                    false
-                });
-            if has_default_param {
-                for &v in &vars {
-                    self.vars_in_function_body.insert(v.get_name(compiler));
-                }
-            }
+            self.last_function_block = Some(FunctionBlock::Scope(scope));
         }
         for v in vars {
             let reference_collection = reference_map.get_references(v);
@@ -1016,7 +1060,7 @@ impl Behavior for ReferenceCheckingBehavior<'_> {
             if let Some(reference_collection) = reference_collection {
                 if is_function_scope {
                     if v.is_default_param(compiler) {
-                        Self::check_default_param(compiler, v, scope, &self.vars_in_function_body);
+                        Self::check_default_param(compiler, v, scope, self.last_function_block);
                     }
                     Self::check_shadow_param(compiler, v, scope, &reference_collection.references);
                 }

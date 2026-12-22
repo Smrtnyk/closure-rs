@@ -1,0 +1,25 @@
+a.js:1:30: ERROR - [JSC_REFERENCE_BEFORE_DECLARE_ERROR] Illegal variable reference before declaration: x
+  1| function f(l) { for (let x of x) { l(x); } }
+                                   ^
+
+a.js:2:32: ERROR - [JSC_REFERENCE_BEFORE_DECLARE_ERROR] Illegal variable reference before declaration: x
+  2| function g(l) { for (const x in x.y) { l(x); } }
+                                     ^
+
+a.js:3:46: ERROR - [JSC_REFERENCE_BEFORE_DECLARE_ERROR] Illegal variable reference before declaration: x
+  3| async function h(l) { for await (const x of l(x)) { l(x); } }
+                                                   ^
+
+a.js:4:33: ERROR - [JSC_REASSIGNED_CONSTANT] Constant reassigned: y
+  4| function i(l) { for (const y of (y = l)) {} for (const [a, b = a] of l) {} for (const z of l) { l(z); } }
+                                      ^
+
+a.js:4:33: ERROR - [JSC_REFERENCE_BEFORE_DECLARE_ERROR] Illegal variable reference before declaration: y
+  4| function i(l) { for (const y of (y = l)) {} for (const [a, b = a] of l) {} for (const z of l) { l(z); } }
+                                      ^
+
+a.js:4:63: ERROR - [JSC_REFERENCE_BEFORE_DECLARE_ERROR] Illegal variable reference before declaration: a
+  4| function i(l) { for (const y of (y = l)) {} for (const [a, b = a] of l) {} for (const z of l) { l(z); } }
+                                                                    ^
+
+6 error(s), 0 warning(s)
