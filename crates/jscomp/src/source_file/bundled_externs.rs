@@ -53,10 +53,22 @@ pub(crate) fn prepare_tables() {
     fast_extern_bundle();
 }
 
+/// Rust-only (performance divergence): reads the bundled externs' JSDoc infos, for `head_start`.
+pub(crate) fn read_ahead() {
+    if fast_extern_load_mode() != FastExternLoadMode::Off {
+        fast_extern_bundle().read_ahead();
+    }
+}
+
 fn fast_extern_bundle() -> &'static closure_parsing::extern_snapshot::FastExternBundle {
-    FAST_EXTERN_BUNDLE.get_or_init(|| {
-        closure_parsing::extern_snapshot::FastExternBundle::parse(FAST_EXTERN_BUNDLE_BYTES)
-    })
+    FAST_EXTERN_BUNDLE.get_or_init(parse_fast_extern_bundle)
+}
+
+fn parse_fast_extern_bundle() -> closure_parsing::extern_snapshot::FastExternBundle {
+    closure_parsing::extern_snapshot::FastExternBundle::parse(
+        FAST_EXTERN_BUNDLE_BYTES,
+        &include!(concat!(env!("OUT_DIR"), "/bundled_extern_fast_names.rs")),
+    )
 }
 
 impl bundled_script::BundledScript {
@@ -1205,13 +1217,38 @@ mod tests {
 
     #[test]
     fn fast_bundle_matches_legacy_snapshots_across_all_bundled_externs() {
-        for record_loaded_props in [false, true] {
+        use closure_rhino::js_type_expression::JSTypeExpression;
+        // Read ahead or not, how many nodes there are before (a compiler has 3), whether one of
+        // them is the implicit template bound, and how many scripts are left unused.
+        for (ahead, before, with_bound, skipped, unused) in [
+            (false, 1, false, 0, 0),
+            (false, 3, false, 0, 0),
+            (true, 3, false, 0, 0),
+            (true, 2, false, 0, 128),
+            (true, 2, true, 0, 128),
+            (true, 3, false, 1, 128),
+        ] {
+            let record_loaded_props = before != 1;
+            let bundle = parse_fast_extern_bundle();
+            if ahead {
+                bundle.read_ahead();
+                assert_eq!(bundle.externs_read_ahead(), 128);
+            }
             let mut fast = Ast::new();
             let mut legacy = Ast::new();
-            fast.new_node(Token::EMPTY);
-            legacy.new_node(Token::EMPTY);
+            for ast in [&mut fast, &mut legacy] {
+                for _ in 0..before {
+                    ast.new_node(Token::EMPTY);
+                }
+                if with_bound {
+                    JSTypeExpression::implicit_template_bound(ast);
+                }
+            }
             let mut count = 0usize;
-            for file in SourceFile::bundled_externs(Environment::BROWSER) {
+            for file in SourceFile::bundled_externs(Environment::BROWSER)
+                .into_iter()
+                .skip(skipped)
+            {
                 file.set_kind(SourceKind::EXTERN);
                 let file = Arc::new(file);
                 let code = file.read_source().unwrap();
@@ -1226,12 +1263,7 @@ mod tests {
                     .extern_snapshot(&extern_snapshot::CONFIG, &code)
                     .unwrap();
                 let start = fast.node_count();
-                let fast_res = SourceFile::load_fast_extern(
-                    fast_idx,
-                    &mut fast,
-                    file.clone(),
-                    record_loaded_props,
-                );
+                let fast_res = bundle.load(fast_idx, &mut fast, file.clone(), record_loaded_props);
                 let legacy_res = extern_snapshot::load(legacy_bytes, &mut legacy, file.clone());
                 assert_eq!(fast_res.features, legacy_res.features);
                 let fast_root = fast_res.ast.unwrap();
@@ -1252,12 +1284,30 @@ mod tests {
                 count += 1;
             }
             assert!(count >= 120, "{count}");
+            assert_eq!(bundle.externs_read_ahead(), unused);
             if record_loaded_props {
                 assert_eq!(fast.loaded_prop_records(), legacy.loaded_prop_records());
             } else {
                 assert_eq!(fast.loaded_prop_records(), 0);
             }
         }
+    }
+
+    /// The ids that `read_ahead` counts on are the ones a compiler gives.
+    #[test]
+    fn a_compiler_takes_the_externs_read_ahead() {
+        use crate::{compiler::Compiler, compiler_options::CompilerOptions};
+        super::read_ahead();
+        let externs: Vec<Arc<SourceFile>> = SourceFile::bundled_externs(Environment::BROWSER)
+            .into_iter()
+            .map(Arc::new)
+            .collect();
+        let mut compiler = Compiler::new();
+        let mut options = CompilerOptions::new();
+        options.set_language_in(crate::compiler_options::LanguageMode::ECMASCRIPT_NEXT);
+        compiler.init(&externs, &[], options);
+        compiler.parse_inputs();
+        assert_eq!(fast_extern_bundle().externs_read_ahead(), 0);
     }
 
     /// The table made at build time holds what a walk of the loaded script finds, and the script

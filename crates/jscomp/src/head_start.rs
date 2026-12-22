@@ -149,6 +149,7 @@ fn touch(block: &mut Vec<u8>, threads: usize) {
 fn tables(typed: bool) {
     crate::source_file::bundled_externs::prepare_tables();
     closure_parsing::parser_runner::ParserRunner::prepare_tables();
+    crate::source_file::bundled_externs::read_ahead();
     crate::polyfill_usage_finder::Polyfills::from_jar_table();
     if typed {
         crate::serialization::runtime_libraries::prepare_types();

@@ -89,10 +89,22 @@ impl FastExternBundleBuilder {
 pub struct FastExternBundle(FastBundle<FeatureSet>);
 
 impl FastExternBundle {
-    pub fn parse(bytes: &'static [u8]) -> Self {
-        Self(FastBundle::parse(bytes, |b| {
+    /// `names`: the names of the externs, in the bundle's order.
+    pub fn parse(bytes: &'static [u8], names: &[&str]) -> Self {
+        Self(FastBundle::parse(bytes, names, |b| {
             postcard::from_bytes(b).expect("deserialize feature table")
         }))
+    }
+
+    /// Rust-only (performance divergence): reads the externs' JSDoc infos on this thread before the
+    /// compiler loads them (`FastBundle::read_ahead`).
+    pub fn read_ahead(&self) {
+        self.0.read_ahead();
+    }
+
+    /// Rust-only: how many externs `read_ahead` has read that nobody has loaded, for tests.
+    pub fn externs_read_ahead(&self) -> usize {
+        self.0.scripts_read_ahead()
     }
 
     pub fn interned_string(&self, id: u32) -> &JsString {

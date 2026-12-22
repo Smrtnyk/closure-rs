@@ -227,6 +227,7 @@ fn main() {
     runtime_libraries::generate(&out);
     let mut lookup = String::from("match name {\n");
     let mut fast_indices = String::from("match name {\n");
+    let mut fast_names = Vec::new();
     let mut fast_bundle = closure_parsing::extern_snapshot::FastExternBundleBuilder::new();
     let mut dependencies = String::from("match name {\n");
     let mut declarations = String::from("match name {\n");
@@ -297,6 +298,8 @@ fn main() {
         ) {
             if let Some(fast_idx) = fast_index {
                 writeln!(fast_indices, "{:?} => Some({fast_idx}u16),", file.path).unwrap();
+                assert_eq!(fast_names.len(), usize::from(fast_idx));
+                fast_names.push(file.path.clone());
             }
             writeln!(node_counts, "{:?} => Some({node_count}),", file.path).unwrap();
             if let Some((properties, summary)) = summary {
@@ -370,6 +373,11 @@ fn main() {
     fs::write(out.join("bundled_externs.rs"), lookup).unwrap();
     fast_indices.push_str("_ => None,\n}\n");
     fs::write(out.join("bundled_extern_fast_indices.rs"), fast_indices).unwrap();
+    fs::write(
+        out.join("bundled_extern_fast_names.rs"),
+        format!("{fast_names:?}"),
+    )
+    .unwrap();
     fs::write(out.join("bundled_externs_fast.bin"), fast_bundle.finish()).unwrap();
     dependencies.push_str("_ => None,\n}\n");
     fs::write(out.join("bundled_extern_dependencies.rs"), dependencies).unwrap();

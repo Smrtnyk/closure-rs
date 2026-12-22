@@ -889,7 +889,7 @@ fn prop_list_summary(head: Option<&Arc<PropListItem>>) -> (u64, Option<&Arc<JSDo
 )]
 pub struct NodeId(NonZeroU32);
 /// Rust-only: how `Ast::append_preparsed` renumbered the nodes of a preparse arena.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PreparsedIdMap {
     base: u32,
     bound_at: Option<u32>,

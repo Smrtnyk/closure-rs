@@ -26,7 +26,7 @@ use super::{
 use crate::{
     fast_hash::IndexMap,
     js_string::JsString,
-    js_type_expression::JSTypeExpression,
+    js_type_expression::{IMPLICIT_TEMPLATE_BOUND_SOURCE, JSTypeExpression},
     jsdoc_info::{
         IdGenerator, JSDocInfo, PerFileClosureUnawareMode, PropertyValue, SeenTags, Visibility,
     },
@@ -35,7 +35,10 @@ use crate::{
 };
 use num_bigint::BigInt;
 use serde::{Deserialize, Serialize};
-use std::{num::NonZeroU32, sync::Arc};
+use std::{
+    num::NonZeroU32,
+    sync::{Arc, Mutex},
+};
 
 #[derive(Serialize, Deserialize)]
 pub struct AstSnapshot<F> {
@@ -1139,6 +1142,7 @@ fn write_varint_u32(out: &mut Vec<u8>, mut v: u32) {
     out.push(v as u8);
 }
 
+#[derive(Clone, Copy)]
 struct BinReader<'a> {
     bytes: &'a [u8],
 }
@@ -2028,7 +2032,8 @@ impl<'a> Rows<'a> {
 /// Reads what `SnapshotRefs` writes: the property lists of one script.
 struct PropsReader<'a, F> {
     bundle: &'a FastBundle<F>,
-    source: &'a Arc<dyn StaticSourceFile>,
+    /// `None`: read ahead (`FastBundle::read_ahead`), where no list may name its source file.
+    source: Option<&'a Arc<dyn StaticSourceFile>>,
     source_name: Arc<String>,
     bound: Option<&'a Arc<JSTypeExpression>>,
     map: PreparsedIdMap,
@@ -2188,7 +2193,9 @@ impl<F: super::OpaqueProp + Clone> PropsReader<'_, F> {
         let prop_type = r.u8();
         let value = match r.u8() {
             0 => PropValue::Int(r.i32()),
-            1 => PropValue::Object(ObjectProp::StaticSourceFile(Arc::clone(self.source))),
+            1 => PropValue::Object(ObjectProp::StaticSourceFile(Arc::clone(
+                self.source.expect("source file of a list"),
+            ))),
             2 => PropValue::Object(self.bundle.features[r.varint_u32() as usize].1.clone()),
             3 => PropValue::Object(ObjectProp::JSDocInfo(Arc::clone(
                 &self.docs[r.varint_u32() as usize],
@@ -2224,10 +2231,61 @@ pub struct FastBundle<F> {
     /// Rust-only (performance divergence): sum of node counts across all scripts in the bundle,
     /// used to pre-reserve the 6 AST columns in one shot on the first bundled extern script.
     total_nodes: usize,
+    ahead: Ahead<F>,
 }
 
+/// One script of the bundle without what depends on the arena it goes to.
+struct ReadScript<F> {
+    feature: F,
+    local_root: NodeId,
+    bound_first_use: Option<u32>,
+    presence: PresenceSummary,
+    rows: Rows<'static>,
+    other_kinds: Vec<(u32, FastOtherKind)>,
+    original_names: Vec<(u32, u32)>,
+    local_strings: Vec<JsString>,
+    /// What follows: the property profiles.
+    profiles: BinReader<'static>,
+}
+
+/// Rust-only (performance divergence): the scripts as another thread reads them while the compiler
+/// thread gets ready to load them (`FastBundle::read_ahead`). Half of the time of a load goes into
+/// the JSDoc infos and property lists. They depend on the arena only through the ids of the nodes
+/// they refer to, and those can be told beforehand: a compilation loads all the scripts, in their
+/// order, before anything else. `FastBundle::append_script` compares, and reads a script itself
+/// when it comes to another place.
+struct Ahead<F> {
+    /// The implicit template bound that the infos refer to; it becomes the arena's.
+    bound: Option<Arc<JSTypeExpression>>,
+    scripts: Vec<AheadScript<F>>,
+}
+struct AheadScript<F> {
+    /// The source file's name.
+    name: Arc<String>,
+    /// Where the script's nodes go.
+    map: PreparsedIdMap,
+    /// Whether the infos refer to the implicit template bound.
+    has_bound: bool,
+    state: Mutex<AheadState<F>>,
+}
+enum AheadState<F> {
+    Unread,
+    /// The `sources` of the profiles are 0 or 1 here: whether they have the script's source file.
+    Read(Box<(ReadScript<F>, LoadedProfiles)>),
+    /// The compiler has come to the script, or a reader has failed.
+    Taken,
+}
+
+/// How many nodes a compiler has made when it loads the first extern. Only a prediction.
+const NODES_BEFORE_EXTERNS: u32 = 3;
+
 impl<F: super::OpaqueProp + Clone> FastBundle<F> {
-    pub fn parse(bytes: &'static [u8], decode_features: impl FnOnce(&[u8]) -> Vec<F>) -> Self {
+    /// `names`: the names of the scripts' source files, in the bundle's order.
+    pub fn parse(
+        bytes: &'static [u8],
+        names: &[&str],
+        decode_features: impl FnOnce(&[u8]) -> Vec<F>,
+    ) -> Self {
         let mut r = BinReader::new(bytes);
         assert_eq!(r.slice(8), FAST_BUNDLE_MAGIC, "invalid fast extern bundle");
         let token_count = r.u32() as usize;
@@ -2255,10 +2313,36 @@ impl<F: super::OpaqueProp + Clone> FastBundle<F> {
         }
         let scripts_bytes = r.bytes;
         let mut total_nodes = 0usize;
-        for &(off, len) in &script_table {
+        let mut ahead = Ahead {
+            bound: None,
+            scripts: Vec::with_capacity(names.len()),
+        };
+        let mut base = NODES_BEFORE_EXTERNS;
+        for (i, &(off, len)) in script_table.iter().enumerate() {
             let sb = &scripts_bytes[off as usize..(off + len) as usize];
             if sb.len() >= 48 {
-                total_nodes += u32::from_le_bytes(sb[44..48].try_into().unwrap()) as usize;
+                let u32_at = |i: usize| u32::from_le_bytes(sb[i..i + 4].try_into().unwrap());
+                let nodes = u32_at(44);
+                total_nodes += nodes as usize;
+                let Some(&name) = names.get(i) else {
+                    continue;
+                };
+                let first_use = Some(u32_at(6)).filter(|&at| at != u32::MAX);
+                let bound_at = first_use.filter(|_| ahead.bound.is_none());
+                let map = PreparsedIdMap { base, bound_at };
+                if let Some(at) = bound_at {
+                    ahead.bound = Some(Arc::new(JSTypeExpression::new(
+                        NodeId::from_arena_index((base + at) as usize),
+                        IMPLICIT_TEMPLATE_BOUND_SOURCE,
+                    )));
+                }
+                ahead.scripts.push(AheadScript {
+                    name: Arc::new(name.to_owned()),
+                    map,
+                    has_bound: first_use.is_some(),
+                    state: Mutex::new(AheadState::Unread),
+                });
+                base += nodes + u32::from(bound_at.is_some());
             }
         }
         Self {
@@ -2269,6 +2353,96 @@ impl<F: super::OpaqueProp + Clone> FastBundle<F> {
             script_table,
             scripts_bytes,
             total_nodes,
+            ahead,
+        }
+    }
+
+    /// Rust-only (performance divergence): reads the scripts that the compiler has not come to yet,
+    /// see `Ahead`. For a thread that runs beside the compiler's.
+    pub fn read_ahead(&self) {
+        for (i, script) in self.ahead.scripts.iter().enumerate() {
+            // The compiler waits for a script that is being read here.
+            let Ok(mut state) = script.state.lock() else {
+                continue;
+            };
+            if matches!(*state, AheadState::Unread) {
+                *state = AheadState::Taken;
+                let read = self.read_script(i);
+                let profiles = self.read_profiles(
+                    read.profiles,
+                    self.ahead.bound.as_ref(),
+                    (None, Arc::clone(&script.name)),
+                    Some(1),
+                    script.map,
+                    &read.local_strings,
+                );
+                *state = AheadState::Read(Box::new((read, profiles)));
+            }
+        }
+    }
+
+    /// How many scripts `read_ahead` has read that the compiler has not taken.
+    pub fn scripts_read_ahead(&self) -> usize {
+        let read = |script: &&AheadScript<F>| {
+            matches!(&*script.state.lock().unwrap(), AheadState::Read(_))
+        };
+        self.ahead.scripts.iter().filter(read).count()
+    }
+
+    /// The script `i` as `read_ahead` read it, if it was made for this place in the arena.
+    fn take_ahead(
+        &self,
+        i: usize,
+        ast: &Ast,
+        source: &dyn StaticSourceFile,
+    ) -> Option<(ReadScript<F>, LoadedProfiles)> {
+        let script = self.ahead.scripts.get(i)?;
+        let at = script.map.bound_at;
+        let same_bound = match (&ast.implicit_template_bound, &self.ahead.bound) {
+            // The script brings the bound, or it does not need one.
+            (None, _) => at.is_some() == script.has_bound,
+            // The nodes of the script that brings it have other ids without it.
+            (Some(bound), Some(ahead)) => at.is_none() && Arc::ptr_eq(bound, ahead),
+            (Some(_), None) => false,
+        };
+        if !same_bound
+            || script.map.base != ast.node_count()
+            || script.name.as_str() != source.get_name()
+        {
+            return None;
+        }
+        let state = std::mem::replace(&mut *script.state.lock().ok()?, AheadState::Taken);
+        match state {
+            AheadState::Read(read) => Some(*read),
+            AheadState::Unread | AheadState::Taken => None,
+        }
+    }
+
+    fn read_script(&self, i: usize) -> ReadScript<F> {
+        let (off, len) = self.script_table[i];
+        let mut r = BinReader::new(&self.scripts_bytes[off as usize..(off + len) as usize]);
+        let feature = self.features[usize::from(r.u16())].0.clone();
+        let local_root = NodeId(NonZeroU32::new(r.u32()).expect("script root"));
+        let bound_first_use = match r.u32() {
+            u32::MAX => None,
+            v => Some(v),
+        };
+        let presence = PresenceSummary {
+            tokens: [r.u64(), r.u64(), r.u64()],
+            names: r.u16(),
+            jsdoc_bits: r.u64(),
+        };
+        let node_count = r.u32() as usize;
+        ReadScript {
+            feature,
+            local_root,
+            bound_first_use,
+            presence,
+            rows: Rows::read(&mut r, node_count),
+            other_kinds: Self::read_other_kinds(&mut r),
+            original_names: Self::read_original_names(&mut r),
+            local_strings: Self::read_local_strings(&mut r),
+            profiles: r,
         }
     }
 
@@ -2360,18 +2534,19 @@ impl<F: super::OpaqueProp + Clone> FastBundle<F> {
 
     fn read_profiles(
         &self,
-        r: &mut BinReader<'_>,
-        ast: &Ast,
-        source: &Arc<dyn StaticSourceFile>,
+        mut r: BinReader<'_>,
+        bound: Option<&Arc<JSTypeExpression>>,
+        (source, source_name): (Option<&Arc<dyn StaticSourceFile>>, Arc<String>),
         source_id: Option<u16>,
         map: PreparsedIdMap,
         local_strings: &[JsString],
     ) -> LoadedProfiles {
+        let r = &mut r;
         let mut props = PropsReader {
             bundle: self,
             source,
-            source_name: Arc::new(source.get_name().to_owned()),
-            bound: ast.implicit_template_bound.as_ref(),
+            source_name,
+            bound,
             map,
             local_strings,
             expressions: Vec::new(),
@@ -2394,7 +2569,7 @@ impl<F: super::OpaqueProp + Clone> FastBundle<F> {
         profiles
             .masks
             .extend(masks.iter().map(|&mask| u64::from_le_bytes(mask)));
-        let spilled_source_tail = source_id.is_none().then(|| {
+        let spilled_source_tail = source.filter(|_| source_id.is_none()).map(|source| {
             PropListItem::object(
                 Prop::SOURCE_FILE as u8,
                 ObjectProp::StaticSourceFile(Arc::clone(source)),
@@ -2546,26 +2721,22 @@ impl<F: super::OpaqueProp + Clone> FastBundle<F> {
         source: Arc<dyn StaticSourceFile>,
         record_loaded_props: bool,
     ) -> (NodeId, F) {
-        let (off, len) = self.script_table[usize::from(script_index)];
-        let script_bytes = &self.scripts_bytes[off as usize..(off + len) as usize];
-        let mut r = BinReader::new(script_bytes);
-
-        let script_feature = self.features[usize::from(r.u16())].0.clone();
-        let local_root = NodeId(NonZeroU32::new(r.u32()).expect("script root"));
-        let bound_first_use = match r.u32() {
-            u32::MAX => None,
-            v => Some(v),
+        let (script, ahead) = match self.take_ahead(usize::from(script_index), ast, &*source) {
+            Some((script, profiles)) => (script, Some(profiles)),
+            None => (self.read_script(usize::from(script_index)), None),
         };
-        let presence = PresenceSummary {
-            tokens: [r.u64(), r.u64(), r.u64()],
-            names: r.u16(),
-            jsdoc_bits: r.u64(),
-        };
-        let node_count = r.u32() as usize;
-        let rows = Rows::read(&mut r, node_count);
-        let other_kinds = Self::read_other_kinds(&mut r);
-        let original_names = Self::read_original_names(&mut r);
-        let local_strings = Self::read_local_strings(&mut r);
+        let ReadScript {
+            feature: script_feature,
+            local_root,
+            bound_first_use,
+            presence,
+            rows,
+            other_kinds,
+            original_names,
+            local_strings,
+            profiles,
+        } = script;
+        let node_count = rows.links.len();
 
         ast.presence.merge(&presence);
         // Rust-only (performance divergence): pre-reserve all 6 arena columns once for the
@@ -2594,10 +2765,26 @@ impl<F: super::OpaqueProp + Clone> FastBundle<F> {
                 );
             }
         };
+        let read_profiles = |ast: &Ast, source_id: Option<u16>| match (ahead, source_id) {
+            (Some(mut ahead), Some(source_id)) => {
+                for source in &mut ahead.sources {
+                    *source *= source_id;
+                }
+                ahead
+            }
+            _ => self.read_profiles(
+                profiles,
+                ast.implicit_template_bound.as_ref(),
+                (Some(&source), Arc::new(source.get_name().to_owned())),
+                source_id,
+                map,
+                &local_strings,
+            ),
+        };
         let Some(at) = bound_at else {
             // 127 of 128 scripts: every link moves by the same distance.
             let source_id = ast.alloc_source_file_id(Arc::clone(&source));
-            let profiles = self.read_profiles(&mut r, ast, &source, source_id, map, &local_strings);
+            let profiles = read_profiles(ast, source_id);
 
             self.append_nodes(ast, rows, |local| {
                 let id = u32::from(local).wrapping_add(base);
@@ -2655,13 +2842,18 @@ impl<F: super::OpaqueProp + Clone> FastBundle<F> {
             ast.prop_masks.resize(nodes, 0);
             ast.source_files.resize(nodes, 0);
             if then_bound {
-                crate::js_type_expression::JSTypeExpression::implicit_template_bound(ast);
+                let root = JSTypeExpression::implicit_template_bound(ast).get_root();
+                // What was read ahead refers to an equal expression made for this node, which takes
+                // the place of the new one before anything can refer to that.
+                if let Some(bound) = self.ahead.bound.as_ref().filter(|b| b.get_root() == root) {
+                    ast.implicit_template_bound = Some(Arc::clone(bound));
+                }
             }
         }
         self.set_other_kinds(ast, rows, other_kinds, &local_strings, map);
         set_original_names(ast);
         let source_id = ast.alloc_source_file_id(Arc::clone(&source));
-        let profiles = self.read_profiles(&mut r, ast, &source, source_id, map, &local_strings);
+        let profiles = read_profiles(ast, source_id);
         for (i, &profile) in rows.profiles.iter().enumerate() {
             let profile = usize::from(u16::from_le_bytes(profile));
             let slot = map.node_at(i).arena_index();
