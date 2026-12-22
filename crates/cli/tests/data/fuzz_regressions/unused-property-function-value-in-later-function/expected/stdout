@@ -1,0 +1,10 @@
+var a = {};
+use(function() {
+  use(a);
+  a.h = 3;
+});
+app.reset = function() {
+  a = class {
+  };
+};
+

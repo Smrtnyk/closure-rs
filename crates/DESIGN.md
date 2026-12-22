@@ -1964,13 +1964,24 @@ named by crate and file: `jstype/property_map.rs` is `crates/jstype/src/property
   end state of a run (marked vars, pinned properties, kept removables) does not depend on the order
   of its steps, with two exceptions. A polyfill reference counts only once the polyfill is
   registered, so functions reached before the last registration are not covered. And `v.p = ...` can
-  be removed by itself only if a function or class was assigned to `v` earlier in the run; neither
-  the summaries replayed late nor this check see to that order (a known gap, for a var that is
-  assigned a function after its declaration). Options, accessor summary and extern properties must
-  be those of the previous run; a change at a script's top level, in the externs or in a function
-  without such a summary around it, or more than `MAX_CLEAN_SKIP_FUNCTIONS` (64) changed functions,
-  make the run go ahead. `CLOSURE_RS_RUC_CLEAN_SKIP=off` runs every time; `=verify` runs a skipped
+  be removed by itself only if a function or class was assigned to `v` earlier in the run; the
+  previous run had Java's order there (`EventOrder`, below), and a function with a summary neither
+  assigns a function or class to a var around it nor, if it contributes unconditionally, holds such
+  a removable `v.p = ...`. Options, accessor summary and extern properties must be those of the
+  previous run; a change at a script's top level, in the externs or in a function without such a
+  summary around it, or more than `MAX_CLEAN_SKIP_FUNCTIONS` (64) changed functions, make the run go
+  ahead. `CLOSURE_RS_RUC_CLEAN_SKIP=off` runs every time; `=verify` runs a skipped
   run and checks that it changes nothing.
+- `jscomp/remove_unused_code.rs` (`EventOrder`, `order_in_doubt`, `traverse_in_order`): the summary
+  of a function is replayed when the run reaches the function, or the function is traversed at the
+  end if what its summary requires never happened; Java traverses it when its worklist gets there.
+  Only one decision of a run depends on that order: an assignment `v.p = ...` reached before a
+  function or class is assigned to `v` pins `p`, one reached later can be removed by itself. Each
+  run that used summaries therefore notes in which traversals the events of a var lie. If a function
+  is assigned to a var after a `v.p = ...` that pinned `p`, or `v.p = ...` is to be removed because
+  of a function assigned before, and the traversals do not prove that Java has the same order, the
+  run is dropped before it changes the tree, and the pass runs again without summaries. No benchmark
+  comes to that. A `RemoveUnusedCode` that is used for several runs (tests only) uses no summaries.
 - `jscomp/normalize.rs` (`Normalize::process`): the traversal that propagates constant annotations
   (with the duplicate declaration handler) starts a new scope handout round, so it may receive the
   scopes the traversal of `NormalizeStatements` just received and left unchanged (with the

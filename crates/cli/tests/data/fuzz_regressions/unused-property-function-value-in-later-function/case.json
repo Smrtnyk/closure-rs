@@ -1,0 +1,14 @@
+{
+ "argv": [
+  "-O",
+  "ADVANCED",
+  "--formatting=PRETTY_PRINT",
+  "--externs",
+  "externs.js",
+  "--js",
+  "a.js"
+ ],
+ "origin": "as unused-property-before-function-value; the var is assigned a class in a function that comes later",
+ "exit_code": 0,
+ "outputs": []
+}

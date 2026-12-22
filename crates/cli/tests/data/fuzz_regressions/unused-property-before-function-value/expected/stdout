@@ -1,0 +1,9 @@
+var a = {};
+app.reset = function() {
+  a = function() {
+  };
+};
+use(new a());
+a.h = 2;
+use(a.i);
+

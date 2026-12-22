@@ -1,0 +1,14 @@
+{
+ "argv": [
+  "-O",
+  "ADVANCED",
+  "--formatting=PRETTY_PRINT",
+  "--externs",
+  "externs.js",
+  "--js",
+  "a.js"
+ ],
+ "origin": "RemoveUnusedCode comes to counter.runTotal = 2 before it comes to the function assigned to counter, so the assignment is no static property and stays",
+ "exit_code": 0,
+ "outputs": []
+}

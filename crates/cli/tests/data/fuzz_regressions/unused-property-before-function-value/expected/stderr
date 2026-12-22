@@ -1,0 +1,9 @@
+a.js:9:6: WARNING - [JSC_NOT_A_CONSTRUCTOR] cannot instantiate non-constructor, found type: (function(?): undefined|{})
+   9|   use(new counter());
+            ^^^^^^^^^^^^^
+
+a.js:11:14: WARNING - [JSC_INEXISTENT_PROPERTY] Property stepWidth never defined on counter
+  11|   use(counter.stepWidth);
+                    ^^^^^^^^^
+
+0 error(s), 2 warning(s), 66.7% typed
