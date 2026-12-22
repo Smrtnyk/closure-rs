@@ -335,6 +335,7 @@ pub mod rewrite_goog_js_imports;
 pub mod rewrite_polyfills;
 pub mod strict_mode_check;
 pub mod strip_code;
+mod structured_liveness;
 pub mod symbol_table;
 pub mod template_ast_matcher;
 pub mod type_check;
