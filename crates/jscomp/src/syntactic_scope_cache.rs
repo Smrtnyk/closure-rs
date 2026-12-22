@@ -2249,7 +2249,7 @@ mod tests {
         let function = compiler.get_script_node("input0.js").unwrap();
         let function = function.get_second_child(&compiler).unwrap();
         let name = function.get_first_child(&compiler).unwrap();
-        name.set_string(&mut compiler, &JsString::from("d"));
+        name.set_string(&mut compiler, JsString::from("d"));
         let scope = creator.create_scope(&mut compiler, root, None);
         assert_eq!(names(&compiler, scope), ["e1", "e2", "a", "d", "c"]);
     }

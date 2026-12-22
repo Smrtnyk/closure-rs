@@ -697,6 +697,15 @@ mod tests {
         diagnostics: Vec<String>,
     }
 
+    /// Held by the tests that set a mode for the whole process or compare what two modes leave,
+    /// the numbers of the vars included, which differ between modes.
+    fn lock_modes() -> std::sync::MutexGuard<'static, ()> {
+        static MODES: Mutex<()> = Mutex::new(());
+        MODES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     fn infer_with_recording(record: bool) -> InferenceResult {
         infer(
             r#"
@@ -753,6 +762,7 @@ mod tests {
         use crate::node_traversal::PASS_OVER;
         use std::sync::atomic::Ordering::Relaxed;
 
+        let _modes = lock_modes();
         for source in [
             // Declarations next to, in and around expressions.
             "/** @const */ var ns = {};
@@ -849,6 +859,7 @@ mod tests {
         use closure_resources::compiler_options::Environment;
         use closure_rhino::{node::SnapshotUse, static_source_file::StaticSourceFile};
 
+        let _modes = lock_modes();
         #[derive(Clone, Copy, PartialEq)]
         enum Edit {
             Append,
@@ -991,6 +1002,7 @@ mod tests {
             compiler_options::{CompilerOptions, LanguageMode},
             source_file::SourceFile,
         };
+        let _modes = lock_modes();
         fn run(force_graph: bool) -> InferenceResult {
             let mut compiler = Compiler::new();
             let mut options = CompilerOptions::new();
@@ -1061,6 +1073,7 @@ mod tests {
             type_inference::module_import_cache_for_test as cache,
         };
         use std::sync::atomic::Ordering::Relaxed;
+        let _modes = lock_modes();
         const SOURCES: [(&str, &str); 4] = [
             (
                 "a.js",
@@ -1167,6 +1180,7 @@ mod tests {
 
     #[test]
     fn linear_flow_matches_graph_types_slots_and_diagnostics() {
+        let _modes = lock_modes();
         let direct = infer_with_recording(false);
         assert!(
             direct
@@ -1182,6 +1196,7 @@ mod tests {
         use crate::type_inference::acyclic_inference_for_test as mode_ctl;
         use std::sync::atomic::Ordering::Relaxed;
 
+        let _modes = lock_modes();
         struct ResetMode;
         impl Drop for ResetMode {
             fn drop(&mut self) {
