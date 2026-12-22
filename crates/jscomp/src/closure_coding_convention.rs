@@ -419,6 +419,9 @@ impl CodingConvention for ClosureCodingConvention {
     fn is_constant(&self, name: &JsString) -> bool {
         self.proxy.is_constant(name)
     }
+    fn numbered_names_are_not_constant(&self) -> bool {
+        self.proxy.numbered_names_are_not_constant()
+    }
     // port: ClosureCodingConvention#isConstantKey
     fn is_constant_key(&self, name: &JsString) -> bool {
         self.proxy.is_constant_key(name)

@@ -32,6 +32,7 @@ use crate::{
         run_scoped_indexed,
     },
     scope::ScopeId,
+    source_file::bundled_externs::RENAMED_PARAMS,
     var::VarId,
 };
 use closure_rhino::fast_hash::{IndexMap, IndexSet, LookupMap, LookupSet};
@@ -100,6 +101,11 @@ pub(crate) struct FlatContextualRenamer {
     /// declared name anywhere in the remaining compilation contains `"$jscomp$"`, so even
     /// fallback `allocate_unique_name` calls skip inserting generated names into `name_usage`.
     no_separator_mode: bool,
+    /// Rust-only (performance divergence): the generated names that are not in `name_usage` yet.
+    /// While no name with `"$jscomp$"` was reserved or declared, no lookup can ask for one, and
+    /// the next name generated from another one is new because its id is; so they are added to
+    /// the map only when such a name appears.
+    deferred_names: Vec<JsString>,
 }
 
 impl FlatContextualRenamer {
@@ -111,6 +117,7 @@ impl FlatContextualRenamer {
             has_separator_name: false,
             generated_count: 0,
             no_separator_mode: false,
+            deferred_names: Vec::new(),
         }
     }
 
@@ -286,10 +293,18 @@ impl FlatContextualRenamer {
         }
     }
 
+    #[cold]
+    fn note_separator_name(&mut self) {
+        self.has_separator_name = true;
+        for name in std::mem::take(&mut self.deferred_names) {
+            self.reserve_generated_name(&name);
+        }
+    }
+
     #[inline]
     fn reserve_name(&mut self, name: &JsString) {
         if contains_jscomp_separator(name) {
-            self.has_separator_name = true;
+            self.note_separator_name();
         }
         self.reserve_generated_name(name);
     }
@@ -308,7 +323,7 @@ impl FlatContextualRenamer {
     #[inline]
     fn increment_name_count(&mut self, name: &JsString) -> i32 {
         if contains_jscomp_separator(name) {
-            self.has_separator_name = true;
+            self.note_separator_name();
         }
         if let Some(count) = self.name_usage.get_mut(name) {
             let old_count = *count;
@@ -331,6 +346,10 @@ impl FlatContextualRenamer {
             return None;
         }
         let mut unique_name = ContextualRenamer::get_unique_name(name, id);
+        if !self.has_separator_name {
+            self.deferred_names.push(unique_name.clone());
+            return Some(unique_name);
+        }
         while self
             .name_usage
             .get(&unique_name)
@@ -340,6 +359,28 @@ impl FlatContextualRenamer {
             unique_name = ContextualRenamer::get_unique_name(name, id);
         }
         self.reserve_generated_name(&unique_name);
+        Some(unique_name)
+    }
+
+    /// Rust-only (performance divergence): `allocate_unique_name` for a parameter of the bundled
+    /// externs with the name `index` of `RENAMED_PARAMS`.
+    #[inline]
+    pub(crate) fn allocate_extern_param_name(
+        &mut self,
+        name: &JsString,
+        index: u16,
+    ) -> Option<JsString> {
+        if self.no_separator_mode || self.has_separator_name {
+            return self.allocate_unique_name(name);
+        }
+        let id = self.increment_name_count(name);
+        if id == 0 {
+            return None;
+        }
+        let unique_name = RENAMED_PARAMS
+            .get(index, id)
+            .unwrap_or_else(|| ContextualRenamer::get_unique_name(name, id));
+        self.deferred_names.push(unique_name.clone());
         Some(unique_name)
     }
 
@@ -393,7 +434,7 @@ impl FlatContextualRenamer {
 
     #[inline]
     pub(crate) fn name_usage_len(&self) -> usize {
-        self.name_usage.len() + self.generated_count
+        self.name_usage.len() + self.deferred_names.len() + self.generated_count
     }
 
     fn enter_scope(&mut self, t: &mut NodeTraversal<'_>) {

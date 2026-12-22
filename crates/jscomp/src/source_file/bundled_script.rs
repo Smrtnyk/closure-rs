@@ -22,6 +22,7 @@ use closure_rhino::{
     check_state,
     js_string::JsString,
     node::{Ast, NodeId},
+    rhino_string_pool::RhinoStringPool,
     token::Token,
 };
 
@@ -39,6 +40,71 @@ pub(crate) struct BundledScript {
     pub(crate) extern_referenced_names: Option<&'static [&'static str]>,
     pub(crate) normalize_clean: bool,
     pub(crate) name_hash_mask: u64,
+    /// Where the script's NAMEs are, when it has only the shapes `build/bundled_script_nodes.rs`
+    /// lists.
+    pub(crate) nodes: Option<&'static NodeTable>,
+}
+
+/// Rust-only (performance divergence): the positions in the parse of the NAMEs of a bundled
+/// script, made by `build/bundled_script_nodes.rs`, which says what a script with a table can
+/// contain (see `Ast::parsed_script_nodes` for finding the nodes).
+#[derive(Debug)]
+pub(crate) struct NodeTable {
+    pub(crate) root: u16,
+    pub(crate) node_count: u32,
+    /// The names of the top-level `var` and function declarations, in order.
+    pub(crate) globals: &'static [u16],
+    /// The parameters of all functions in traversal order, with the index of their name in
+    /// `RenamedParams`.
+    pub(crate) params: &'static [(u16, u16)],
+    /// The distinct names in the global scope (declarations included) as indices into the
+    /// bundle's string table; the NAMEs of the i-th are `references[ends[i - 1]..ends[i]]`.
+    pub(crate) reference_ids: &'static [u32],
+    pub(crate) reference_ends: &'static [u16],
+    pub(crate) references: &'static [u16],
+}
+
+impl BundledScript {
+    /// Whether the script consists of declarations, empty function stubs and property
+    /// assignments, or is one with a table (`build/bundled_script_nodes.rs`), which holds little
+    /// more.
+    pub(crate) fn has_plain_statements(&self) -> bool {
+        self.normalize_clean || self.nodes.is_some()
+    }
+}
+
+impl NodeTable {
+    /// The positions of the NAMEs with the i-th name of `reference_ids`.
+    pub(crate) fn positions(&self, i: usize) -> &'static [u16] {
+        let start = i.checked_sub(1).map_or(0, |i| self.reference_ends[i]);
+        &self.references[usize::from(start)..usize::from(self.reference_ends[i])]
+    }
+}
+
+/// Rust-only (performance divergence): the names Normalize gives the parameters of the bundled
+/// externs (`<name>$jscomp$<id>`), so that making them takes no formatting or copying.
+#[derive(Debug)]
+pub(crate) struct RenamedParams {
+    /// By parameter name: the index of its name with id 1; those with the following ids follow.
+    pub(crate) starts: &'static [u32],
+    pub(crate) keys: &'static [u32],
+    /// The code units of the i-th are `units[ends[i]..ends[i + 1]]`.
+    pub(crate) ends: &'static [u32],
+    pub(crate) units: &'static [u16],
+}
+
+impl RenamedParams {
+    /// The interned name of parameter name `name` with `id`, when the table has it.
+    pub(crate) fn get(&self, name: u16, id: i32) -> Option<JsString> {
+        let name = usize::from(name);
+        let index = self.starts[name] as usize + usize::try_from(id).ok()?.checked_sub(1)?;
+        (index < self.starts[name + 1] as usize).then(|| {
+            RhinoStringPool::add_or_get_static(
+                self.keys[index],
+                &self.units[self.ends[index] as usize..self.ends[index + 1] as usize],
+            )
+        })
+    }
 }
 
 // port: GatherExternProperties#visit

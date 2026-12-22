@@ -176,10 +176,12 @@ impl ConstCheck {
         let mut extern_units_to_scan: Vec<(usize, NodeId)> = Vec::new();
         for (idx, &script) in extern_scripts.iter().enumerate() {
             if skip_bundled
-                && let Some((facts, first_suffix)) = compiler
-                    .parsed_script_record::<BundledScript>(script, SnapshotUse::SyntaxAndNames)
-                && facts.normalize_clean
-                && let Some(declared) = facts.declared_var_names
+                && let Some(record) = compiler.parsed_script_record_with_generated::<BundledScript>(
+                    script,
+                    SnapshotUse::SyntaxAndNames,
+                )
+                && record.data.has_plain_statements()
+                && let Some(declared) = record.data.declared_var_names
             {
                 for &name in declared {
                     if let Some(&(var, true)) = global_vars.get(&JsString::from(name))
@@ -194,7 +196,8 @@ impl ConstCheck {
                         self.initialized_constants.insert(var);
                     }
                 }
-                let mut cur = first_suffix;
+                // The generated statements declare nothing and assign to properties.
+                let mut cur = record.rest;
                 while let Some(stmt) = cur {
                     extern_units_to_scan.push((idx, stmt));
                     cur = stmt.get_next(compiler);

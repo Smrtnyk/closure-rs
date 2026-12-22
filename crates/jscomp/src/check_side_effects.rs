@@ -798,24 +798,23 @@ impl Callback for GetNoSideEffectExterns<'_> {
         script: NodeId,
         parent: Option<NodeId>,
     ) -> bool {
-        let Some((facts, first)) =
-            t.bundled_script_prefix(script, SnapshotUse::SyntaxNamesAndJsDoc)
-        else {
+        let Some(record) = t.bundled_script(script, SnapshotUse::SyntaxNamesAndJsDoc) else {
             return true;
         };
         // Rust-only (performance divergence): replay just the top-level statements
         // containing @nosideeffects or JSCOMPILER_PRESERVE. The ordinary visitor still
-        // resolves the best JSDoc and name, in order, and visits the entire live suffix.
+        // resolves the best JSDoc and name, in order, and visits the live suffix. (The generated
+        // `window.X = Y.Z;` hold no function, and name JSCOMPILER_PRESERVE only if the script does.)
         let mut statement = script.get_first_child(t);
         let mut index = 0;
-        for &target in facts.side_effect_statements {
+        for &target in record.data.side_effect_statements {
             while index < target {
                 statement = statement.unwrap().get_next(t);
                 index += 1;
             }
             t.traverse_replayed_child(statement.unwrap(), script, self);
         }
-        t.traverse_script_suffix(script, parent, first, self);
+        t.traverse_script_suffix(script, parent, record.rest, self);
         false
     }
 

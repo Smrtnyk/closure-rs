@@ -59,6 +59,7 @@ use crate::{
     },
     rewrite_logical_assignment_operators_helper::RewriteLogicalAssignmentOperatorsHelper,
     scope::ScopeId,
+    source_file::bundled_externs::ScriptNames,
     source_file::bundled_script::BundledScript,
     source_file::declarations,
     syntactic_scope_creator::{RedeclarationHandler, SyntacticScopeCreator},
@@ -431,11 +432,41 @@ impl Callback for PropagateConstantPropertyOverVars {
         if !t.in_global_scope() {
             return true;
         }
-        let Some((facts, suffix)) =
-            t.bundled_script_prefix(script, SnapshotUse::SyntaxAndNonParamNames)
-        else {
+        let Some(record) = t.bundled_script(script, SnapshotUse::SyntaxAndNonParamNames) else {
             return true;
         };
+        // All NAMEs of a script with a table are in the global scope except the parameters, which
+        // are not constant unless pass 1 marked them. `visit` decides by the name alone, for the
+        // generated statements as well (`Pass1DirectWalker::walk_script_with_table`).
+        if let Some(names) = ScriptNames::of(t, script, record.data) {
+            let mut constants = false;
+            for (_, nodes) in names.references() {
+                for n in nodes {
+                    self.visit(t, n, None);
+                    if !n.get_boolean_prop(t, Prop::IS_CONSTANT_NAME) {
+                        break;
+                    }
+                    constants = true;
+                }
+            }
+            if !constants && let Some(first) = record.generated {
+                let mut window = first;
+                while let Some(child) = window.get_first_child(t) {
+                    window = child;
+                }
+                self.visit(t, window, None);
+                constants = window.get_boolean_prop(t, Prop::IS_CONSTANT_NAME);
+            }
+            let first = if constants {
+                record.generated.or(record.rest)
+            } else {
+                record.rest
+            };
+            t.traverse_script_suffix(script, parent, first, self);
+            return false;
+        }
+        let facts = record.data;
+        let suffix = record.generated.or(record.rest);
         if !facts.normalize_clean {
             return true;
         }
@@ -3506,6 +3537,20 @@ impl<'a> Pass1DirectWalker<'a> {
         self.current_script = Some(script);
         self.current_change_scope = Some(script);
 
+        if !self.may_contain_synthetic_blocks
+            && self.renamer.can_fast_path_plain_extern_stub_params()
+            && let Some(record) = compiler.parsed_script_record_with_generated::<BundledScript>(
+                script,
+                SnapshotUse::SyntaxAndNames,
+            )
+            && let Some(names) = ScriptNames::of(compiler, script, record.data)
+        {
+            self.walk_script_with_table(compiler, script, names, record.generated, record.rest);
+            self.current_script = prev_script;
+            self.current_change_scope = prev_change;
+            return;
+        }
+
         // Fast-path unchanged `normalize_clean` bundled extern prefixes, matching
         // `NormalizeStatements::should_traverse_script`.
         if !self.may_contain_synthetic_blocks
@@ -3532,13 +3577,75 @@ impl<'a> Pass1DirectWalker<'a> {
         self.current_change_scope = prev_change;
     }
 
-    fn walk_bundled_extern_script(
+    /// Rust-only (performance divergence): Java walks the bundled externs. Of an unchanged script
+    /// with a `NodeTable`, this pass only marks the NAMEs that are constant by convention, which
+    /// depends on the name alone, and renames the parameters, each declared once by its own
+    /// function and referenced by nothing. The table lists both. The statements that
+    /// DeclaredGlobalExternsOnWindow appended are assignments and property reads of `window` and
+    /// of names that the script uses too, so they need a walk only if one of these is constant.
+    fn walk_script_with_table(
         &mut self,
         compiler: &mut AbstractCompiler,
         script: NodeId,
-        facts: &'static BundledScript,
-        suffix: Option<NodeId>,
+        names: ScriptNames,
+        generated: Option<NodeId>,
+        rest: Option<NodeId>,
     ) {
+        let rest = self.normalize_new_statements(compiler, script, rest);
+        let mut generated_constants = false;
+        if self.annotate_by_convention {
+            for (name, nodes) in names.references() {
+                if compiler.get_coding_convention().is_constant(name) {
+                    generated_constants = true;
+                    for n in nodes {
+                        self.norm.annotate_constants_by_convention(compiler, n);
+                    }
+                }
+            }
+            generated_constants |= generated.is_some()
+                && compiler
+                    .get_coding_convention()
+                    .is_constant(&JsString::from("window"));
+        }
+        let renamed_may_be_constant = !compiler
+            .get_coding_convention()
+            .numbered_names_are_not_constant();
+        let mut renamed = false;
+        for (param, index) in names.params() {
+            let new_name = self
+                .renamer
+                .allocate_extern_param_name(param.get_string_ref(compiler), index);
+            let is_new = new_name.is_some();
+            if let Some(new_name) = new_name {
+                param.set_string(compiler, new_name);
+                renamed = true;
+            }
+            if self.annotate_by_convention && (!is_new || renamed_may_be_constant) {
+                self.norm.annotate_constants_by_convention(compiler, param);
+            }
+        }
+        if renamed {
+            compiler.report_change_to_change_scope(script);
+        }
+        let mut next = if generated_constants {
+            generated.or(rest)
+        } else {
+            rest
+        };
+        while let Some(statement) = next {
+            next = statement.get_next(compiler);
+            self.walk_node(compiler, statement, Some(script));
+        }
+    }
+
+    /// Does the statement normalizations of a script whose statements before `suffix` need none,
+    /// and returns the first statement after those.
+    fn normalize_new_statements(
+        &mut self,
+        compiler: &mut AbstractCompiler,
+        script: NodeId,
+        suffix: Option<NodeId>,
+    ) -> Option<NodeId> {
         let mut suffix_after = suffix;
         if let Some(first_suffix) = suffix {
             let mut needs_script_norm = false;
@@ -3569,6 +3676,17 @@ impl<'a> Pass1DirectWalker<'a> {
                 };
             }
         }
+        suffix_after
+    }
+
+    fn walk_bundled_extern_script(
+        &mut self,
+        compiler: &mut AbstractCompiler,
+        script: NodeId,
+        facts: &'static BundledScript,
+        suffix: Option<NodeId>,
+    ) {
+        let suffix_after = self.normalize_new_statements(compiler, script, suffix);
 
         let mut child = script.get_first_child(compiler);
         for &record in facts.declarations {

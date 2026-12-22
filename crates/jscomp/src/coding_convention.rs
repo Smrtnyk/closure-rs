@@ -34,6 +34,11 @@ use std::fmt::Debug;
 pub trait CodingConvention: std::any::Any + Send + Sync + Debug {
     // port: CodingConvention#isConstant
     fn is_constant(&self, name: &JsString) -> bool;
+    /// Rust-only (performance divergence): whether `is_constant` is known to be false for every
+    /// name that ends in `$` and a number, as the names that MakeDeclaredNamesUnique makes do.
+    fn numbered_names_are_not_constant(&self) -> bool {
+        false
+    }
     // port: CodingConvention#isConstantKey
     fn is_constant_key(&self, name: &JsString) -> bool;
     // port: CodingConvention#isValidEnumKey

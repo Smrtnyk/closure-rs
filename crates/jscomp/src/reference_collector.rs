@@ -872,7 +872,7 @@ fn scan_extern_scripts_refer_only_to_externs(
     };
     struct CandidateScript {
         script: NodeId,
-        bundled_names: Option<&'static [&'static str]>,
+        bundled_names: Vec<JsString>,
         extra_nodes: Vec<NodeId>,
     }
     let mut candidates: Vec<CandidateScript> = Vec::new();
@@ -887,13 +887,16 @@ fn scan_extern_scripts_refer_only_to_externs(
             continue;
         }
         let mut extra_nodes = Vec::new();
-        if let Some((facts, suffix)) =
-            compiler.parsed_script_record::<BundledScript>(s, SnapshotUse::SyntaxAndNonParamNames)
-            && let Some(names) = facts.extern_referenced_names
+        if let Some(record) = compiler.parsed_script_record_with_generated::<BundledScript>(
+            s,
+            SnapshotUse::SyntaxAndNonParamNames,
+        ) && let Some(names) = record.data.referenced_names()
         {
             saw_bundled = true;
+            // The generated statements name `window` and names that the script itself uses.
+            let window = record.generated.map(|_| JsString::from("window"));
             let mut ok = true;
-            let mut stmt = suffix;
+            let mut stmt = record.rest;
             while let Some(st) = stmt {
                 if !collect_global_only_names(compiler, st, &mut extra_nodes) {
                     ok = false;
@@ -904,7 +907,7 @@ fn scan_extern_scripts_refer_only_to_externs(
             if ok {
                 candidates.push(CandidateScript {
                     script: s,
-                    bundled_names: (!names.is_empty()).then_some(names),
+                    bundled_names: names.chain(window).collect(),
                     extra_nodes,
                 });
             } else {
@@ -923,7 +926,7 @@ fn scan_extern_scripts_refer_only_to_externs(
             if ok {
                 candidates.push(CandidateScript {
                     script: s,
-                    bundled_names: None,
+                    bundled_names: Vec::new(),
                     extra_nodes,
                 });
             } else {
@@ -938,28 +941,25 @@ fn scan_extern_scripts_refer_only_to_externs(
     }
 
     let global_scope = scope_creator.create_scope(compiler, global_root, None);
-    let mut checked: LookupMap<&'static str, bool> = LookupMap::default();
+    let mut checked: LookupMap<JsString, bool> = LookupMap::default();
     let mut skippable_scripts = IndexSet::default();
     let mut all_skippable = all_candidates;
     for cand in candidates {
         let mut ok = true;
-        if let Some(slice) = cand.bundled_names {
-            for &name in slice {
-                let is_ext = match checked.get(name) {
-                    Some(&cached) => cached,
-                    None => {
-                        let v = global_scope
-                            .get_var(compiler, closure_rhino::js_string::JsString::from(name));
-                        let res =
-                            v.is_some_and(|v| v.get_input(compiler).is_some_and(|i| i.is_extern()));
-                        checked.insert(name, res);
-                        res
-                    }
-                };
-                if !is_ext {
-                    ok = false;
-                    break;
+        for name in cand.bundled_names {
+            let is_ext = match checked.get(&name) {
+                Some(&cached) => cached,
+                None => {
+                    let v = global_scope.get_var(compiler, name.clone());
+                    let res =
+                        v.is_some_and(|v| v.input_ref(compiler).is_some_and(|i| i.is_extern()));
+                    checked.insert(name, res);
+                    res
                 }
+            };
+            if !is_ext {
+                ok = false;
+                break;
             }
         }
         if ok {
@@ -3924,20 +3924,23 @@ fn skippable_bundled_prefixes(
     }
     let root = externs.get_next(compiler)?;
     let mut scripts = IndexSet::default();
-    let mut names: Vec<&'static [&'static str]> = Vec::new();
+    let mut names: IndexSet<JsString> = IndexSet::default();
     let mut others: Vec<NodeId> = Vec::new();
     let mut other_script = false;
     let mut child = Some(first);
     while let Some(script) = child {
         child = script.get_next(t);
         if !other_script
-            && let Some((facts, suffix)) =
-                t.bundled_script_prefix(script, SnapshotUse::SyntaxAndNames)
-            && let Some(referenced) = facts.extern_referenced_names
+            && let Some(record) = t.bundled_script(script, SnapshotUse::SyntaxAndNames)
+            && let Some(referenced) = record.data.referenced_names()
         {
             scripts.insert(script);
-            names.push(referenced);
-            let mut statement = suffix;
+            names.extend(referenced);
+            if record.generated.is_some() {
+                // The only name in the generated statements that the script may not use itself.
+                names.insert(JsString::from("window"));
+            }
+            let mut statement = record.rest;
             while let Some(s) = statement {
                 others.push(s);
                 statement = s.get_next(t);
@@ -3963,11 +3966,8 @@ fn skippable_bundled_prefixes(
             .and_then(|n| NodeUtil::get_enclosing_script(compiler, n))
             .is_some_and(|script| scripts.contains(&script))
     };
-    let mut checked: IndexSet<&'static str> = IndexSet::default();
-    for &name in names.iter().flat_map(|names| names.iter()) {
-        if checked.insert(name) && !declared_in_scripts(&JsString::from(name)) {
-            return None;
-        }
+    if !names.iter().all(declared_in_scripts) {
+        return None;
     }
     others.extend(root.children(compiler));
     for n in others {
@@ -4064,10 +4064,10 @@ impl<B: Behavior> Callback for CollectorCallback<'_, B> {
         if let BundledPrefixes::Skip(scripts) = &self.bundled_prefixes
             && scripts.contains(&script)
         {
-            let (_, first) = t
-                .bundled_script_prefix(script, closure_rhino::node::SnapshotUse::SyntaxAndNames)
+            let record = t
+                .bundled_script(script, closure_rhino::node::SnapshotUse::SyntaxAndNames)
                 .expect("checked bundled script");
-            t.traverse_script_suffix(script, parent, first, self);
+            t.traverse_script_suffix(script, parent, record.rest, self);
             return false;
         }
         true

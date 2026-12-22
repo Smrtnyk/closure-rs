@@ -357,10 +357,11 @@ impl Callback for StrictModeCheck {
     }
 
     /// Rust-only (performance divergence): Java visits every node of the bundled externs. An
-    /// unchanged `normalize_clean` bundled prefix holds no DELPROP, WITH or class, its object
-    /// literals are empty and no assignment in it targets the name `arguments` or `eval` (a test
-    /// checks this), so `visit` reports nothing there. Statements appended to the script are
-    /// visited.
+    /// unchanged bundled prefix with plain statements holds no DELPROP, WITH or class, its object
+    /// literals have no duplicate keys and no assignment in it targets the name `arguments` or
+    /// `eval` (a test checks this), so `visit` reports nothing there, nor in the assignments to
+    /// `window.X` that DeclaredGlobalExternsOnWindow appended. Other statements appended to the
+    /// script are visited.
     fn should_traverse_script(
         &mut self,
         t: &mut NodeTraversal<'_>,
@@ -368,11 +369,11 @@ impl Callback for StrictModeCheck {
         parent: Option<NodeId>,
     ) -> bool {
         if *crate::variable_reference_check::SKIP_BUNDLED_EXTERNS
-            && let Some((facts, first)) =
-                t.bundled_script_prefix(script, closure_rhino::node::SnapshotUse::SyntaxAndNames)
-            && facts.normalize_clean
+            && let Some(record) =
+                t.bundled_script(script, closure_rhino::node::SnapshotUse::SyntaxAndNames)
+            && record.data.has_plain_statements()
         {
-            t.traverse_script_suffix(script, parent, first, self);
+            t.traverse_script_suffix(script, parent, record.rest, self);
             return false;
         }
         true

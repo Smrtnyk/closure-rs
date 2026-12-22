@@ -5277,7 +5277,7 @@ impl NodeUtil {
         ast: &Ast,
         externs: NodeId,
     ) -> Option<IndexSet<JsString>> {
-        use crate::source_file::bundled_script::BundledScript;
+        use crate::source_file::{bundled_externs::ScriptNames, bundled_script::BundledScript};
         use closure_rhino::node::SnapshotUse;
 
         fn scan_simple_global_decls(ast: &Ast, n: NodeId, out: &mut IndexSet<JsString>) -> bool {
@@ -5376,15 +5376,18 @@ impl NodeUtil {
             if !s.is_script(ast) {
                 return None;
             }
-            if let Some((facts, suffix)) =
-                ast.parsed_script_record::<BundledScript>(s, SnapshotUse::SyntaxAndNonParamNames)
-                && let Some(declared) = facts.declared_var_names
+            if let Some(record) = ast.parsed_script_record_with_generated::<BundledScript>(
+                s,
+                SnapshotUse::SyntaxAndNonParamNames,
+            ) && let Some(declared) = record.data.declared_var_names
             {
                 saw_bundled = true;
-                for &name in declared {
-                    names.insert(JsString::from(name));
+                if let Some(nodes) = ScriptNames::of(ast, s, record.data) {
+                    names.extend(nodes.globals().map(|name| name.get_string(ast)));
+                } else {
+                    names.extend(declared.iter().map(|&name| JsString::from(name)));
                 }
-                let mut stmt = suffix;
+                let mut stmt = record.rest;
                 while let Some(st) = stmt {
                     if !scan_simple_global_decls(ast, st, &mut names) {
                         return None;

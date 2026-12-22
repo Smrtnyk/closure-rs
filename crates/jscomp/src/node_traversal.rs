@@ -43,7 +43,7 @@ use closure_rhino::{
     check_not_null, check_state,
     input_id::{InputId, InputKey},
     js_string::JsString,
-    node::{Ast, NodeId, SnapshotUse},
+    node::{Ast, NodeId, ScriptRecord, SnapshotUse},
     qualified_name::QualifiedName,
     token::Token,
 };
@@ -1958,6 +1958,20 @@ impl<'a> NodeTraversal<'a> {
         self.parsed_script_record(script, usage)
     }
 
+    /// Rust-only (performance divergence): the record of an unchanged bundled script with the
+    /// statements DeclaredGlobalExternsOnWindow appended to it (`window.X;`, `window.X = X;` or
+    /// `window.X = Y.Z;` for its global declarations X) told apart from other appended ones.
+    pub(crate) fn bundled_script(
+        &self,
+        script: NodeId,
+        usage: SnapshotUse,
+    ) -> Option<ScriptRecord<BundledScript>> {
+        if self.may_contain_synthetic_blocks {
+            return None;
+        }
+        self.parsed_script_record_with_generated(script, usage)
+    }
+
     /// Finish a script after a callback has handled its original statement prefix.
     /// The ordinary child walker sees every appended statement, including its live scopes.
     pub(crate) fn traverse_script_suffix(
@@ -2093,6 +2107,22 @@ impl<'a> NodeTraversal<'a> {
         names
             .iter()
             .all(|&name| data.vars.contains_key(&JsString::from(name)))
+    }
+
+    /// `global_declares_all` for every name that a NAME in the unchanged bundled script resolves
+    /// in the global scope. The generated statements name the variables they were made from, their
+    /// values, which the script names too, and `window`.
+    pub(crate) fn global_declares_names_of(&self, script: &ScriptRecord<BundledScript>) -> bool {
+        let [ScopeObject::Scope(AbstractScopeHandle::Untyped(scope))] = self.scopes.as_slice()
+        else {
+            return false;
+        };
+        let data = scope.scope_data(self.compiler);
+        (script.generated.is_none() || self.global_declares_all(&["window"]))
+            && script
+                .data
+                .referenced_names()
+                .is_some_and(|mut names| names.all(|name| data.vars.contains_key(&name)))
     }
 
     // port: NodeTraversal#getScope

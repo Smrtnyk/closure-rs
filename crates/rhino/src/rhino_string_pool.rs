@@ -212,6 +212,19 @@ impl RhinoStringPool {
             }
         })
     }
+    /// Rust-only (performance divergence): `addOrGet` of a string of the binary with its
+    /// precomputed `JsString::hash_bits_u32`: its code units are not copied. The string is
+    /// expected to be new, so the thread's cache is left out.
+    pub fn add_or_get_static(key: u32, units: &'static [u16]) -> JsString {
+        debug_assert_eq!(key, JsString::key_of_units(units));
+        Self::intern_shared(units, key, pool_hash_from_key(key), || {
+            if refcounted_names() {
+                JsString::from_slice_with_key(key, units)
+            } else {
+                JsString::interned_static_with_key(key, units)
+            }
+        })
+    }
     /// `addOrGet` of the string of `units` (the same entry `add_or_get(JsString::from_slice(units))`
     /// returns) without a temporary string on a hit.
     #[inline]

@@ -27,6 +27,8 @@ use std::{fmt::Write, fs, path::PathBuf, sync::Arc};
 #[allow(dead_code)] // The target reads these fields from the generated data.
 #[path = "src/source_file/bundled_script.rs"]
 mod bundled_script;
+#[path = "build/bundled_script_nodes.rs"]
+mod bundled_script_nodes;
 #[path = "build/bundled_script_summary.rs"]
 mod bundled_script_summary;
 #[allow(dead_code)] // The target compiler consumes the fields of a verified declaration.
@@ -230,6 +232,8 @@ fn main() {
     let mut declarations = String::from("match name {\n");
     println!("cargo:rerun-if-changed=src/source_file/bundled_script.rs");
     println!("cargo:rerun-if-changed=build/bundled_script_summary.rs");
+    println!("cargo:rerun-if-changed=build/bundled_script_nodes.rs");
+    let mut param_names = bundled_script_nodes::ParamNames::default();
     let mut summaries = String::from("match name {\n");
     let mut sizes = String::from("match name {\n");
     let mut node_counts = String::from("match name {\n");
@@ -268,20 +272,29 @@ fn main() {
             writeln!(dependencies, "{:?} => Some({flags:?}),", file.path).unwrap();
         }
         let declaration_file = format!("extern-{i}-declarations.bin");
-        if let Some((bytes, fast_index, (records, candidate_stub_params, summary, node_count))) =
-            closure_parsing::extern_snapshot::generate_bundled_with_ast_and_fast(
-                source,
-                code,
-                &mut fast_bundle,
-                |ast, root| {
-                    let (records, candidate_stub_params) =
-                        declaration_records(ast, root, &mut all_template_names);
-                    let summary =
-                        bundled_script_summary::generate(ast, root, &declaration_file, &records);
-                    (records, candidate_stub_params, summary, ast.node_count())
-                },
-            )
-        {
+        if let Some((
+            bytes,
+            fast_index,
+            (records, candidate_stub_params, summary, nodes, node_count),
+        )) = closure_parsing::extern_snapshot::generate_bundled_with_ast_and_fast(
+            source,
+            code,
+            &mut fast_bundle,
+            |ast, root| {
+                let (records, candidate_stub_params) =
+                    declaration_records(ast, root, &mut all_template_names);
+                let summary =
+                    bundled_script_summary::generate(ast, root, &declaration_file, &records);
+                let nodes = bundled_script_nodes::generate(ast, root);
+                (
+                    records,
+                    candidate_stub_params,
+                    summary,
+                    nodes,
+                    ast.node_count(),
+                )
+            },
+        ) {
             if let Some(fast_idx) = fast_index {
                 writeln!(fast_indices, "{:?} => Some({fast_idx}u16),", file.path).unwrap();
             }
@@ -294,7 +307,14 @@ fn main() {
                     .map(|s| fast_bundle.interned_string_id(s))
                     .collect::<Option<Vec<_>>>();
                 let ids = ids.map_or_else(|| "None".to_owned(), |ids| format!("Some(&{ids:?})"));
-                writeln!(summaries, "{:?} => Some(&BundledScript {{ properties: &{properties:?}, property_ids: {ids}, {summary} }}),", file.path).unwrap();
+                // The table's names are indices into the string table of the merged bundle.
+                let nodes = nodes
+                    .filter(|_| fast_index.is_some())
+                    .and_then(|nodes| {
+                        param_names.table(&nodes, |name| fast_bundle.interned_string_id(name))
+                    })
+                    .map_or_else(|| "None".to_owned(), |nodes| format!("Some(&{nodes})"));
+                writeln!(summaries, "{:?} => Some(&BundledScript {{ properties: &{properties:?}, property_ids: {ids}, nodes: {nodes}, {summary} }}),", file.path).unwrap();
             }
             let filename = format!("extern-{i}.bin");
             feed(file.path.as_bytes());
@@ -332,6 +352,11 @@ fn main() {
     fs::write(
         out.join("bundled_externs_fingerprint.rs"),
         format!("const BUNDLED_EXTERNS_FINGERPRINT: u64 = {fingerprint:#x};\n"),
+    )
+    .unwrap();
+    fs::write(
+        out.join("bundled_renamed_params.rs"),
+        param_names.renamed() + "\n",
     )
     .unwrap();
     summaries.push_str("_ => None,\n}\n");

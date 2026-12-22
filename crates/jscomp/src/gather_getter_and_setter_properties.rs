@@ -529,9 +529,11 @@ impl GatherGetterAndSetterProperties {
             }
             // Rust-only (performance divergence): renaming a plain parameter cannot
             // introduce an accessor or change the callee of an Object.* call.
-            if let Some((_facts, suffix)) =
-                ast.parsed_script_record::<BundledScript>(node, SnapshotUse::SyntaxAndNonParamNames)
-            {
+            if let Some(record) = ast.parsed_script_record_with_generated::<BundledScript>(
+                node,
+                SnapshotUse::SyntaxAndNonParamNames,
+            ) {
+                let suffix = record.rest;
                 if suffix.is_some() {
                     let mut c = suffix;
                     let mut ch = 0usize;

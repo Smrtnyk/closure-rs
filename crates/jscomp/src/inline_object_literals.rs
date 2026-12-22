@@ -26,6 +26,7 @@ use crate::{
     reference_collector::{Behavior, ExternsReferenceSummary, ReferenceCollector},
     reference_map::ReferenceMap,
     scope::ScopeId,
+    source_file::{bundled_externs::ScriptNames, bundled_script::BundledScript},
     syntactic_scope_cache::{DeepFunctionStamp, SyntacticScopeCache},
     syntactic_scope_creator::SyntacticScopeCreator,
     var::VarId,
@@ -37,7 +38,7 @@ use closure_rhino::{
     ir::IR,
     js_string::JsString,
     jscomp_base::tri::Tri,
-    node::{Ast, NodeId},
+    node::{Ast, NodeId, SnapshotUse},
     token::Token,
     token_stream::TokenStream,
 };
@@ -303,6 +304,24 @@ impl CandidateNames {
                 }
             } else if n.is_script(ast) {
                 let mut st = n.get_first_child(ast);
+                // Rust-only (performance divergence): the build recorded the declarations of the
+                // unchanged bundled externs.
+                if let Some(record) = ast.parsed_script_record_with_generated::<BundledScript>(
+                    n,
+                    SnapshotUse::SyntaxAndNonParamNames,
+                ) && let Some(names) = ScriptNames::of(ast, n, record.data)
+                {
+                    for name in names.globals() {
+                        let name_string = name.get_string_ref(ast);
+                        if name.get_parent(ast).is_some_and(|p| p.is_function(ast))
+                            && !global_hoisted_names.contains(name_string)
+                        {
+                            global_hoisted_names.insert(name_string.clone());
+                            to_resolve.insert(name_string.clone());
+                        }
+                    }
+                    st = record.rest;
+                }
                 while let Some(stmt) = st {
                     if stmt.is_function(ast)
                         && NodeUtil::is_hoisted_function_declaration(ast, stmt)

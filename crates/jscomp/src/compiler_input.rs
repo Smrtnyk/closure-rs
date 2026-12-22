@@ -27,7 +27,7 @@ use crate::{
     },
     js_chunk::{JSChunk, JSChunkFields},
     js_error::JSError,
-    source_file::SourceFile,
+    source_file::{SourceFile, bundled_script::BundledScript},
 };
 use closure_parsing::{parser::feature_set::FeatureSet, parser_runner::ParserRunner};
 use closure_rhino::fast_hash::{IndexMap, IndexSet};
@@ -36,7 +36,7 @@ use closure_rhino::{
     ir::IR,
     java_lang::io_exception::IOException,
     js_string::JsString,
-    node::{NodeId, ObjectProp, Prop},
+    node::{Ast, NodeId, ObjectProp, Prop, SnapshotUse},
     static_source_file::{SourceKind, StaticSourceFile},
     token::Token,
 };
@@ -1174,7 +1174,22 @@ impl DepsFinder {
     }
     // port: CompilerInput.DepsFinder#visitTree
     fn visit_tree(&mut self, compiler: &AbstractCompiler, n: NodeId) {
-        self.visit_subtree(compiler, n, None);
+        if let Some(record) =
+            compiler.parsed_script_record_with_generated::<BundledScript>(n, SnapshotUse::Syntax)
+            && !record.data.may_have_module_syntax
+        {
+            // Rust-only (performance divergence): an unchanged bundled extern script without calls
+            // and modules gives nothing below the SCRIPT but in the statements appended to it
+            // (DeclaredGlobalExternsOnWindow appends no call either).
+            self.visit_script_node(compiler, n);
+            let mut statement = record.rest;
+            while let Some(s) = statement {
+                self.visit_subtree(compiler, s, Some(n));
+                statement = s.get_next(compiler);
+            }
+        } else {
+            self.visit_subtree(compiler, n, None);
+        }
         assert!(n.is_script(compiler));
         if let Some(ObjectProp::Opaque(features)) = n.get_feature_set(compiler) {
             let features = features.as_any().downcast_ref::<FeatureSet>().unwrap();
@@ -1182,6 +1197,15 @@ impl DepsFinder {
             if version != "es3" {
                 self.load_flags.insert("lang".into(), version.into());
             }
+        }
+    }
+    // port: CompilerInput.DepsFinder#visitSubtree
+    /// The SCRIPT case of the Java method.
+    fn visit_script_node(&mut self, ast: &Ast, n: NodeId) {
+        if n.get_jsdoc_info(ast)
+            .is_some_and(|info| info.is_provide_goog())
+        {
+            self.provides.push("goog".into());
         }
     }
     // port: CompilerInput.DepsFinder#visitSubtree
@@ -1284,13 +1308,7 @@ impl DepsFinder {
             | Token::BLOCK
             | Token::NAME
             | Token::DESTRUCTURING_LHS => {}
-            Token::SCRIPT => {
-                if n.get_jsdoc_info(compiler)
-                    .is_some_and(|info| info.is_provide_goog())
-                {
-                    self.provides.push("goog".into());
-                }
-            }
+            Token::SCRIPT => self.visit_script_node(compiler, n),
             _ => return,
         }
         for child in n.children(compiler) {

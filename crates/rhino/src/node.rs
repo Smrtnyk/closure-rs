@@ -52,7 +52,7 @@ mod range_conversion;
 pub mod snapshot;
 mod snapshot_watch;
 pub mod typed_snapshot;
-pub use snapshot_watch::SnapshotUse;
+pub use snapshot_watch::{ParsedNodes, ScriptRecord, SnapshotUse};
 
 use crate::fast_hash::IndexSet;
 use crate::input_id::InputId;
@@ -659,6 +659,17 @@ struct C(NodeId);
 //   `prop_list_head`, e.g., an unusual non-1 int or object value or raw `set_prop_list_head`).
 const _: () = assert!(Prop::VALUES.len() <= 58);
 const PROP_BITS_MASK: u64 = (1u64 << 58) - 1;
+/// Rust-only: the properties that `validateProperties` looks at.
+const VALIDATED_MASK: u64 = (1u64 << Prop::IS_PARENTHESIZED as u8)
+    | (1u64 << Prop::ARROW_FN as u8)
+    | (1u64 << Prop::ASYNC_FN as u8)
+    | (1u64 << Prop::SYNTHETIC as u8)
+    | (1u64 << Prop::COLOR_FROM_CAST as u8)
+    | (1u64 << Prop::START_OF_OPT_CHAIN as u8)
+    | (1u64 << Prop::CONSTANT_VAR_FLAGS as u8)
+    | (1u64 << Prop::SYNTHESIZED_UNFULFILLED_NAME_DECLARATION as u8)
+    | (1u64 << Prop::CLOSURE_UNAWARE_SHADOW as u8)
+    | (1u64 << Prop::SCRIPT_JSDOC_TAGS as u8);
 const PROP_MASK_CONST_SHIFT: u32 = 58;
 const PROP_MASK_CONST_BITS: u64 = 0b11u64 << PROP_MASK_CONST_SHIFT;
 const PROP_MASK_SPILLED_INLINE: u64 = 1u64 << 63;
@@ -3678,19 +3689,18 @@ impl NodeId {
         }
         self
     }
+    /// Rust-only: whether any node of the arena, in the tree or not, has the property `prop`.
+    pub fn any_node_has_prop(ast: &Ast, prop: Prop) -> bool {
+        let bit = 1u64 << prop as u8;
+        // The chunks keep the loop simple enough for vector instructions.
+        ast.prop_masks
+            .as_slice()
+            .chunks(4096)
+            .any(|masks| masks.iter().fold(0, |all, mask| all | mask) & bit != 0)
+    }
     // port: Node#validateProperties
     #[inline]
     pub fn validate_properties(self, ast: &Ast, consumer: impl FnMut(String)) {
-        const VALIDATED_MASK: u64 = (1u64 << Prop::IS_PARENTHESIZED as u8)
-            | (1u64 << Prop::ARROW_FN as u8)
-            | (1u64 << Prop::ASYNC_FN as u8)
-            | (1u64 << Prop::SYNTHETIC as u8)
-            | (1u64 << Prop::COLOR_FROM_CAST as u8)
-            | (1u64 << Prop::START_OF_OPT_CHAIN as u8)
-            | (1u64 << Prop::CONSTANT_VAR_FLAGS as u8)
-            | (1u64 << Prop::SYNTHESIZED_UNFULFILLED_NAME_DECLARATION as u8)
-            | (1u64 << Prop::CLOSURE_UNAWARE_SHADOW as u8)
-            | (1u64 << Prop::SCRIPT_JSDOC_TAGS as u8);
         let present = ast.prop_masks[self.arena_index()] & PROP_BITS_MASK;
         // Rust-only (performance divergence): inline only the common empty
         // check. A ROOT must still reject any property, including unvalidated ones.
@@ -4529,6 +4539,11 @@ impl NodeId {
                 && !n.has_children(ast)
             {
                 snapshot_watch::PARAM_NAME
+                    | if s.is_empty() {
+                        snapshot_watch::NAME
+                    } else {
+                        0
+                    }
             } else {
                 snapshot_watch::NAME
             };
