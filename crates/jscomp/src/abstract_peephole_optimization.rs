@@ -30,12 +30,19 @@
 
 use crate::{
     abstract_compiler::AbstractCompiler, ast_analyzer::AstAnalyzer,
-    coding_convention::CodingConvention, diagnostic_type::DiagnosticType, js_error::JSError,
-    node_util::NodeUtil,
+    coding_convention::CodingConvention, diagnostic_type::DiagnosticType,
+    exploit_assigns::ExploitAssigns, js_error::JSError, minimize_exit_points::MinimizeExitPoints,
+    node_util::NodeUtil, peephole_collect_property_assignments::PeepholeCollectPropertyAssignments,
+    peephole_fold_constants::PeepholeFoldConstants,
+    peephole_minimize_conditions::PeepholeMinimizeConditions,
+    peephole_remove_dead_code::PeepholeRemoveDeadCode,
+    peephole_replace_known_methods::PeepholeReplaceKnownMethods,
+    peephole_substitute_alternate_syntax::PeepholeSubstituteAlternateSyntax,
+    statement_fusion::StatementFusion,
 };
 use closure_parsing::parser::feature_set::{Feature, FeatureSet};
 use closure_rhino::fast_hash::IndexSet;
-use closure_rhino::{check_not_null, check_state, jscomp_base::Tri, node::NodeId};
+use closure_rhino::{check_not_null, check_state, jscomp_base::Tri, node::NodeId, token::Token};
 use num_bigint::BigInt;
 
 /// The private fields of Java's `AbstractPeepholeOptimization`.
@@ -481,6 +488,210 @@ pub trait AbstractPeepholeOptimization {
     // port: AbstractPeepholeOptimization#clearNewFeatures
     fn clear_new_features(&mut self) {
         self.fields_mut().new_features.clear();
+    }
+
+    /// Rust-only (performance divergence): moves a built-in peephole optimization out of a
+    /// `Box<dyn AbstractPeepholeOptimization>` into a concrete [`PeepholeOp`] variant so
+    /// `PeepholeOptimizationsPass` dispatches statically without vtable indirection or duplicate
+    /// token lookups. External/test implementations keep the default `None` (`PeepholeOp::Custom`).
+    fn take_peephole_op(&mut self) -> Option<PeepholeOp> {
+        None
+    }
+}
+
+/// Rust-only (performance divergence): devirtualized representation of the built-in peephole
+/// optimizations executed inside `PeepholeOptimizationsPass`, with a `Custom` fallback for
+/// external/test implementations.
+#[doc(hidden)]
+#[allow(clippy::large_enum_variant)]
+pub enum PeepholeOp {
+    FoldConstants(PeepholeFoldConstants),
+    ReplaceKnownMethods(PeepholeReplaceKnownMethods),
+    SubstituteAlternateSyntax(PeepholeSubstituteAlternateSyntax),
+    RemoveDeadCode(PeepholeRemoveDeadCode),
+    MinimizeConditions(PeepholeMinimizeConditions),
+    CollectPropertyAssignments(PeepholeCollectPropertyAssignments),
+    MinimizeExitPoints(MinimizeExitPoints),
+    StatementFusion(StatementFusion),
+    ExploitAssigns(ExploitAssigns),
+    Custom(Box<dyn AbstractPeepholeOptimization>),
+}
+
+impl PeepholeOp {
+    pub(crate) fn begin_traversal(&mut self, compiler: &mut AbstractCompiler) {
+        match self {
+            Self::FoldConstants(op) => op.begin_traversal(compiler),
+            Self::ReplaceKnownMethods(op) => op.begin_traversal(compiler),
+            Self::SubstituteAlternateSyntax(op) => op.begin_traversal(compiler),
+            Self::RemoveDeadCode(op) => op.begin_traversal(compiler),
+            Self::MinimizeConditions(op) => op.begin_traversal(compiler),
+            Self::CollectPropertyAssignments(op) => op.begin_traversal(compiler),
+            Self::MinimizeExitPoints(op) => op.begin_traversal(compiler),
+            Self::StatementFusion(op) => op.begin_traversal(compiler),
+            Self::ExploitAssigns(op) => op.begin_traversal(compiler),
+            Self::Custom(op) => op.begin_traversal(compiler),
+        }
+    }
+
+    pub(crate) fn end_traversal(&mut self) {
+        match self {
+            Self::FoldConstants(op) => op.end_traversal(),
+            Self::ReplaceKnownMethods(op) => op.end_traversal(),
+            Self::SubstituteAlternateSyntax(op) => op.end_traversal(),
+            Self::RemoveDeadCode(op) => op.end_traversal(),
+            Self::MinimizeConditions(op) => op.end_traversal(),
+            Self::CollectPropertyAssignments(op) => op.end_traversal(),
+            Self::MinimizeExitPoints(op) => op.end_traversal(),
+            Self::StatementFusion(op) => op.end_traversal(),
+            Self::ExploitAssigns(op) => op.end_traversal(),
+            Self::Custom(op) => op.end_traversal(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn optimize_subtree_with_token(
+        &mut self,
+        compiler: &mut AbstractCompiler,
+        node: NodeId,
+        token: Token,
+    ) -> Option<NodeId> {
+        match self {
+            Self::FoldConstants(op) => op.optimize_subtree_with_token(compiler, node, token),
+            Self::ReplaceKnownMethods(op) => op.optimize_subtree_with_token(compiler, node, token),
+            Self::SubstituteAlternateSyntax(op) => {
+                op.optimize_subtree_with_token(compiler, node, token)
+            }
+            Self::RemoveDeadCode(op) => op.optimize_subtree_with_token(compiler, node, token),
+            Self::MinimizeConditions(op) => op.optimize_subtree_with_token(compiler, node, token),
+            Self::CollectPropertyAssignments(op) => {
+                op.optimize_subtree_with_token(compiler, node, token)
+            }
+            Self::MinimizeExitPoints(op) => op.optimize_subtree_with_token(compiler, node, token),
+            Self::StatementFusion(op) => op.optimize_subtree_with_token(compiler, node, token),
+            Self::ExploitAssigns(op) => op.optimize_subtree_with_token(compiler, node, token),
+            Self::Custom(op) => op.optimize_subtree(compiler, node),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn optimize_subtree(
+        &mut self,
+        compiler: &mut AbstractCompiler,
+        node: NodeId,
+    ) -> Option<NodeId> {
+        if let Self::Custom(op) = self {
+            return op.optimize_subtree(compiler, node);
+        }
+        let token = node.get_token(compiler);
+        self.optimize_subtree_with_token(compiler, node, token)
+    }
+
+    #[inline]
+    pub(crate) fn has_new_features(&self) -> bool {
+        match self {
+            Self::RemoveDeadCode(op) => op.has_new_features(),
+            Self::Custom(op) => op.has_new_features(),
+            _ => false,
+        }
+    }
+
+    pub(crate) fn get_new_features(&self) -> Vec<Feature> {
+        match self {
+            Self::RemoveDeadCode(op) => op.get_new_features(),
+            Self::Custom(op) => op.get_new_features(),
+            _ => Vec::new(),
+        }
+    }
+
+    pub(crate) fn clear_new_features(&mut self) {
+        match self {
+            Self::RemoveDeadCode(op) => op.clear_new_features(),
+            Self::Custom(op) => op.clear_new_features(),
+            _ => {}
+        }
+    }
+
+    pub(crate) fn get_class_name(&self) -> &'static str {
+        match self {
+            Self::FoldConstants(op) => op.get_class_name(),
+            Self::ReplaceKnownMethods(op) => op.get_class_name(),
+            Self::SubstituteAlternateSyntax(op) => op.get_class_name(),
+            Self::RemoveDeadCode(op) => op.get_class_name(),
+            Self::MinimizeConditions(op) => op.get_class_name(),
+            Self::CollectPropertyAssignments(op) => op.get_class_name(),
+            Self::MinimizeExitPoints(op) => op.get_class_name(),
+            Self::StatementFusion(op) => op.get_class_name(),
+            Self::ExploitAssigns(op) => op.get_class_name(),
+            Self::Custom(op) => op.get_class_name(),
+        }
+    }
+
+    pub(crate) fn candidate_tokens(&self) -> Option<&'static [Token]> {
+        match self {
+            Self::FoldConstants(op) => op.candidate_tokens(),
+            Self::ReplaceKnownMethods(op) => op.candidate_tokens(),
+            Self::SubstituteAlternateSyntax(op) => op.candidate_tokens(),
+            Self::RemoveDeadCode(op) => op.candidate_tokens(),
+            Self::MinimizeConditions(op) => op.candidate_tokens(),
+            Self::CollectPropertyAssignments(op) => op.candidate_tokens(),
+            Self::MinimizeExitPoints(op) => op.candidate_tokens(),
+            Self::StatementFusion(op) => op.candidate_tokens(),
+            Self::ExploitAssigns(op) => op.candidate_tokens(),
+            Self::Custom(op) => op.candidate_tokens(),
+        }
+    }
+
+    pub(crate) fn may_add_features(&self) -> bool {
+        match self {
+            Self::RemoveDeadCode(op) => op.may_add_features(),
+            Self::Custom(op) => op.may_add_features(),
+            _ => false,
+        }
+    }
+
+    pub(crate) fn fixpoint_context_tokens(&self) -> Option<&'static [Token]> {
+        match self {
+            Self::FoldConstants(op) => op.fixpoint_context_tokens(),
+            Self::ReplaceKnownMethods(op) => op.fixpoint_context_tokens(),
+            Self::SubstituteAlternateSyntax(op) => op.fixpoint_context_tokens(),
+            Self::RemoveDeadCode(op) => op.fixpoint_context_tokens(),
+            Self::MinimizeConditions(op) => op.fixpoint_context_tokens(),
+            Self::CollectPropertyAssignments(op) => op.fixpoint_context_tokens(),
+            Self::MinimizeExitPoints(op) => op.fixpoint_context_tokens(),
+            Self::StatementFusion(op) => op.fixpoint_context_tokens(),
+            Self::ExploitAssigns(op) => op.fixpoint_context_tokens(),
+            Self::Custom(op) => op.fixpoint_context_tokens(),
+        }
+    }
+
+    pub(crate) fn script_features_read(&self) -> &'static [Feature] {
+        match self {
+            Self::FoldConstants(op) => op.script_features_read(),
+            Self::ReplaceKnownMethods(op) => op.script_features_read(),
+            Self::SubstituteAlternateSyntax(op) => op.script_features_read(),
+            Self::RemoveDeadCode(op) => op.script_features_read(),
+            Self::MinimizeConditions(op) => op.script_features_read(),
+            Self::CollectPropertyAssignments(op) => op.script_features_read(),
+            Self::MinimizeExitPoints(op) => op.script_features_read(),
+            Self::StatementFusion(op) => op.script_features_read(),
+            Self::ExploitAssigns(op) => op.script_features_read(),
+            Self::Custom(op) => op.script_features_read(),
+        }
+    }
+
+    pub(crate) fn fast_token_filter(&self, token: Token) -> FastTokenFilter {
+        match self {
+            Self::FoldConstants(op) => op.fast_token_filter(token),
+            Self::ReplaceKnownMethods(op) => op.fast_token_filter(token),
+            Self::SubstituteAlternateSyntax(op) => op.fast_token_filter(token),
+            Self::RemoveDeadCode(op) => op.fast_token_filter(token),
+            Self::MinimizeConditions(op) => op.fast_token_filter(token),
+            Self::CollectPropertyAssignments(op) => op.fast_token_filter(token),
+            Self::MinimizeExitPoints(op) => op.fast_token_filter(token),
+            Self::StatementFusion(op) => op.fast_token_filter(token),
+            Self::ExploitAssigns(op) => op.fast_token_filter(token),
+            Self::Custom(op) => op.fast_token_filter(token),
+        }
     }
 }
 

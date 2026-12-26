@@ -27,7 +27,7 @@
 use crate::{
     abstract_compiler::AbstractCompiler,
     abstract_peephole_optimization::{
-        AbstractPeepholeOptimization, AbstractPeepholeOptimizationFields,
+        AbstractPeepholeOptimization, AbstractPeepholeOptimizationFields, PeepholeOp,
     },
     control_flow_analysis::ControlFlowAnalysis,
     minimized_condition::{MeasuredNode, MinimizationStyle, MinimizedCondition},
@@ -516,6 +516,7 @@ fn and_precedence() -> i32 {
     fast_precedence(Token::AND)
 }
 
+#[derive(Default)]
 pub struct PeepholeMinimizeConditions {
     fields: AbstractPeepholeOptimizationFields,
     late: bool,
@@ -532,6 +533,11 @@ impl PeepholeMinimizeConditions {
             fields: AbstractPeepholeOptimizationFields::new(),
             late,
         }
+    }
+
+    #[inline]
+    pub(crate) fn is_late(&self) -> bool {
+        self.late
     }
 
     // port: PeepholeMinimizeConditions#tryJoinForCondition
@@ -719,6 +725,16 @@ impl PeepholeMinimizeConditions {
         let prefinally_follows = follow;
         follow = Self::skip_finally_nodes(compiler, follow);
 
+        if follow.is_none() && (n.is_throw(compiler) || result.is_some()) {
+            // Can't complete remove a throw here or a return with a result.
+            return n;
+        }
+        if let Some(f) = follow
+            && f.get_token(compiler) != n.get_token(compiler)
+        {
+            return n;
+        }
+
         let inner_follow = ControlFlowAnalysis::compute_follow_node(compiler, n);
         if prefinally_follows != follow
             || inner_follow != Self::skip_finally_nodes(compiler, inner_follow)
@@ -728,11 +744,6 @@ impl PeepholeMinimizeConditions {
                 // Can't defer the exit
                 return n;
             }
-        }
-
-        if follow.is_none() && (n.is_throw(compiler) || result.is_some()) {
-            // Can't complete remove a throw here or a return with a result.
-            return n;
         }
 
         if Self::exits_finally_block(compiler, break_target, follow) {
@@ -775,17 +786,23 @@ impl PeepholeMinimizeConditions {
         // will also trigger all the finally blocks.
         let prefinally_follows = follow;
         follow = Self::skip_finally_nodes(compiler, follow);
+
+        if follow.is_none() && (n.is_throw(compiler) || exit_expr.is_some()) {
+            // Can't complete remove a throw here or a return with a result.
+            return Some(n);
+        }
+        if let Some(f) = follow
+            && f.get_token(compiler) != n.get_token(compiler)
+        {
+            return Some(n);
+        }
+
         if prefinally_follows != follow {
             // There were finally clauses
             if !self.is_pure(compiler, exit_expr) {
                 // Can't replace the return
                 return Some(n);
             }
-        }
-
-        if follow.is_none() && (n.is_throw(compiler) || exit_expr.is_some()) {
-            // Can't complete remove a throw here or a return with a result.
-            return Some(n);
         }
 
         if Self::exits_finally_block(compiler, n, follow) {
@@ -1133,6 +1150,29 @@ impl PeepholeMinimizeConditions {
                             return n;
                         }
                     }
+                } else if !minimizable_root {
+                    // Rust-only (performance divergence): fast-path `if (x) foo(); -> x && foo();`
+                    // for non-minimizable leaf conditions without constructing `MinimizedCondition`.
+                    let expr = Self::get_block_expression(compiler, then_branch);
+                    if !self.late && Self::is_property_assignment_in_expression(compiler, expr) {
+                        return n;
+                    }
+                    if Self::is_lower_precedence(compiler, original_cond, and_precedence())
+                        && Self::is_lower_precedence(
+                            compiler,
+                            expr.get_first_child(compiler).unwrap(),
+                            and_precedence(),
+                        )
+                    {
+                        return n;
+                    }
+                    original_cond.detach(compiler);
+                    let expr_first = expr.remove_first_child(compiler).unwrap();
+                    let and = IR::and(compiler, original_cond, expr_first).srcref(compiler, n);
+                    let new_expr = NodeUtil::new_expr(compiler, and);
+                    n.replace_with(compiler, new_expr);
+                    self.report_change_to_enclosing_scope(compiler, parent);
+                    return new_expr;
                 } else if simple_not_leaf {
                     // Rust-only (performance divergence): fast-path `if (!x) foo(); -> x || foo();`
                     // for non-complementable leaves without heap-allocating `MinimizedCondition`.
@@ -1222,8 +1262,10 @@ impl PeepholeMinimizeConditions {
         let short_cond = min_cond.get_minimized(compiler, MinimizationStyle::ALLOW_LEADING_NOT);
 
         let Some(else_branch) = else_branch else {
-            if Self::is_foldable_express_block(compiler, then_branch) {
-                let expr = Self::get_block_expression(compiler, then_branch);
+            if then_foldable_cache
+                .unwrap_or_else(|| Self::is_foldable_express_block(compiler, then_branch))
+            {
+                let expr = then_branch.get_first_child(compiler).unwrap();
                 if !self.late && Self::is_property_assignment_in_expression(compiler, expr) {
                     // Keep opportunities for CollapseProperties such as
                     // a.longIdentifier || a.longIdentifier = ... -> var a = ...;
@@ -1363,10 +1405,14 @@ impl PeepholeMinimizeConditions {
             Self::is_foldable_express_block(compiler, else_branch);
 
         if then_branch_is_expression_block && else_branch_is_expression_block {
-            let then_op = Self::get_block_expression(compiler, then_branch)
+            let then_op = then_branch
+                .get_first_child(compiler)
+                .unwrap()
                 .get_first_child(compiler)
                 .unwrap();
-            let else_op = Self::get_block_expression(compiler, else_branch)
+            let else_op = else_branch
+                .get_first_child(compiler)
+                .unwrap()
                 .get_first_child(compiler)
                 .unwrap();
             if then_op.get_token(compiler) == else_op.get_token(compiler) {
@@ -1684,7 +1730,7 @@ impl PeepholeMinimizeConditions {
     /// 'else' token following the statement would be considered by the parser to be part of the
     /// statement.
     // port: PeepholeMinimizeConditions#consumesDanglingElse
-    fn consumes_dangling_else(ast: &Ast, mut n: NodeId) -> bool {
+    pub(crate) fn consumes_dangling_else(ast: &Ast, mut n: NodeId) -> bool {
         loop {
             match n.get_token(ast) {
                 Token::IF => {
@@ -1722,7 +1768,7 @@ impl PeepholeMinimizeConditions {
 
     /// Does the expression contain a property assignment?
     // port: PeepholeMinimizeConditions#isPropertyAssignmentInExpression
-    fn is_property_assignment_in_expression(ast: &Ast, n: NodeId) -> bool {
+    pub(crate) fn is_property_assignment_in_expression(ast: &Ast, n: NodeId) -> bool {
         // Rust-only (performance divergence): direct recursive scan matching
         // `NodeUtil::has(n, is_get_prop && parent.is_assign, MATCH_NOT_FUNCTION)` without closure
         // dispatch overhead.
@@ -1983,9 +2029,86 @@ impl PeepholeMinimizeConditions {
 
         n
     }
+    #[inline]
+    pub(crate) fn optimize_subtree_with_token(
+        &mut self,
+        compiler: &mut AbstractCompiler,
+        node: NodeId,
+        token: Token,
+    ) -> Option<NodeId> {
+        match token {
+            Token::THROW | Token::RETURN => {
+                if !self.is_ast_normalized(compiler)
+                    && (token == Token::THROW || node.has_children(compiler))
+                {
+                    return Some(node);
+                }
+                if let Some(parent) = node.get_parent(compiler)
+                    && parent.is_block(compiler)
+                    && parent
+                        .get_parent(compiler)
+                        .is_some_and(|gp| gp.is_function(compiler))
+                {
+                    if node.get_next(compiler).is_none()
+                        && (token == Token::THROW || node.has_children(compiler))
+                    {
+                        return Some(node);
+                    }
+                    return self.try_remove_redundant_exit(compiler, node);
+                }
+                let result = self.try_remove_redundant_exit(compiler, node);
+                if result != Some(node) {
+                    return result;
+                }
+                Some(self.try_replace_exit_with_break(compiler, node))
+            }
+            Token::NOT => {
+                let first = node.get_first_child(compiler).unwrap();
+                self.try_minimize_condition(compiler, first);
+                Some(self.try_minimize_not(compiler, node))
+            }
+            Token::IF => {
+                let first = node.get_first_child(compiler).unwrap();
+                if !expr_has_no_pure_boolean_value(compiler, first) {
+                    self.perform_condition_substitutions(compiler, first);
+                }
+                Some(self.try_minimize_if(compiler, node))
+            }
+            Token::EXPR_RESULT => {
+                let first = node.get_first_child(compiler).unwrap();
+                if !expr_has_no_pure_boolean_value(compiler, first) {
+                    self.perform_condition_substitutions(compiler, first);
+                }
+                Some(self.try_minimize_expr_result(compiler, node))
+            }
+            Token::HOOK => {
+                let first = node.get_first_child(compiler).unwrap();
+                if !expr_has_no_pure_boolean_value(compiler, first) {
+                    self.perform_condition_substitutions(compiler, first);
+                }
+                Some(self.try_minimize_hook(compiler, node))
+            }
+            Token::WHILE | Token::DO => {
+                let cond = NodeUtil::get_condition_expression(compiler, node).unwrap();
+                self.try_minimize_condition(compiler, cond);
+                Some(node)
+            }
+            Token::FOR => {
+                self.try_join_for_condition(compiler, node);
+                let cond = NodeUtil::get_condition_expression(compiler, node).unwrap();
+                self.try_minimize_condition(compiler, cond);
+                Some(node)
+            }
+            Token::BLOCK => Some(self.try_replace_if(compiler, node)),
+            _ => Some(node),
+        }
+    }
 }
 
 impl AbstractPeepholeOptimization for PeepholeMinimizeConditions {
+    fn take_peephole_op(&mut self) -> Option<PeepholeOp> {
+        Some(PeepholeOp::MinimizeConditions(std::mem::take(self)))
+    }
     fn fields(&self) -> &AbstractPeepholeOptimizationFields {
         &self.fields
     }

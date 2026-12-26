@@ -33,7 +33,7 @@
 use crate::{
     abstract_compiler::AbstractCompiler,
     abstract_peephole_optimization::{
-        AbstractPeepholeOptimization, AbstractPeepholeOptimizationFields,
+        AbstractPeepholeOptimization, AbstractPeepholeOptimizationFields, PeepholeOp,
     },
     ast_manipulations::AstManipulations,
     node_util::NodeUtil,
@@ -67,16 +67,25 @@ impl StatementFusion {
         }
 
         let last = block.get_last_child(compiler).unwrap();
+        // Rust-only (performance divergence): check the last statement first so blocks ending in
+        // non-fusable statements (`VAR`, `RETURN;`, `BREAK`, etc.) return in O(1) without scanning
+        // preceding statements.
+        if !self.is_fusable_control_statement(compiler, last) {
+            return false;
+        }
 
         let mut c = block.get_first_child(compiler);
         while let Some(cur) = c {
-            if !cur.is_expr_result(compiler) && cur != last {
+            if cur == last {
+                break;
+            }
+            if !cur.is_expr_result(compiler) {
                 return false;
             }
             c = cur.get_next(compiler);
         }
 
-        self.is_fusable_control_statement(compiler, last)
+        true
     }
 
     // port: StatementFusion#isFusableControlStatement
@@ -197,9 +206,21 @@ impl StatementFusion {
         let first = stmt.get_first_child(ast).unwrap();
         comma.insert_after(ast, first);
     }
+    #[inline]
+    pub(crate) fn optimize_subtree_with_token(
+        &mut self,
+        compiler: &mut AbstractCompiler,
+        n: NodeId,
+        _token: Token,
+    ) -> Option<NodeId> {
+        self.optimize_subtree(compiler, n)
+    }
 }
 
 impl AbstractPeepholeOptimization for StatementFusion {
+    fn take_peephole_op(&mut self) -> Option<PeepholeOp> {
+        Some(PeepholeOp::StatementFusion(std::mem::take(self)))
+    }
     fn fields(&self) -> &AbstractPeepholeOptimizationFields {
         &self.fields
     }

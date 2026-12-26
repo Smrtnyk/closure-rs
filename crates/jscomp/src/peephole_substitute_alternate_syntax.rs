@@ -24,7 +24,7 @@
 use crate::{
     abstract_compiler::AbstractCompiler,
     abstract_peephole_optimization::{
-        AbstractPeepholeOptimization, AbstractPeepholeOptimizationFields,
+        AbstractPeepholeOptimization, AbstractPeepholeOptimizationFields, PeepholeOp,
     },
     node_util::NodeUtil,
 };
@@ -51,6 +51,7 @@ fn set_contains(set: &[&str], s: &JsString) -> bool {
     set.iter().any(|e| s == e)
 }
 
+#[derive(Default)]
 pub struct PeepholeSubstituteAlternateSyntax {
     fields: AbstractPeepholeOptimizationFields,
     late: bool,
@@ -74,6 +75,11 @@ impl PeepholeSubstituteAlternateSyntax {
             fields: AbstractPeepholeOptimizationFields::new(),
             late,
         }
+    }
+
+    #[inline]
+    pub(crate) fn is_late(&self) -> bool {
+        self.late
     }
 
     // port: PeepholeSubstituteAlternateSyntax#tryMinimizeWindowRefs
@@ -170,11 +176,18 @@ impl PeepholeSubstituteAlternateSyntax {
             n.replace_with(compiler, new_root);
             self.report_change_to_enclosing_scope(compiler, new_root);
             return new_root;
-        } else if NodeUtil::is_commutative(n.get_token(compiler))
-            && !self.may_have_side_effects(compiler, n)
-        {
-            // Transform a * (b / c) to b / c * a
-            return self.try_rotate_commutative_operator(compiler, n);
+        } else if NodeUtil::is_commutative(n.get_token(compiler)) {
+            // Rust-only (performance divergence): `try_rotate_commutative_operator` can only
+            // rotate when `rhs` has the same precedence as `n` (`rhs.token != n.token` here).
+            // For `BITOR`/`BITXOR`/`BITAND`, no other operator shares their precedence, so skip
+            // the expensive `may_have_side_effects` traversal.
+            let n_tok = n.get_token(compiler);
+            if NodeUtil::precedence(rhs.get_token(compiler)) == NodeUtil::precedence(n_tok)
+                && !self.may_have_side_effects(compiler, n)
+            {
+                // Transform a * (b / c) to b / c * a
+                return self.try_rotate_commutative_operator(compiler, n);
+            }
         }
         n
     }
@@ -562,9 +575,8 @@ impl PeepholeSubstituteAlternateSyntax {
             }
 
             let value = if n.is_true(compiler) { 0.0 } else { 1.0 };
-            let number = IR::number(compiler, value);
-            let not = IR::not(compiler, number);
-            not.srcref_tree_if_missing(compiler, n);
+            let number = IR::number(compiler, value).srcref(compiler, n);
+            let not = IR::not(compiler, number).srcref(compiler, n);
             n.replace_with(compiler, not);
             self.report_change_to_enclosing_scope(compiler, not);
             return not;
@@ -678,24 +690,90 @@ impl PeepholeSubstituteAlternateSyntax {
             return Some("");
         }
 
-        let delimiters: [Option<&'static str>; 6] =
-            [Some(" "), Some(";"), Some(","), Some("{"), Some("}"), None];
-        let mut i = 0;
-        'next_delimiter: while let Some(delimiter) = delimiters[i] {
-            let delimiter = JsString::from(delimiter);
+        // Rust-only (performance divergence): scan single UTF-16 code units directly instead of
+        // allocating a `JsString` per delimiter candidate.
+        const DELIMITERS: [(u16, &str); 5] = [
+            (b' ' as u16, " "),
+            (b';' as u16, ";"),
+            (b',' as u16, ","),
+            (b'{' as u16, "{"),
+            (b'}' as u16, "}"),
+        ];
+        'next_delimiter: for &(unit, delimiter) in &DELIMITERS {
             for cur in strings {
-                if cur.index_of(&delimiter) >= 0 {
-                    i += 1;
+                if cur.as_units().contains(&unit) {
                     continue 'next_delimiter;
                 }
             }
-            break;
+            return Some(delimiter);
         }
-        delimiters[i]
+        None
+    }
+    #[inline]
+    pub(crate) fn optimize_subtree_with_token(
+        &mut self,
+        compiler: &mut AbstractCompiler,
+        node: NodeId,
+        token: Token,
+    ) -> Option<NodeId> {
+        let result = match token {
+            Token::ASSIGN_SUB => self.reduce_substraction_assignment(compiler, node),
+            Token::TRUE | Token::FALSE => self.reduce_true_false(compiler, node),
+            Token::NEW => {
+                let result = self.try_fold_standard_constructors(compiler, node);
+                if !result.is_call(compiler) {
+                    result
+                } else {
+                    self.try_reduce_call(compiler, result)
+                }
+            }
+            Token::CALL => self.try_reduce_call(compiler, node),
+            Token::RETURN => self.try_reduce_return(compiler, node),
+            Token::EXPR_RESULT => {
+                if node.get_first_child(compiler).unwrap().is_comma(compiler) {
+                    self.try_split_comma(compiler, node)
+                } else {
+                    node
+                }
+            }
+            Token::NAME => self.try_replace_undefined(compiler, node),
+            Token::ARRAYLIT => self.try_minimize_array_literal(compiler, node),
+            Token::GETPROP => self.try_minimize_window_refs(compiler, node),
+            Token::TEMPLATELIT => self.try_turn_template_strings_to_strings(compiler, node),
+            Token::AND
+            | Token::OR
+            | Token::BITOR
+            | Token::BITXOR
+            | Token::BITAND
+            | Token::COALESCE => self.try_rotate_associative_operator(compiler, node),
+            Token::MUL => {
+                // Rust-only (performance divergence): `try_rotate_commutative_operator` only fires
+                // when `self.late` and `rhs` has MUL/DIV/MOD precedence; reject before calling
+                // `may_have_side_effects`.
+                if !self.late
+                    || !node.get_last_child(compiler).is_some_and(|rhs| {
+                        matches!(
+                            rhs.get_token(compiler),
+                            Token::MUL | Token::DIV | Token::MOD
+                        )
+                    })
+                    || self.may_have_side_effects(compiler, node)
+                {
+                    node
+                } else {
+                    self.try_rotate_commutative_operator(compiler, node)
+                }
+            }
+            _ => node,
+        };
+        Some(result)
     }
 }
 
 impl AbstractPeepholeOptimization for PeepholeSubstituteAlternateSyntax {
+    fn take_peephole_op(&mut self) -> Option<PeepholeOp> {
+        Some(PeepholeOp::SubstituteAlternateSyntax(std::mem::take(self)))
+    }
     fn fields(&self) -> &AbstractPeepholeOptimizationFields {
         &self.fields
     }
@@ -777,46 +855,7 @@ impl AbstractPeepholeOptimization for PeepholeSubstituteAlternateSyntax {
         compiler: &mut AbstractCompiler,
         node: NodeId,
     ) -> Option<NodeId> {
-        let result = match node.get_token(compiler) {
-            Token::ASSIGN_SUB => self.reduce_substraction_assignment(compiler, node),
-            Token::TRUE | Token::FALSE => self.reduce_true_false(compiler, node),
-            Token::NEW => {
-                let result = self.try_fold_standard_constructors(compiler, node);
-                if !result.is_call(compiler) {
-                    result
-                } else {
-                    // tryFoldStandardConstructors() may convert a NEW node into a CALL node
-                    self.try_reduce_call(compiler, result)
-                }
-            }
-            Token::CALL => self.try_reduce_call(compiler, node),
-            Token::RETURN => self.try_reduce_return(compiler, node),
-            Token::EXPR_RESULT => {
-                if node.get_first_child(compiler).unwrap().is_comma(compiler) {
-                    self.try_split_comma(compiler, node)
-                } else {
-                    node
-                }
-            }
-            Token::NAME => self.try_replace_undefined(compiler, node),
-            Token::ARRAYLIT => self.try_minimize_array_literal(compiler, node),
-            Token::GETPROP => self.try_minimize_window_refs(compiler, node),
-            Token::TEMPLATELIT => self.try_turn_template_strings_to_strings(compiler, node),
-            Token::AND
-            | Token::OR
-            | Token::BITOR
-            | Token::BITXOR
-            | Token::BITAND
-            | Token::COALESCE => self.try_rotate_associative_operator(compiler, node),
-            Token::MUL => {
-                if self.may_have_side_effects(compiler, node) {
-                    node
-                } else {
-                    self.try_rotate_commutative_operator(compiler, node)
-                }
-            }
-            _ => node,
-        };
-        Some(result)
+        let token = node.get_token(compiler);
+        self.optimize_subtree_with_token(compiler, node, token)
     }
 }

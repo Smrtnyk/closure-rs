@@ -23,7 +23,7 @@
 use crate::{
     abstract_compiler::AbstractCompiler,
     abstract_peephole_optimization::{
-        AbstractPeepholeOptimization, AbstractPeepholeOptimizationFields,
+        AbstractPeepholeOptimization, AbstractPeepholeOptimizationFields, PeepholeOp,
     },
     code_consumer::format_number,
     inline_cost_estimator::InlineCostEstimator,
@@ -54,6 +54,7 @@ static TRIM_START_PATTERN: LazyLock<Pattern> =
 static TRIM_END_PATTERN: LazyLock<Pattern> =
     LazyLock::new(|| Pattern::compile(&format!("{ECMA_WHITESPACE}\\z")));
 
+#[derive(Default)]
 pub struct PeepholeReplaceKnownMethods {
     fields: AbstractPeepholeOptimizationFields,
     late: bool,
@@ -90,6 +91,11 @@ impl PeepholeReplaceKnownMethods {
             late,
             use_types,
         }
+    }
+
+    #[inline]
+    pub(crate) fn is_late(&self) -> bool {
+        self.late
     }
 
     // port: PeepholeReplaceKnownMethods#tryFoldKnownMethods
@@ -2070,9 +2076,31 @@ impl PeepholeReplaceKnownMethods {
             && callee.get_string_ref(ast) == "concat"
             && Self::contains_exactly_array(ast, callee.get_first_child(ast))
     }
+    #[inline]
+    pub(crate) fn optimize_subtree_with_token(
+        &mut self,
+        compiler: &mut AbstractCompiler,
+        subtree: NodeId,
+        token: Token,
+    ) -> Option<NodeId> {
+        if token != Token::CALL {
+            return Some(subtree);
+        }
+        if self.late && NodeUtil::is_goog_weak_usage_call(compiler, subtree) {
+            // goog.weakUsage(x) -> x.
+            let name = subtree.get_second_child(compiler).unwrap().detach(compiler);
+            subtree.replace_with(compiler, name);
+            self.report_change_to_enclosing_scope(compiler, name);
+            return Some(name);
+        }
+        Some(self.try_fold_known_methods(compiler, subtree))
+    }
 }
 
 impl AbstractPeepholeOptimization for PeepholeReplaceKnownMethods {
+    fn take_peephole_op(&mut self) -> Option<PeepholeOp> {
+        Some(PeepholeOp::ReplaceKnownMethods(std::mem::take(self)))
+    }
     fn fields(&self) -> &AbstractPeepholeOptimizationFields {
         &self.fields
     }
@@ -2107,15 +2135,7 @@ impl AbstractPeepholeOptimization for PeepholeReplaceKnownMethods {
         compiler: &mut AbstractCompiler,
         subtree: NodeId,
     ) -> Option<NodeId> {
-        if NodeUtil::is_goog_weak_usage_call(compiler, subtree) && self.late {
-            // goog.weakUsage(x) -> x.
-            let name = subtree.get_second_child(compiler).unwrap().detach(compiler);
-            subtree.replace_with(compiler, name);
-            self.report_change_to_enclosing_scope(compiler, name);
-            return Some(name);
-        } else if subtree.is_call(compiler) {
-            return Some(self.try_fold_known_methods(compiler, subtree));
-        }
-        Some(subtree)
+        let token = subtree.get_token(compiler);
+        self.optimize_subtree_with_token(compiler, subtree, token)
     }
 }
