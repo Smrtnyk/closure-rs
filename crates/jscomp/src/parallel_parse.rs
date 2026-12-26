@@ -475,6 +475,8 @@ pub(crate) struct Preparser {
     shared: Arc<Shared>,
     /// The job of each input.
     jobs: IndexMap<CompilerInput, usize>,
+    /// Dedicated parse worker threads that exit in `finish` so their per-thread allocator parse
+    /// heaps are released before typechecking and optimization reach peak RSS.
     workers: Vec<std::thread::JoinHandle<()>>,
     /// Started by `start_early` for the externs and the inputs together: `start` and
     /// `finish_unless_early` keep it for the rest of `parse_inputs`.
@@ -1000,6 +1002,9 @@ fn start_jobs(
         stop: AtomicBool::new(false),
     });
     // A worker that cannot be started leaves its share to the others or to the compiler.
+    // Spawn dedicated OS threads rather than using the persistent output worker pool so their
+    // mimalloc parse heaps are freed in `finish()` before typechecking and optimization passes
+    // reach peak RSS.
     let workers = (0..threads.min(shared.jobs.len()))
         .filter_map(|_| {
             let shared = Arc::clone(&shared);
@@ -1083,7 +1088,7 @@ fn work(shared: &Shared) {
                 *slot = Slot::Parsing;
             }
             let _active = ActivePreparseGuard::enter();
-            let parsed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let parsed = catch_unwind_quietly(|| {
                 let parsed = parse(
                     job,
                     &mut configs,
@@ -1096,8 +1101,7 @@ fn work(shared: &Shared) {
                     imports.follow(job.input.get_name(), &parsed);
                 }
                 Some(parsed)
-            }))
-            .ok()
+            })
             .flatten()
             .map(Box::new);
             *slot.lock().unwrap() = Slot::Parsed(parsed);

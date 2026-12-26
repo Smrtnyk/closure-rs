@@ -4234,15 +4234,22 @@ impl<'a> IRFactory<'a> {
             }
         }
         if first == u16::from(b'.') {
+            if length < 64 {
+                let mut stack = [0u16; 64];
+                stack[0] = u16::from(b'0');
+                stack[1..=length].copy_from_slice(units);
+                return closure_rhino::java_lang::double::parse_double_units(&stack[..=length])
+                    .map_err(number_format_error);
+            }
             let mut buf = Vec::with_capacity(length + 1);
             buf.push(u16::from(b'0'));
             buf.extend_from_slice(units);
-            return closure_rhino::java_lang::parse_double(&JsString::from_units(buf))
+            return closure_rhino::java_lang::double::parse_double_units(&buf)
                 .map_err(number_format_error);
         } else if first == u16::from(b'0') && length > 1 {
             match units[1] {
                 c if c == u16::from(b'.') || c == u16::from(b'e') || c == u16::from(b'E') => {
-                    closure_rhino::java_lang::parse_double(&JsString::from_slice(units))
+                    closure_rhino::java_lang::double::parse_double_units(units)
                         .map_err(number_format_error)
                 }
                 c if c == u16::from(b'b') || c == u16::from(b'B') => {
@@ -4336,8 +4343,7 @@ impl<'a> IRFactory<'a> {
                 }),
             }
         } else {
-            closure_rhino::java_lang::parse_double(&JsString::from_slice(units))
-                .map_err(number_format_error)
+            closure_rhino::java_lang::double::parse_double_units(units).map_err(number_format_error)
         }
     }
     // port: IRFactory#normalizeBigInt

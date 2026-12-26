@@ -21,9 +21,17 @@
 //! That must never end a compilation that one thread can do, so the calling thread always takes
 //! part here, and does alone what no helper does.
 
-use std::panic::resume_unwind;
-use std::sync::{Mutex, OnceLock};
+use std::collections::VecDeque;
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::Builder;
+
+/// Stack size for persistent worker threads, matching `CompilerExecutor::COMPILER_STACK_SIZE` so
+/// deep recursive AST/parser/codegen tasks cannot overflow the stack.
+const POOL_STACK_SIZE: usize = 1 << 26;
+const POOL_FALLBACK_STACK_SIZES: [usize; 3] = [POOL_STACK_SIZE, 1 << 24, 1 << 23];
+const MAX_POOL_WORKERS: usize = 8;
 
 /// `std::thread::available_parallelism`, asked once per process (on Linux it reads the process's
 /// affinity and cgroup quota files each time, and the parallel sections ask before each pass).
@@ -39,6 +47,13 @@ pub fn available_cpus() -> usize {
             std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get)
         }
     })
+}
+
+/// Rust-only (performance divergence): `CLOSURE_RS_POOL=off` disables the persistent worker pool
+/// so `'static` parallel phases fall back to scoped threads (for A/B comparison and debugging).
+pub fn persistent_pool_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("CLOSURE_RS_POOL").as_deref() != Ok("off"))
 }
 
 /// Whether the text of `/proc/self/limits` has a limit that counts reserved memory.
@@ -60,10 +75,15 @@ pub fn run_on_threads<R: Send>(
     helper: impl Fn() -> Builder,
     work: impl Fn() -> R + Sync,
 ) -> Vec<R> {
+    if threads <= 1 {
+        return vec![work()];
+    }
     std::thread::scope(|scope| {
         let mut helpers = Vec::with_capacity(threads.saturating_sub(1));
         for _ in 1..threads {
-            match helper().spawn_scoped(scope, &work) {
+            match helper().spawn_scoped(scope, || {
+                crate::rhino_string_pool::RhinoStringPool::with_thread_cache(&work)
+            }) {
                 Ok(helper) => helpers.push(helper),
                 // Another one would not start either.
                 Err(_) => break,
@@ -90,7 +110,7 @@ pub fn run_beside<A: Send, B>(
     let beside = Mutex::new(Some(beside));
     let run_beside = || {
         let beside = beside.lock().unwrap().take();
-        beside.expect("run once")()
+        crate::rhino_string_pool::RhinoStringPool::with_thread_cache(beside.expect("run once"))
     };
     std::thread::scope(|scope| {
         let helper = helper.spawn_scoped(scope, run_beside);
@@ -103,10 +123,289 @@ pub fn run_beside<A: Send, B>(
     })
 }
 
+// ---------------------------------------------------------------------------
+// Safe persistent worker pool for `'static` jobs (`#![forbid(unsafe_code)]`)
+// ---------------------------------------------------------------------------
+
+type PoolJob = Box<dyn FnOnce() + Send + 'static>;
+
+struct PoolState {
+    /// Foreground jobs submitted by `run_on_pool` / `spawn_on_pool`. Eligible for cooperative
+    /// execution by threads waiting on a batch or handle (prevents deadlock on nested pool calls).
+    jobs: VecDeque<PoolJob>,
+    workers: usize,
+    spawn_failed: bool,
+}
+
+struct GlobalPool {
+    state: Mutex<PoolState>,
+    wake: Condvar,
+}
+
+impl GlobalPool {
+    fn get() -> &'static Self {
+        static POOL: OnceLock<GlobalPool> = OnceLock::new();
+        POOL.get_or_init(|| GlobalPool {
+            state: Mutex::new(PoolState {
+                jobs: VecDeque::new(),
+                workers: 0,
+                spawn_failed: false,
+            }),
+            wake: Condvar::new(),
+        })
+    }
+
+    fn worker_loop(&'static self) {
+        crate::rhino_string_pool::RhinoStringPool::with_thread_cache(|| {
+            loop {
+                let job = {
+                    let mut state = self.state.lock().unwrap();
+                    loop {
+                        if let Some(job) = state.jobs.pop_front() {
+                            break job;
+                        }
+                        state = self.wake.wait(state).unwrap();
+                    }
+                };
+                // Catch any stray panic so a persistent pool worker never dies; callers wrap their
+                // closures to propagate panics back to the submitting thread.
+                let _ = catch_unwind(AssertUnwindSafe(job));
+            }
+        });
+    }
+
+    /// Lazily ensures up to `desired` persistent workers exist (bounded by `available_cpus()` and
+    /// `MAX_POOL_WORKERS`). Never spawns under `ulimit -v` (`available_cpus() == 1`). Returns the
+    /// number of live pool workers available.
+    fn ensure_workers(&'static self, desired: usize) -> usize {
+        let cap = available_cpus().min(MAX_POOL_WORKERS);
+        if cap < 2 {
+            return 0;
+        }
+        let target = desired.min(cap);
+        let mut state = self.state.lock().unwrap();
+        if state.workers >= target || state.spawn_failed {
+            return state.workers;
+        }
+        let to_spawn = target - state.workers;
+        let mut spawned = 0;
+        for _ in 0..to_spawn {
+            let mut ok = false;
+            for &stack_size in &POOL_FALLBACK_STACK_SIZES {
+                if Builder::new()
+                    .name("closure-worker".into())
+                    .stack_size(stack_size)
+                    .spawn(move || self.worker_loop())
+                    .is_ok()
+                {
+                    ok = true;
+                    break;
+                }
+            }
+            if ok {
+                spawned += 1;
+            } else {
+                state.spawn_failed = true;
+                break;
+            }
+        }
+        state.workers += spawned;
+        state.workers
+    }
+
+    /// Pops one queued job if any is ready, for cooperative execution while waiting.
+    fn try_pop(&'static self) -> Option<PoolJob> {
+        self.state.lock().unwrap().jobs.pop_front()
+    }
+}
+
+/// Rust-only (performance divergence): runs `work` on the calling thread and up to `threads - 1`
+/// persistent worker threads with warm allocator heaps and persistent `RhinoStringPool` TLS
+/// caches, returning each run's result (calling thread's first).
+///
+/// Safe for nested calls: while waiting for helpers to complete, the calling thread cooperatively
+/// executes queued foreground jobs rather than blocking indefinitely. Spawns zero threads when
+/// `threads <= 1` or under `ulimit -v`.
+pub fn run_on_pool<R: Send + 'static>(
+    threads: usize,
+    work: Arc<impl Fn() -> R + Send + Sync + 'static>,
+) -> Vec<R> {
+    if threads <= 1 || available_cpus() < 2 {
+        return vec![work()];
+    }
+    if !persistent_pool_enabled() {
+        return run_on_threads(
+            threads,
+            || {
+                Builder::new()
+                    .name("closure-worker".into())
+                    .stack_size(POOL_STACK_SIZE)
+            },
+            || work(),
+        );
+    }
+    let pool = GlobalPool::get();
+    let helpers = (threads - 1).min(pool.ensure_workers(threads - 1));
+    if helpers == 0 {
+        return vec![work()];
+    }
+    struct Batch<R> {
+        results: Mutex<Vec<std::thread::Result<R>>>,
+        remaining: AtomicUsize,
+        done: Condvar,
+    }
+    let batch = Arc::new(Batch::<R> {
+        results: Mutex::new(Vec::with_capacity(helpers)),
+        remaining: AtomicUsize::new(helpers),
+        done: Condvar::new(),
+    });
+    {
+        let mut state = pool.state.lock().unwrap();
+        for _ in 0..helpers {
+            let work = Arc::clone(&work);
+            let batch = Arc::clone(&batch);
+            state.jobs.push_back(Box::new(move || {
+                let res = catch_unwind(AssertUnwindSafe(|| work()));
+                let mut guard = batch.results.lock().unwrap();
+                guard.push(res);
+                if batch.remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
+                    batch.done.notify_one();
+                }
+            }));
+        }
+    }
+    pool.wake.notify_all();
+
+    let here_res = catch_unwind(AssertUnwindSafe(|| work()));
+
+    // Wait for all helpers, cooperatively executing any pending foreground jobs so nested calls
+    // on the pool can never deadlock.
+    while batch.remaining.load(Ordering::Acquire) > 0 {
+        if let Some(job) = pool.try_pop() {
+            let _ = catch_unwind(AssertUnwindSafe(job));
+            continue;
+        }
+        let guard = batch.results.lock().unwrap();
+        if batch.remaining.load(Ordering::Acquire) == 0 {
+            break;
+        }
+        // Re-check queue briefly after waking in case another thread enqueued nested work.
+        let _ = batch
+            .done
+            .wait_timeout(guard, std::time::Duration::from_micros(200))
+            .unwrap();
+    }
+
+    let helper_results = std::mem::take(&mut *batch.results.lock().unwrap());
+    let first = here_res.unwrap_or_else(|panic| resume_unwind(panic));
+    let mut out = Vec::with_capacity(1 + helper_results.len());
+    out.push(first);
+    for res in helper_results {
+        out.push(res.unwrap_or_else(|panic| resume_unwind(panic)));
+    }
+    out
+}
+
+/// Rust-only (performance divergence): submits a `'static` foreground job onto the persistent
+/// worker pool, returning a handle that waits cooperatively (never deadlocking on nested calls).
+/// If no pool worker is available, runs the job inline when `join()` is called.
+pub struct PoolHandle<T> {
+    state: Arc<(Mutex<Option<std::thread::Result<T>>>, Condvar)>,
+    inline: Option<Box<dyn FnOnce() -> T + Send + 'static>>,
+}
+
+impl<T: Send + 'static> PoolHandle<T> {
+    pub fn join(mut self) -> T {
+        if let Some(job) = self.inline.take() {
+            return job();
+        }
+        let pool = GlobalPool::get();
+        let (lock, cvar) = &*self.state;
+        loop {
+            {
+                let mut guard = lock.lock().unwrap();
+                if let Some(res) = guard.take() {
+                    return res.unwrap_or_else(|panic| resume_unwind(panic));
+                }
+            }
+            if let Some(job) = pool.try_pop() {
+                let _ = catch_unwind(AssertUnwindSafe(job));
+                continue;
+            }
+            let mut guard = lock.lock().unwrap();
+            if let Some(res) = guard.take() {
+                return res.unwrap_or_else(|panic| resume_unwind(panic));
+            }
+            let (mut guard, _) = cvar
+                .wait_timeout(guard, std::time::Duration::from_micros(200))
+                .unwrap();
+            if let Some(res) = guard.take() {
+                return res.unwrap_or_else(|panic| resume_unwind(panic));
+            }
+        }
+    }
+}
+
+/// Spawns one `'static` foreground task on the persistent worker pool (falling back to inline
+/// execution on `join` if the pool cannot start a worker or is disabled).
+pub fn spawn_on_pool<T: Send + 'static>(
+    min_workers: usize,
+    job: impl FnOnce() -> T + Send + 'static,
+) -> PoolHandle<T> {
+    let state = Arc::new((Mutex::new(None), Condvar::new()));
+    if !persistent_pool_enabled() || available_cpus() < 2 {
+        return PoolHandle {
+            state,
+            inline: Some(Box::new(job)),
+        };
+    }
+    let pool = GlobalPool::get();
+    if pool.ensure_workers(min_workers.max(1)) == 0 {
+        return PoolHandle {
+            state,
+            inline: Some(Box::new(job)),
+        };
+    }
+    let slot = Arc::clone(&state);
+    {
+        let mut guard = pool.state.lock().unwrap();
+        guard.jobs.push_back(Box::new(move || {
+            let res = catch_unwind(AssertUnwindSafe(job));
+            let (lock, cvar) = &*slot;
+            *lock.lock().unwrap() = Some(res);
+            cvar.notify_one();
+        }));
+    }
+    pool.wake.notify_one();
+    PoolHandle {
+        state,
+        inline: None,
+    }
+}
+
+/// Rust-only (performance divergence): submits a fire-and-forget `'static` job onto the
+/// persistent worker pool without allocating a `PoolHandle` condvar/result slot. Returns `true`
+/// if the job was queued onto the pool, or `false` if the pool is disabled or unavailable (so the
+/// caller should execute the work inline).
+pub fn spawn_detached_on_pool(min_workers: usize, job: impl FnOnce() + Send + 'static) -> bool {
+    if !persistent_pool_enabled() || available_cpus() < 2 {
+        return false;
+    }
+    let pool = GlobalPool::get();
+    if pool.ensure_workers(min_workers.max(1)) == 0 {
+        return false;
+    }
+    {
+        let mut guard = pool.state.lock().unwrap();
+        guard.jobs.push_back(Box::new(job));
+    }
+    pool.wake.notify_one();
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
 
     /// A thread that no system starts: its stack is larger than the address space. (Other systems
     /// than Linux may refuse the size itself.)
@@ -179,5 +478,48 @@ mod tests {
             let result = run_beside(helper, move || owned + "!", || "here");
             assert_eq!(result, ("beside!".into(), "here"));
         }
+    }
+
+    #[test]
+    fn pool_runs_work_nested_and_handles_panics() {
+        let items: Arc<Vec<usize>> = Arc::new((0..500).collect());
+        let next = Arc::new(AtomicUsize::new(0));
+        let work = {
+            let items = Arc::clone(&items);
+            let next = Arc::clone(&next);
+            Arc::new(move || {
+                let mut local = Vec::new();
+                while let Some(&v) = items.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    // Nested pool call inside a pool worker must never deadlock.
+                    if v.is_multiple_of(100) {
+                        let inner_next = Arc::new(AtomicUsize::new(0));
+                        let inner = Arc::new(move || {
+                            let mut s = 0usize;
+                            while inner_next.fetch_add(1, Ordering::Relaxed) < 8 {
+                                s += 1;
+                            }
+                            s
+                        });
+                        let sum: usize = run_on_pool(4, inner).into_iter().sum();
+                        assert_eq!(sum, 8);
+                    }
+                    local.push(v * 3);
+                }
+                local
+            })
+        };
+        let mut all: Vec<usize> = run_on_pool(4, work).into_iter().flatten().collect();
+        all.sort_unstable();
+        let expected: Vec<usize> = (0..500).map(|v| v * 3).collect();
+        assert_eq!(all, expected);
+
+        // Panic propagation leaves the pool healthy for subsequent work.
+        let panicked = catch_unwind(AssertUnwindSafe(|| {
+            let boom = Arc::new(|| -> usize { panic!("expected pool panic") });
+            run_on_pool(2, boom)
+        }));
+        assert!(panicked.is_err());
+        let ok = run_on_pool(2, Arc::new(|| 42usize));
+        assert!(ok.iter().all(|&x| x == 42));
     }
 }

@@ -857,6 +857,21 @@ pub(crate) fn split_inline_from_list(
     )
 }
 
+/// Rust-only (performance divergence): whether `info` holds any `NodeId` or `JSTypeExpression`
+/// references that require remapping when moving nodes out of a preparse arena.
+#[inline]
+fn jsdoc_refers_to_nodes(info: &JSDocInfo) -> bool {
+    use crate::jsdoc_info::PropertyValue;
+    info.snapshot_properties().2.iter().any(|v| match v {
+        PropertyValue::TypeExpr(Some(_)) => true,
+        PropertyValue::TypeList(list) => !list.is_empty(),
+        PropertyValue::TypeMap(m) => m.values().any(Option::is_some),
+        PropertyValue::NodeMap(m) => !m.is_empty(),
+        PropertyValue::Markers(m) => !m.is_empty(),
+        _ => false,
+    })
+}
+
 /// Rust-only: compute the property mask and find the value of the first
 /// JSDOC_INFO item (the one lookupProperty finds).
 /// The third result marks property lists that need remapping after preparse.
@@ -866,11 +881,14 @@ fn prop_list_summary(head: Option<&Arc<PropListItem>>) -> (u64, Option<&Arc<JSDo
     let mut refers_to_nodes = false;
     let mut x = head.map(|h| &**h);
     while let Some(item) = x {
-        if matches!(
-            item.value,
-            PropValue::Object(ObjectProp::Node(_) | ObjectProp::JSDocInfo(_))
-        ) {
-            refers_to_nodes = true;
+        match &item.value {
+            PropValue::Object(ObjectProp::Node(_)) => refers_to_nodes = true,
+            PropValue::Object(ObjectProp::JSDocInfo(info)) => {
+                if !refers_to_nodes && jsdoc_refers_to_nodes(info) {
+                    refers_to_nodes = true;
+                }
+            }
+            _ => {}
         }
         if item.prop_type == Prop::JSDOC_INFO as u8 && mask & (1u64 << item.prop_type) == 0 {
             jsdoc = Some(match &item.value {
@@ -912,55 +930,55 @@ struct PropRemapper<'m> {
     map: &'m PreparsedIdMap,
     placeholder: Arc<JSTypeExpression>,
     bound: Option<Arc<JSTypeExpression>>,
-    items: crate::fast_hash::IndexMap<usize, Arc<PropListItem>>,
-    infos: crate::fast_hash::IndexMap<usize, Arc<JSDocInfo>>,
-    exprs: crate::fast_hash::IndexMap<usize, Arc<JSTypeExpression>>,
+    items: crate::fast_hash::LookupMap<usize, Option<Arc<PropListItem>>>,
+    infos: crate::fast_hash::LookupMap<usize, Arc<JSDocInfo>>,
+    exprs: crate::fast_hash::LookupMap<usize, Arc<JSTypeExpression>>,
 }
 impl PropRemapper<'_> {
     /// The list `item` for the new ids: the same list when no item refers to a node.
     fn list(&mut self, item: Arc<PropListItem>) -> Arc<PropListItem> {
-        if Self::refers_to_nodes(&item) {
-            self.rebuild(&item)
-        } else {
-            item
-        }
+        self.rebuild_if_needed(&item).unwrap_or(item)
     }
     fn refers_to_nodes(item: &PropListItem) -> bool {
         let mut x = Some(item);
         while let Some(item) = x {
-            if matches!(
-                item.value,
-                PropValue::Object(ObjectProp::Node(_) | ObjectProp::JSDocInfo(_))
-            ) {
-                return true;
+            match &item.value {
+                PropValue::Object(ObjectProp::Node(_)) => return true,
+                PropValue::Object(ObjectProp::JSDocInfo(info)) if jsdoc_refers_to_nodes(info) => {
+                    return true;
+                }
+                _ => {}
             }
             x = item.next.as_deref();
         }
         false
     }
-    fn rebuild(&mut self, item: &Arc<PropListItem>) -> Arc<PropListItem> {
+    /// Single-pass bottom-up remap: returns `Some(new_arc)` only if this link or a tail link
+    /// contains a remapped node/JSDoc reference, avoiding repeated `refers_to_nodes` scans.
+    fn rebuild_if_needed(&mut self, item: &Arc<PropListItem>) -> Option<Arc<PropListItem>> {
         let key = Arc::as_ptr(item) as usize;
         if let Some(done) = self.items.get(&key) {
             return done.clone();
         }
-        let next = match &item.next {
-            Some(next) if Self::refers_to_nodes(next) => Some(self.rebuild(next)),
-            next => next.clone(),
-        };
-        let value = match &item.value {
+        let next_remapped = item.next.as_ref().and_then(|n| self.rebuild_if_needed(n));
+        let value_remapped = match &item.value {
             PropValue::Object(ObjectProp::Node(n)) => {
-                PropValue::Object(ObjectProp::Node(self.map.map(*n)))
+                Some(PropValue::Object(ObjectProp::Node(self.map.map(*n))))
             }
-            PropValue::Object(ObjectProp::JSDocInfo(info)) => {
-                PropValue::Object(ObjectProp::JSDocInfo(self.info(info)))
+            PropValue::Object(ObjectProp::JSDocInfo(info)) if jsdoc_refers_to_nodes(info) => {
+                Some(PropValue::Object(ObjectProp::JSDocInfo(self.info(info))))
             }
-            value => value.clone(),
+            _ => None,
         };
-        let done = Arc::new(PropListItem {
-            prop_type: item.prop_type,
-            value,
-            next,
-        });
+        let done = if value_remapped.is_some() || next_remapped.is_some() {
+            Some(Arc::new(PropListItem {
+                prop_type: item.prop_type,
+                value: value_remapped.unwrap_or_else(|| item.value.clone()),
+                next: next_remapped.or_else(|| item.next.clone()),
+            }))
+        } else {
+            None
+        };
         self.items.insert(key, done.clone());
         done
     }
@@ -2832,9 +2850,13 @@ impl Ast {
                 self.set_inline_side_effect_flags(map.node_at(i).arena_index(), se);
             }
         }
-        // Only properties that contain a NodeId or JSDocInfo need remapping, after the bound exists.
+        // Only properties that contain a NodeId or JSDocInfo with node/type refs need remapping,
+        // after the bound exists. Remapping only rewrites NodeIds inside existing entries, leaving
+        // `prop_masks`, inline props, and `PresenceSummary` unchanged.
         if !preparse_node_prop_slots.is_empty() {
-            preparse_node_prop_slots.sort_unstable();
+            if !preparse_node_prop_slots.is_sorted() {
+                preparse_node_prop_slots.sort_unstable();
+            }
             preparse_node_prop_slots.dedup();
             let bound = self.implicit_template_bound.clone();
             let mut remapper = PropRemapper {
@@ -2847,9 +2869,10 @@ impl Ast {
             };
             for slot in preparse_node_prop_slots {
                 let dst = map.node_at(slot as usize);
-                if let Some(head) = self.props[dst.arena_index()].take() {
+                let dst_idx = dst.arena_index();
+                if let Some(head) = self.props[dst_idx].take() {
                     let remapped = remapper.list(head);
-                    self.set_prop_list_preserving_inline(dst, Some(remapped));
+                    self.props[dst_idx] = Some(remapped);
                 }
             }
         }

@@ -3009,7 +3009,7 @@ impl AbstractCommandLineRunner<closure_jscomp::compiler::Compiler, CompilerOptio
                     break;
                 };
                 written_chunks += batch.len();
-                let open_tasks: Vec<_> = batch
+                let mut open_tasks: Vec<_> = batch
                     .into_iter()
                     .zip(files)
                     .zip(prepared.by_ref())
@@ -3022,138 +3022,189 @@ impl AbstractCommandLineRunner<closure_jscomp::compiler::Compiler, CompilerOptio
                 let map_charset = self.output_charset2.unwrap_or(Charset::UTF_8);
                 let include_trailing_newline = self.config.include_trailing_newline;
                 let total_budget = closure_rhino::helper_threads::available_cpus().clamp(1, 8);
-                let per_chunk_threads = (total_budget / open_tasks.len()).max(2).min(total_budget);
-                let tasks: Vec<_> = open_tasks
-                    .into_iter()
-                    .map(|task| std::sync::Mutex::new(Some(task)))
-                    .collect();
-                let next = std::sync::atomic::AtomicUsize::new(0);
-                let mut results = closure_rhino::helper_threads::run_on_threads(
-                    if total_budget < 2 { 1 } else { tasks.len() },
-                    std::thread::Builder::new,
-                    || {
-                        let mut done = Vec::new();
-                        loop {
-                            let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            let Some(task) = tasks.get(idx) else {
-                                break;
-                            };
-                            let (js_file, map_file, wrapper, code, mut prepared_chunk) =
-                                task.lock().unwrap().take().unwrap();
-                            prepared_chunk.set_source_map_threads(per_chunk_threads);
-                            let written =
-                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-                                    let mut js_out = crate::java_io::EncodedWriter::new(
-                                        Box::new(std::io::BufWriter::with_capacity(
-                                            256 * 1024,
-                                            js_file,
-                                        )),
-                                        legacy_charset,
-                                    );
-                                    {
-                                        use crate::java_io::{
-                                            JavaAppendable as _, OutputWriter as _,
-                                        };
-                                        match code {
-                                            Ok(bytes) => {
-                                                if let Some(pos) = wrapper.find("%s") {
-                                                    if pos > 0 {
-                                                        js_out
-                                                            .append(&wrapper[..pos].into())
-                                                            .map_err(RunnerException::from)?;
-                                                    }
-                                                    js_out
-                                                        .append_latin1(&bytes)
-                                                        .map_err(RunnerException::from)?;
-                                                    let suffix_start = pos + 2;
-                                                    if suffix_start != wrapper.len() {
-                                                        js_out
-                                                            .append(&wrapper[suffix_start..].into())
-                                                            .map_err(RunnerException::from)?;
-                                                    }
-                                                    if include_trailing_newline {
-                                                        js_out
-                                                            .append(&"\n".into())
-                                                            .map_err(RunnerException::from)?;
-                                                    }
-                                                } else {
-                                                    js_out
-                                                        .append_latin1(&bytes)
-                                                        .map_err(RunnerException::from)?;
-                                                    if include_trailing_newline {
-                                                        js_out
-                                                            .append(&"\n".into())
-                                                            .map_err(RunnerException::from)?;
-                                                    }
-                                                }
-                                            }
-                                            Err(js_code) => {
-                                                if let Some(pos) = wrapper.find("%s") {
-                                                    if pos > 0 {
-                                                        js_out
-                                                            .append(&wrapper[..pos].into())
-                                                            .map_err(RunnerException::from)?;
-                                                    }
-                                                    js_out
-                                                        .append(&js_code)
-                                                        .map_err(RunnerException::from)?;
-                                                    let suffix_start = pos + 2;
-                                                    if suffix_start != wrapper.len() {
-                                                        js_out
-                                                            .append(&wrapper[suffix_start..].into())
-                                                            .map_err(RunnerException::from)?;
-                                                    }
-                                                    if include_trailing_newline {
-                                                        js_out
-                                                            .append(&"\n".into())
-                                                            .map_err(RunnerException::from)?;
-                                                    }
-                                                } else {
-                                                    js_out
-                                                        .append(&js_code)
-                                                        .map_err(RunnerException::from)?;
-                                                    if include_trailing_newline {
-                                                        js_out
-                                                            .append(&"\n".into())
-                                                            .map_err(RunnerException::from)?;
-                                                    }
-                                                }
-                                            }
+                // Rust-only (performance divergence): deduplicate `sourcesContent` reads & JSON
+                // escaping across chunks in this batch for source files referenced by >= 2 chunks,
+                // freeing each shared entry as soon as its final chunk writes it. Every chunk
+                // receives the full shared pool budget (no static `total_budget / N` starvation
+                // when chunk sizes are skewed) because all VLQ, `sourcesContent`, and `.js`
+                // writers cooperatively share the single persistent worker pool.
+                closure_jscomp::compiler::PreparedChunkOutput::share_escaped_sources_across(
+                    open_tasks.iter_mut().map(|(_, _, _, _, chunk)| chunk),
+                );
+                for (_, _, _, _, chunk) in &mut open_tasks {
+                    chunk.set_source_map_threads(total_budget);
+                }
+
+                let write_js_file =
+                    move |js_file: std::fs::File,
+                          wrapper: String,
+                          code: Result<Vec<u8>, closure_rhino::js_string::JsString>|
+                          -> std::thread::Result<Result<(), RunnerException>> {
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                            let mut js_out = crate::java_io::EncodedWriter::new(
+                                Box::new(std::io::BufWriter::with_capacity(256 * 1024, js_file)),
+                                legacy_charset,
+                            );
+                            use crate::java_io::{JavaAppendable as _, OutputWriter as _};
+                            match code {
+                                Ok(bytes) => {
+                                    if let Some(pos) = wrapper.find("%s") {
+                                        if pos > 0 {
+                                            js_out
+                                                .append(&wrapper[..pos].into())
+                                                .map_err(RunnerException::from)?;
                                         }
-                                        js_out.flush().map_err(RunnerException::from)?;
-                                        js_out.close().map_err(RunnerException::from)?;
+                                        js_out
+                                            .append_latin1(&bytes)
+                                            .map_err(RunnerException::from)?;
+                                        let suffix_start = pos + 2;
+                                        if suffix_start != wrapper.len() {
+                                            js_out
+                                                .append(&wrapper[suffix_start..].into())
+                                                .map_err(RunnerException::from)?;
+                                        }
+                                        if include_trailing_newline {
+                                            js_out
+                                                .append(&"\n".into())
+                                                .map_err(RunnerException::from)?;
+                                        }
+                                    } else {
+                                        js_out
+                                            .append_latin1(&bytes)
+                                            .map_err(RunnerException::from)?;
+                                        if include_trailing_newline {
+                                            js_out
+                                                .append(&"\n".into())
+                                                .map_err(RunnerException::from)?;
+                                        }
                                     }
-                                    let mut map_out = crate::java_io::EncodedWriter::new(
-                                        Box::new(std::io::BufWriter::with_capacity(
-                                            256 * 1024,
-                                            map_file,
-                                        )),
-                                        map_charset,
-                                    );
-                                    let mut writer =
-                                        crate::java_io::StreamingFmtWriter::new(&mut map_out);
-                                    let fmt_res = prepared_chunk.write_source_map(&mut writer);
-                                    writer.finish().map_err(RunnerException::from)?;
-                                    fmt_res.map_err(RunnerException::from)?;
-                                    use crate::java_io::OutputWriter as _;
-                                    map_out.flush().map_err(RunnerException::from)?;
-                                    map_out.close().map_err(RunnerException::from)?;
-                                    Ok::<(), RunnerException>(())
-                                }));
-                            done.push((idx, written));
+                                }
+                                Err(js_code) => {
+                                    if let Some(pos) = wrapper.find("%s") {
+                                        if pos > 0 {
+                                            js_out
+                                                .append(&wrapper[..pos].into())
+                                                .map_err(RunnerException::from)?;
+                                        }
+                                        js_out.append(&js_code).map_err(RunnerException::from)?;
+                                        let suffix_start = pos + 2;
+                                        if suffix_start != wrapper.len() {
+                                            js_out
+                                                .append(&wrapper[suffix_start..].into())
+                                                .map_err(RunnerException::from)?;
+                                        }
+                                        if include_trailing_newline {
+                                            js_out
+                                                .append(&"\n".into())
+                                                .map_err(RunnerException::from)?;
+                                        }
+                                    } else {
+                                        js_out.append(&js_code).map_err(RunnerException::from)?;
+                                        if include_trailing_newline {
+                                            js_out
+                                                .append(&"\n".into())
+                                                .map_err(RunnerException::from)?;
+                                        }
+                                    }
+                                }
+                            }
+                            js_out.flush().map_err(RunnerException::from)?;
+                            js_out.close().map_err(RunnerException::from)?;
+                            Ok::<(), RunnerException>(())
+                        }))
+                    };
+
+                let write_map_file =
+                    move |map_file: std::fs::File,
+                          mut prepared_chunk: closure_jscomp::compiler::PreparedChunkOutput|
+                          -> std::thread::Result<Result<(), RunnerException>> {
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                            let mut map_out = crate::java_io::EncodedWriter::new(
+                                Box::new(std::io::BufWriter::with_capacity(256 * 1024, map_file)),
+                                map_charset,
+                            );
+                            let mut writer = crate::java_io::StreamingFmtWriter::new(&mut map_out);
+                            let fmt_res = prepared_chunk.write_source_map(&mut writer);
+                            writer.finish().map_err(RunnerException::from)?;
+                            fmt_res.map_err(RunnerException::from)?;
+                            use crate::java_io::OutputWriter as _;
+                            map_out.flush().map_err(RunnerException::from)?;
+                            map_out.close().map_err(RunnerException::from)?;
+                            Ok::<(), RunnerException>(())
+                        }))
+                    };
+
+                if total_budget < 2 {
+                    for (js_file, map_file, wrapper, code, prepared_chunk) in open_tasks {
+                        match write_js_file(js_file, wrapper, code) {
+                            Ok(Ok(())) => {}
+                            Ok(Err(err)) => return Err(err),
+                            Err(panic) => std::panic::resume_unwind(panic),
                         }
-                        done
-                    },
-                )
-                .into_iter()
-                .flatten()
-                .collect::<Vec<_>>();
-                results.sort_unstable_by_key(|&(idx, _)| idx);
-                for (_, res) in results {
-                    match res {
-                        Ok(Ok(())) => {}
-                        Ok(Err(err)) => return Err(err),
-                        Err(panic) => std::panic::resume_unwind(panic),
+                        match write_map_file(map_file, prepared_chunk) {
+                            Ok(Ok(())) => {}
+                            Ok(Err(err)) => return Err(err),
+                            Err(panic) => std::panic::resume_unwind(panic),
+                        }
+                    }
+                } else {
+                    // Overlap `.js` writing and `.js.map` VLQ/sourcesContent streaming across all
+                    // chunks on the persistent worker pool; run the largest chunk's `.js.map` on
+                    // the calling thread so it starts streaming immediately, then check results in
+                    // exact chunk order (`.js` before `.js.map`).
+                    let largest_idx = open_tasks
+                        .iter()
+                        .enumerate()
+                        .max_by_key(|(_, (_, _, _, _, chunk))| {
+                            chunk
+                                .emitted_sources()
+                                .map_or(0, <[closure_rhino::js_string::JsString]>::len)
+                        })
+                        .map_or(0, |(idx, _)| idx);
+                    type WriteTaskResult = std::thread::Result<Result<(), RunnerException>>;
+                    type WriteHandle = closure_rhino::helper_threads::PoolHandle<WriteTaskResult>;
+                    let mut js_handles: Vec<WriteHandle> = Vec::with_capacity(open_tasks.len());
+                    let mut map_handles: Vec<Option<WriteHandle>> =
+                        Vec::with_capacity(open_tasks.len());
+                    let mut inline_map = None;
+                    for (idx, (js_file, map_file, wrapper, code, prepared_chunk)) in
+                        open_tasks.into_iter().enumerate()
+                    {
+                        js_handles.push(closure_rhino::helper_threads::spawn_on_pool(
+                            total_budget,
+                            move || write_js_file(js_file, wrapper, code),
+                        ));
+                        if idx == largest_idx {
+                            inline_map = Some((map_file, prepared_chunk));
+                            map_handles.push(None);
+                        } else {
+                            map_handles.push(Some(closure_rhino::helper_threads::spawn_on_pool(
+                                total_budget,
+                                move || write_map_file(map_file, prepared_chunk),
+                            )));
+                        }
+                    }
+                    let mut inline_res =
+                        inline_map.map(|(map_file, chunk)| write_map_file(map_file, chunk));
+                    let js_results: Vec<_> = js_handles.into_iter().map(|h| h.join()).collect();
+                    let map_results: Vec<_> = map_handles
+                        .into_iter()
+                        .map(|h| match h {
+                            Some(h) => h.join(),
+                            None => inline_res.take().unwrap(),
+                        })
+                        .collect();
+                    for (js_res, map_res) in js_results.into_iter().zip(map_results) {
+                        match js_res {
+                            Ok(Ok(())) => {}
+                            Ok(Err(err)) => return Err(err),
+                            Err(panic) => std::panic::resume_unwind(panic),
+                        }
+                        match map_res {
+                            Ok(Ok(())) => {}
+                            Ok(Err(err)) => return Err(err),
+                            Err(panic) => std::panic::resume_unwind(panic),
+                        }
                     }
                 }
             }
