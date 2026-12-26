@@ -326,12 +326,25 @@ pub(crate) struct CleanLeafInlineEntry {
 /// inlining in `Mode::LOCALS_ONLY`.
 pub(crate) struct CleanGlobalFn {
     stamp: DeepFunctionStamp,
+    /// When false, this entry did not consult side-effect flags (`canMoveModerately`) or exceed
+    /// tracked declarations, so it survives `accessor_summary` / `markPureFunctions` updates as
+    /// long as `structural_eq` and `checked_decls` still match.
+    flag_sensitive: bool,
+    checked_decls: Box<[(NodeId, bool)]>,
     /// The first NAME of each spelling in its parameters and body that is one of
     /// `InlineVarsCleanCache::hoisted_names`, once a run has looked for them: the names whose
     /// hoisted functions the traversal of the function would jump to if they are pending
     /// (`ReferenceCollector`). They are the same while the function is unchanged.
     /// With the `InlineVarsCleanCache::hoisted_names_round` they were looked for in.
     hoisted_hits: Option<(u32, Box<[NodeId]>)>,
+}
+
+/// Rust-only (performance divergence): an unchanged script known to perform no inlining and have
+/// no global-alias waits in `Mode::LOCALS_ONLY`.
+pub(crate) struct CleanLocalScript {
+    stamp: DeepFunctionStamp,
+    flag_sensitive: bool,
+    checked_decls: Box<[(NodeId, bool)]>,
 }
 
 /// Rust-only (performance divergence): cross-round cache of clean leaf functions for
@@ -344,6 +357,10 @@ pub(crate) struct InlineVarsCleanCache {
     /// including `let`/`const` blocks and `try`/`catch`) known to perform no inlining in
     /// `Mode::LOCALS_ONLY`.
     pub(crate) clean_locals_only_global_fns: LookupMap<NodeId, CleanGlobalFn>,
+    /// Rust-only (performance divergence): unchanged scripts known to perform no inlining and
+    /// have no global-alias waits in `Mode::LOCALS_ONLY`, skipped in O(1) in
+    /// `should_traverse_script` when `order_free_global_functions()` is active.
+    pub(crate) clean_locals_only_scripts: LookupMap<NodeId, CleanLocalScript>,
     /// Rust-only (performance divergence): the names of hoisted global functions that
     /// `CleanGlobalFn::hoisted_hits` were looked for with.
     hoisted_names: IndexSet<JsString>,
@@ -373,7 +390,10 @@ impl InlineVarsCleanCache {
                     // (`screened_kind == 1 | 2`) across `accessor_summary` / `RegExp` updates so
                     // `GatherGetterAndSetterProperties` does not force re-screening 50K+ functions.
                     self.clean_leaves.clear();
-                    self.clean_locals_only_global_fns.clear();
+                    self.clean_locals_only_global_fns
+                        .retain(|_, e| !e.flag_sensitive);
+                    self.clean_locals_only_scripts
+                        .retain(|_, e| !e.flag_sensitive);
                     self.motion_memos.clear();
                     self.clean_subtrees.evict_flag_sensitive();
                 }
@@ -383,7 +403,12 @@ impl InlineVarsCleanCache {
         self.env = Some(key);
     }
 
-    fn keep_clean_global_fn(compiler: &mut AbstractCompiler, fn_node: NodeId) {
+    fn keep_clean_global_fn(
+        compiler: &mut AbstractCompiler,
+        fn_node: NodeId,
+        flag_sensitive: bool,
+        checked_decls: Box<[(NodeId, bool)]>,
+    ) {
         let stamp = SyntacticScopeCache::deep_function_stamp(compiler, fn_node);
         compiler
             .inline_vars_clean_cache
@@ -392,6 +417,12 @@ impl InlineVarsCleanCache {
                 fn_node,
                 CleanGlobalFn {
                     stamp,
+                    flag_sensitive,
+                    checked_decls: if flag_sensitive {
+                        Box::new([])
+                    } else {
+                        checked_decls
+                    },
                     hoisted_hits: None,
                 },
             );
@@ -400,6 +431,7 @@ impl InlineVarsCleanCache {
     fn clear(&mut self) {
         self.clean_leaves.clear();
         self.clean_locals_only_global_fns.clear();
+        self.clean_locals_only_scripts.clear();
         self.motion_memos.clear();
         self.clean_subtrees.clear();
         self.clean_subtrees_seeded = false;
@@ -496,6 +528,14 @@ impl CompilerPass for InlineVariables {
         // Rust-only (performance divergence): vars declared in the externs are never inlined.
         callback.reuse_reference_sites();
         callback.skip_externs_when_unread();
+        // Rust-only (performance divergence): in `Mode::LOCALS_ONLY`, global variables are never
+        // collected or inlined, so traversing hoisted global functions in AST order instead of
+        // jumping across scripts preserves identical local-variable inlining and diagnostics when
+        // per-scope change timestamps are not being displayed.
+        if mode == Mode::LOCALS_ONLY && !compiler.get_change_tracker_ref().change_times_are_shown()
+        {
+            callback.order_free_global_functions();
+        }
         CompilerPass::process(&mut callback, compiler, externs, root);
         compiler.inline_vars_clean_cache.expert_counts[expert_mode_idx] =
             Some(callback.into_behavior().experts.len());
@@ -624,6 +664,45 @@ impl InlineVarAnalysis {
     }
 }
 
+/// Rust-only (performance divergence): open top-level function or script frame tracked for
+/// `Mode::LOCALS_ONLY` cross-round clean caching.
+struct LocalsOnlyFrame {
+    node: NodeId,
+    dirty: bool,
+    flag_sensitive: bool,
+    decls: Vec<(NodeId, bool)>,
+}
+
+impl LocalsOnlyFrame {
+    #[inline]
+    fn new(node: NodeId) -> Self {
+        Self {
+            node,
+            dirty: false,
+            flag_sensitive: false,
+            decls: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn merge_meta(&mut self, flag_sensitive: bool, decls: &[(NodeId, bool)]) {
+        if self.dirty {
+            return;
+        }
+        if flag_sensitive {
+            self.flag_sensitive = true;
+            self.decls.clear();
+        } else if !self.flag_sensitive {
+            if self.decls.len() + decls.len() > 64 {
+                self.flag_sensitive = true;
+                self.decls.clear();
+            } else {
+                self.decls.extend_from_slice(decls);
+            }
+        }
+    }
+}
+
 struct PendingLeafRecord {
     fn_node: NodeId,
     body: NodeId,
@@ -644,8 +723,12 @@ pub(crate) struct InliningBehavior {
     /// the function's body is left. Such a function is not recorded as a clean leaf.
     nested_dirty_fns: IndexSet<NodeId>,
     /// Rust-only (performance divergence): stack of active top-level functions in
-    /// `Mode::LOCALS_ONLY` (`(fn_node, did_inline)`).
-    global_fn_stack: Vec<(NodeId, bool)>,
+    /// `Mode::LOCALS_ONLY`.
+    global_fn_stack: Vec<LocalsOnlyFrame>,
+    /// Rust-only (performance divergence): currently traversed non-extern script in
+    /// `Mode::LOCALS_ONLY`, recorded in `clean_locals_only_scripts` if zero scopes inside it
+    /// inline or wait on a global alias.
+    current_locals_only_script: Option<LocalsOnlyFrame>,
     /// Rust-only (performance divergence): what the scope exits since the collector last asked
     /// did (`Behavior::take_scope_exit_report`).
     exit_report: ScopeExitReport,
@@ -776,30 +859,206 @@ impl Behavior for InliningBehavior {
         first
     }
 
+    fn skips_prescreened_global_functions(&self) -> bool {
+        self.use_cache
+            && self.mode == Mode::LOCALS_ONLY
+            && *SKIP_EXTERN_MODE != SkipExternMode::Verify
+    }
+
+    fn record_clean_global_function(
+        &mut self,
+        compiler: &mut AbstractCompiler,
+        fn_node: NodeId,
+        flag_sensitive: bool,
+        decls: &[(NodeId, bool)],
+    ) {
+        if self.use_cache && self.mode == Mode::LOCALS_ONLY {
+            if let Some(script_frame) = &mut self.current_locals_only_script {
+                script_frame.merge_meta(flag_sensitive, decls);
+            }
+            let boxed: Box<[(NodeId, bool)]> = if flag_sensitive || decls.is_empty() {
+                Box::new([])
+            } else {
+                decls.into()
+            };
+            InlineVarsCleanCache::keep_clean_global_fn(compiler, fn_node, flag_sensitive, boxed);
+        }
+    }
+
+    fn can_skip_script(&self, compiler: &mut AbstractCompiler, script: NodeId) -> bool {
+        if !self.use_cache
+            || self.mode != Mode::LOCALS_ONLY
+            || *SKIP_EXTERN_MODE == SkipExternMode::Verify
+            || crate::reference_collector::clean_subtrees_verifying()
+        {
+            return false;
+        }
+        if !compiler
+            .inline_vars_clean_cache
+            .clean_locals_only_scripts
+            .contains_key(&script)
+        {
+            return false;
+        }
+        let now = SyntacticScopeCache::deep_function_stamp(compiler, script);
+        let (exact_ok, check_decls) = {
+            let Some(entry) = compiler
+                .inline_vars_clean_cache
+                .clean_locals_only_scripts
+                .get(&script)
+            else {
+                return false;
+            };
+            if entry.stamp == now
+                || (!entry.flag_sensitive
+                    && entry.checked_decls.is_empty()
+                    && now.structural_eq(entry.stamp))
+            {
+                (true, false)
+            } else {
+                (
+                    false,
+                    !entry.flag_sensitive && now.structural_eq(entry.stamp),
+                )
+            }
+        };
+        if exact_ok {
+            return true;
+        }
+        if check_decls {
+            let ok = compiler
+                .inline_vars_clean_cache
+                .clean_locals_only_scripts
+                .get(&script)
+                .is_some_and(|entry| {
+                    entry
+                        .checked_decls
+                        .iter()
+                        .all(|&(d, was)| Self::is_decl_const_flag(&compiler.ast, d) == was)
+                });
+            if ok {
+                if let Some(entry) = compiler
+                    .inline_vars_clean_cache
+                    .clean_locals_only_scripts
+                    .get_mut(&script)
+                {
+                    entry.stamp = now;
+                }
+                return true;
+            }
+        }
+        compiler
+            .inline_vars_clean_cache
+            .clean_locals_only_scripts
+            .remove(&script);
+        false
+    }
+
+    fn can_skip_top_level_statement(&self, ast: &Ast, n: NodeId) -> bool {
+        if self.mode != Mode::LOCALS_ONLY || *SKIP_EXTERN_MODE == SkipExternMode::Verify {
+            return false;
+        }
+        let toks = n.subtree_tokens(ast);
+        !toks.may_have_function_or_class() && (!toks.may_have_declaration() || n.is_var(ast))
+    }
+
+    fn on_global_function_skipped(&mut self, compiler: &AbstractCompiler, fn_node: NodeId) {
+        if self.use_cache
+            && self.mode == Mode::LOCALS_ONLY
+            && let Some(script_frame) = &mut self.current_locals_only_script
+        {
+            if let Some(entry) = compiler
+                .inline_vars_clean_cache
+                .clean_locals_only_global_fns
+                .get(&fn_node)
+            {
+                script_frame.merge_meta(entry.flag_sensitive, &entry.checked_decls);
+            } else {
+                script_frame.merge_meta(true, &[]);
+            }
+        }
+    }
+
     fn can_skip_global_function_if_no_pending_hoist(
         &self,
         compiler: &mut AbstractCompiler,
         fn_node: NodeId,
     ) -> bool {
-        if !self.use_cache || self.mode != Mode::LOCALS_ONLY {
+        if !self.use_cache
+            || self.mode != Mode::LOCALS_ONLY
+            || *SKIP_EXTERN_MODE == SkipExternMode::Verify
+            || crate::reference_collector::clean_subtrees_verifying()
+        {
             return false;
         }
-        let Some(stamp) = compiler
+        if compiler
             .inline_vars_clean_cache
             .clean_locals_only_global_fns
-            .get(&fn_node)
-            .map(|kept| kept.stamp)
-        else {
-            return false;
-        };
-        let current = SyntacticScopeCache::deep_function_stamp_is_current(compiler, fn_node, stamp);
-        if !current {
+            .contains_key(&fn_node)
+        {
+            let now = SyntacticScopeCache::deep_function_stamp(compiler, fn_node);
+            let (exact_ok, check_decls) = {
+                let entry = compiler
+                    .inline_vars_clean_cache
+                    .clean_locals_only_global_fns
+                    .get(&fn_node)
+                    .unwrap();
+                if entry.stamp == now
+                    || (!entry.flag_sensitive
+                        && entry.checked_decls.is_empty()
+                        && now.structural_eq(entry.stamp))
+                {
+                    (true, false)
+                } else {
+                    (
+                        false,
+                        !entry.flag_sensitive && now.structural_eq(entry.stamp),
+                    )
+                }
+            };
+            let current = if exact_ok {
+                true
+            } else if check_decls {
+                let ok = compiler
+                    .inline_vars_clean_cache
+                    .clean_locals_only_global_fns
+                    .get(&fn_node)
+                    .is_some_and(|entry| {
+                        entry
+                            .checked_decls
+                            .iter()
+                            .all(|&(d, was)| Self::is_decl_const_flag(&compiler.ast, d) == was)
+                    });
+                if ok
+                    && let Some(entry) = compiler
+                        .inline_vars_clean_cache
+                        .clean_locals_only_global_fns
+                        .get_mut(&fn_node)
+                {
+                    entry.stamp = now;
+                }
+                ok
+            } else {
+                false
+            };
+            if current {
+                return true;
+            }
             compiler
                 .inline_vars_clean_cache
                 .clean_locals_only_global_fns
                 .remove(&fn_node);
         }
-        current
+        SyntacticScopeCache::drain_changes(compiler);
+        if compiler
+            .inline_vars_clean_cache
+            .clean_subtrees
+            .is_clean_peek(&compiler.ast, &compiler.syntactic_scope_cache, fn_node)
+        {
+            InlineVarsCleanCache::keep_clean_global_fn(compiler, fn_node, true, Box::new([]));
+            return true;
+        }
+        false
     }
 
     fn hoisted_names_collected(&self, compiler: &mut AbstractCompiler, names: &IndexSet<JsString>) {
@@ -878,12 +1137,12 @@ impl Behavior for InliningBehavior {
         n: NodeId,
         _parent: Option<NodeId>,
     ) {
-        if self.use_cache
-            && self.mode == Mode::LOCALS_ONLY
-            && n.is_function(t)
-            && t.in_global_scope()
-        {
-            self.global_fn_stack.push((n, false));
+        if self.use_cache && self.mode == Mode::LOCALS_ONLY {
+            if n.is_function(t) && t.in_global_scope() {
+                self.global_fn_stack.push(LocalsOnlyFrame::new(n));
+            } else if n.is_script(t) && !n.is_from_externs(t) {
+                self.current_locals_only_script = Some(LocalsOnlyFrame::new(n));
+            }
         }
     }
 
@@ -895,11 +1154,50 @@ impl Behavior for InliningBehavior {
         _added_reference: Option<&Reference>,
     ) {
         // Rust-only (performance divergence): if `try_skip_clean_subtree` skipped a top-level
-        // function in `Mode::LOCALS_ONLY`, `after_exit_scope` did not run; pop and record it here.
-        if self.global_fn_stack.last().is_some_and(|&(f, _)| f == n) {
-            let (fn_node, dirty) = self.global_fn_stack.pop().unwrap();
-            if self.use_cache && self.mode == Mode::LOCALS_ONLY && !dirty {
-                InlineVarsCleanCache::keep_clean_global_fn(t.get_compiler(), fn_node);
+        // function in `Mode::LOCALS_ONLY`, `after_exit_scope` did not run; pop and record it here
+        // using its actual flag sensitivity and checked declarations from `clean_subtrees`.
+        if let Some(frame) = self.global_fn_stack.pop_if(|f| f.node == n) {
+            if self.use_cache && self.mode == Mode::LOCALS_ONLY && !frame.dirty {
+                let (flag_sensitive, decls) = t
+                    .get_compiler()
+                    .inline_vars_clean_cache
+                    .clean_subtrees
+                    .peek_flag_meta(frame.node)
+                    .unwrap_or_else(|| (true, Box::new([])));
+                if let Some(script_frame) = &mut self.current_locals_only_script {
+                    script_frame.merge_meta(flag_sensitive, &decls);
+                }
+                InlineVarsCleanCache::keep_clean_global_fn(
+                    t.get_compiler(),
+                    frame.node,
+                    flag_sensitive,
+                    decls,
+                );
+            }
+        } else if self
+            .current_locals_only_script
+            .as_ref()
+            .is_some_and(|f| f.node == n)
+        {
+            let frame = self.current_locals_only_script.take().unwrap();
+            if self.use_cache && self.mode == Mode::LOCALS_ONLY && !frame.dirty {
+                let compiler = t.get_compiler();
+                let stamp = SyntacticScopeCache::deep_function_stamp(compiler, frame.node);
+                compiler
+                    .inline_vars_clean_cache
+                    .clean_locals_only_scripts
+                    .insert(
+                        frame.node,
+                        CleanLocalScript {
+                            stamp,
+                            flag_sensitive: frame.flag_sensitive,
+                            checked_decls: if frame.flag_sensitive {
+                                Box::new([])
+                            } else {
+                                frame.decls.into_boxed_slice()
+                            },
+                        },
+                    );
             }
         }
     }
@@ -925,6 +1223,13 @@ impl AliasInlineRetryHandler {
 }
 
 impl InliningBehavior {
+    #[inline]
+    fn is_decl_const_flag(ast: &Ast, decl: NodeId) -> bool {
+        decl.is_declared_constant_var(ast)
+            || decl.is_inferred_constant_var(ast)
+            || decl.get_boolean_prop(ast, NodeId::IS_CONSTANT_NAME)
+    }
+
     fn new(mode: Mode, use_cache: bool, export_tests_are_pure: bool, experts: usize) -> Self {
         Self {
             mode,
@@ -934,6 +1239,7 @@ impl InliningBehavior {
             pending_leaf: None,
             nested_dirty_fns: IndexSet::default(),
             global_fn_stack: Vec::new(),
+            current_locals_only_script: None,
             exit_report: ScopeExitReport::default(),
             current_scope_handled_var_analyses_map: HandledVarAnalyses::default(),
             var_to_alias_retry_handlers_map: IndexMap::<_, _>::default(),
@@ -1083,6 +1389,9 @@ impl InliningBehavior {
         self.checked_decls_scratch.clear();
         let scope = t.get_scope();
         let compiler = t.get_compiler();
+        let scope_root = scope.get_root_node(compiler);
+        self.current_scope_handled_var_analyses_map
+            .set_scope_root(scope_root);
         let track_checked_decls = self.use_cache && !scope.is_global(compiler);
         let track_clean_leaves =
             self.use_cache && !crate::reference_collector::clean_subtrees_enabled();
@@ -1209,10 +1518,13 @@ impl InliningBehavior {
                 // We need to wait for the aliased variable to be handled.
                 let retry_handler = AliasInlineRetryHandler::new(v, expert);
                 let aliased_var = analysis.get_aliased_var();
-                if aliased_var.is_global(compiler)
-                    && let Some((_, dirty)) = self.global_fn_stack.last_mut()
-                {
-                    *dirty = true;
+                if aliased_var.is_global(compiler) {
+                    if let Some(frame) = self.global_fn_stack.last_mut() {
+                        frame.dirty = true;
+                    }
+                    if let Some(frame) = &mut self.current_locals_only_script {
+                        frame.dirty = true;
+                    }
                 }
                 if let Some(fn_scope) = nested_fn_scope
                     && !Self::scope_is_in_function(
@@ -1324,24 +1636,37 @@ impl InliningBehavior {
                 .clean_leaves
                 .insert(pending.fn_node, CleanLeafInlineEntry { fn_stamp, free });
         }
-        if self.current_scope_did_inline
-            && let Some((_, dirty)) = self.global_fn_stack.last_mut()
-        {
-            *dirty = true;
-        }
         if self.current_scope_did_inline {
+            if let Some(frame) = self.global_fn_stack.last_mut() {
+                frame.dirty = true;
+            }
+            if let Some(frame) = &mut self.current_locals_only_script {
+                frame.dirty = true;
+            }
             self.exit_report.changed = true;
+        } else if self.use_cache && self.mode == Mode::LOCALS_ONLY {
+            let fs = self.exit_report.flag_sensitive;
+            if let Some(frame) = self.global_fn_stack.last_mut() {
+                frame.merge_meta(fs, &self.checked_decls_scratch);
+            } else if let Some(script_frame) = &mut self.current_locals_only_script {
+                script_frame.merge_meta(fs, &self.checked_decls_scratch);
+            }
         }
         let scope_root = scope.get_root_node(compiler);
-        if self
-            .global_fn_stack
-            .last()
-            .is_some_and(|&(fn_node, _)| fn_node == scope_root)
+        if let Some(frame) = self.global_fn_stack.pop_if(|f| f.node == scope_root)
+            && self.use_cache
+            && self.mode == Mode::LOCALS_ONLY
+            && !frame.dirty
         {
-            let (fn_node, dirty) = self.global_fn_stack.pop().unwrap();
-            if self.use_cache && self.mode == Mode::LOCALS_ONLY && !dirty {
-                InlineVarsCleanCache::keep_clean_global_fn(compiler, fn_node);
+            if let Some(script_frame) = &mut self.current_locals_only_script {
+                script_frame.merge_meta(frame.flag_sensitive, &frame.decls);
             }
+            InlineVarsCleanCache::keep_clean_global_fn(
+                compiler,
+                frame.node,
+                frame.flag_sensitive,
+                frame.decls.into_boxed_slice(),
+            );
         }
     }
 
@@ -1434,7 +1759,7 @@ impl InliningBehavior {
             new_analysis.perform_inline(compiler, &self.experts);
         }
         self.current_scope_handled_var_analyses_map
-            .insert(handler.v, new_analysis);
+            .insert_from_retry(compiler, handler.v, new_analysis);
         self.retry_aliases(compiler, handler.v, new_analysis);
     }
 
@@ -2030,14 +2355,23 @@ impl InliningBehavior {
 /// and scope root must find the same result, including a completion from a nested scope.
 #[derive(Default)]
 struct HandledVarAnalyses {
+    scope_root: Option<NodeId>,
+    has_other_scope_entries: bool,
     pending: Vec<(VarId, InlineVarAnalysis)>,
     indexed: LookupMap<VarKey, InlineVarAnalysis>,
 }
 
 impl HandledVarAnalyses {
     fn clear(&mut self) {
+        self.scope_root = None;
+        self.has_other_scope_entries = false;
         self.pending.clear();
         self.indexed.clear();
+    }
+
+    #[inline]
+    fn set_scope_root(&mut self, scope_root: NodeId) {
+        self.scope_root = Some(scope_root);
     }
 
     /// Room for `vars` more analyses. An empty table too small is made anew rather than grown
@@ -2059,7 +2393,26 @@ impl HandledVarAnalyses {
         self.pending.push((var, analysis));
     }
 
+    fn insert_from_retry(
+        &mut self,
+        compiler: &AbstractCompiler,
+        var: VarId,
+        analysis: InlineVarAnalysis,
+    ) {
+        if self.scope_root != Some(var.get_scope_root(compiler)) {
+            self.has_other_scope_entries = true;
+        }
+        self.pending.push((var, analysis));
+    }
+
     fn get(&mut self, compiler: &AbstractCompiler, var: VarId) -> Option<InlineVarAnalysis> {
+        if !self.has_other_scope_entries
+            && self
+                .scope_root
+                .is_some_and(|root| var.get_scope_root(compiler) != root)
+        {
+            return None;
+        }
         for (completed, analysis) in self.pending.drain(..) {
             self.indexed
                 .insert(VarKey::of(compiler, completed), analysis);

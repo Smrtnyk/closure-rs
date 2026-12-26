@@ -18,7 +18,7 @@
 //! block whose descendants use NodeTraversal's plain child loop. The block itself still
 //! runs through NodeTraversal, including scope creation and its mutating exit callback.
 
-use super::clean_subtree::{CacheLookup, CacheOf, CleanSubtreeCache};
+use super::clean_subtree::{CacheOf, CleanSubtreeCache};
 use super::leaf_screen::{self, LeafScreen, ScreenEnv};
 use super::tree_screen::{Items, Screened, TreeScreener};
 use crate::abstract_compiler::AbstractCompiler;
@@ -29,7 +29,7 @@ use crate::js_error::JSError;
 use crate::node_util::NodeUtil;
 use crate::parallel_parse::ParallelAnalysisMode;
 use crate::reference::Reference;
-use crate::syntactic_scope_cache::{DeepFunctionStamp, SyntacticScopeCache};
+use crate::syntactic_scope_cache::SyntacticScopeCache;
 use crate::variable_reference_check::{
     BLOCKLESS_DECLARATION_FORBIDDEN_STATEMENTS, DECLARATION_NOT_DIRECTLY_IN_BLOCK, EARLY_REFERENCE,
     EARLY_REFERENCE_ERROR, REASSIGNED_CONSTANT, REDECLARED_VARIABLE, REDECLARED_VARIABLE_ERROR,
@@ -38,7 +38,8 @@ use closure_rhino::fast_hash::{LookupMap, LookupSet};
 use closure_rhino::js_string::JsString;
 use closure_rhino::node::{Ast, NodeId};
 use closure_rhino::token::Token;
-use std::sync::{Arc, LazyLock};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, LazyLock, OnceLock};
 
 /// Rust-only (performance divergence): `CLOSURE_RS_VRC_PARALLEL_LEAF=off` disables parallel
 /// `&Ast` leaf-function analysis for `VariableReferenceCheck` and `InferConsts`; `=verify` runs
@@ -73,20 +74,20 @@ pub(super) const FREE_REF_LVALUE_BIT: u32 = 1 << 31;
 /// Rust-only (performance divergence): precomputed `VariableReferenceCheck` result for a single
 /// leaf or bottom-up non-leaf function, produced on `&Ast` workers before traversal begins.
 pub(crate) struct PrecomputedVrcLeaf {
-    pub(crate) body_stamp: u32,
-    pub(crate) deep_stamp: Option<DeepFunctionStamp>,
     pub(crate) diags: Box<[VrcLeafDiag]>,
     pub(crate) infer_consts_decisions: Box<[(NodeId, bool, bool)]>,
     pub(crate) free_first_names: Box<[NodeId]>,
     pub(crate) free_refs: Box<[(NodeId, u32)]>,
     pub(crate) has_free_lvalues: bool,
+    /// True when all diagnostics and `infer_consts_decisions` are emitted at function/body exit
+    /// (i.e. none exist, or the function has neither nested functions nor nested lexical scopes),
+    /// so an inner hoisted-function jump triggered by `free_refs` keeps exact output order.
+    pub(crate) all_outputs_at_exit: bool,
 }
 
 /// Rust-only (performance divergence): precomputed `InferConsts` result for a single leaf or
 /// bottom-up non-leaf function, produced on `&Ast` workers before traversal begins.
 pub(crate) struct PrecomputedInferConstLeaf {
-    pub(crate) body_stamp: u32,
-    pub(crate) deep_stamp: Option<DeepFunctionStamp>,
     pub(crate) flag_updates: Box<[(NodeId, bool, bool)]>,
     pub(crate) free_first_names: Box<[NodeId]>,
     pub(crate) free_refs: Box<[(NodeId, u32)]>,
@@ -1307,7 +1308,6 @@ impl FunctionReferenceCache {
         plan: PrecomputePlan,
     ) -> PrecomputeOutput {
         const IIFE_SPLIT_CHARS: usize = 16_000;
-        const MAX_BOTTOM_UP_HEIGHT: u16 = 2;
 
         fn unwrap_splittable_iife(
             ast: &Ast,
@@ -1370,11 +1370,18 @@ impl FunctionReferenceCache {
 
         type SplitIifeSpan = (NodeId, NodeId, usize, usize);
 
-        fn split_units_with_iifes(ast: &Ast, root: NodeId) -> (Vec<NodeId>, Vec<SplitIifeSpan>) {
+        fn split_units_with_iifes(
+            ast: &Ast,
+            root: NodeId,
+            skip_externs: bool,
+        ) -> (Vec<NodeId>, Vec<SplitIifeSpan>) {
             let top_units = crate::parallel_parse::statement_units(ast, root);
             let mut units = Vec::with_capacity(top_units.len());
             let mut split_iifes = Vec::new();
             for stmt in top_units {
+                if skip_externs && stmt.is_from_externs(ast) {
+                    continue;
+                }
                 if let Some((call_node, fn_node, body, assign_lhs)) =
                     unwrap_splittable_iife(ast, stmt)
                 {
@@ -1478,7 +1485,7 @@ impl FunctionReferenceCache {
                 && root_chars >= 1_000_000
                 && crate::parallel_parse::parallel_thread_count(usize::MAX, 2, 8) > 1
             {
-                let (units, _) = split_units_with_iifes(ast, root);
+                let (units, _) = split_units_with_iifes(ast, root, skip_externs);
                 let threads = crate::parallel_parse::parallel_thread_count_for_chars(
                     units.len(),
                     2,
@@ -1509,6 +1516,7 @@ impl FunctionReferenceCache {
         fn collect_functions_in_post_order(
             ast: &Ast,
             mut n: NodeId,
+            skip_externs: bool,
             out: &mut Vec<(NodeId, u32)>,
         ) -> u32 {
             let mut count = 0u32;
@@ -1516,7 +1524,14 @@ impl FunctionReferenceCache {
                 if !n.subtree_tokens(ast).may_have_function_or_class() {
                     return count;
                 }
-                let is_function = n.is_function(ast);
+                let token = n.get_token(ast);
+                if skip_externs
+                    && (token == Token::FUNCTION || token == Token::SCRIPT)
+                    && n.is_from_externs(ast)
+                {
+                    return count;
+                }
+                let is_function = token == Token::FUNCTION;
                 let mut inner = 0u32;
                 let mut child = n.get_first_child(ast);
                 let mut tail = None;
@@ -1527,7 +1542,7 @@ impl FunctionReferenceCache {
                             tail = Some(c);
                             break;
                         }
-                        inner += collect_functions_in_post_order(ast, c, out);
+                        inner += collect_functions_in_post_order(ast, c, skip_externs, out);
                     }
                     child = next;
                 }
@@ -1554,7 +1569,7 @@ impl FunctionReferenceCache {
                 && root_chars >= 1_000_000
                 && crate::parallel_parse::parallel_thread_count(usize::MAX, 2, 8) > 1
             {
-                let (units, split_iifes) = split_units_with_iifes(ast, root);
+                let (units, split_iifes) = split_units_with_iifes(ast, root, false);
                 let threads = crate::parallel_parse::parallel_thread_count_for_chars(
                     units.len(),
                     2,
@@ -1568,7 +1583,7 @@ impl FunctionReferenceCache {
                         threads,
                         &units,
                         |unit, out| {
-                            collect_functions_in_post_order(ast, unit, out);
+                            collect_functions_in_post_order(ast, unit, false, out);
                         },
                     )
                 {
@@ -1577,197 +1592,109 @@ impl FunctionReferenceCache {
                 }
             }
             let mut out = Vec::new();
-            collect_functions_in_post_order(ast, root, &mut out);
+            collect_functions_in_post_order(ast, root, false, &mut out);
             (out, Vec::new())
         }
 
-        fn collect_functions_by_height_in(
-            ast: &Ast,
-            mut n: NodeId,
-            include_empty: bool,
-            skip_externs: bool,
-            out: &mut Vec<(u16, NodeId, NodeId)>,
-        ) -> Option<u16> {
-            let mut max_child: Option<u16> = None;
-            loop {
-                if !n.subtree_tokens(ast).may_have_function_or_class() {
-                    return max_child;
-                }
-                let token = n.get_token(ast);
-                if token == Token::FUNCTION {
-                    if skip_externs && n.is_from_externs(ast) {
-                        return max_child;
-                    }
-                    let mut fn_max: Option<u16> = None;
-                    let mut child = n.get_first_child(ast);
-                    while let Some(c) = child {
-                        if (c.get_first_child(ast).is_some() || c.is_function(ast))
-                            && let Some(h) = collect_functions_by_height_in(
-                                ast,
-                                c,
-                                include_empty,
-                                skip_externs,
-                                out,
-                            )
-                        {
-                            fn_max = Some(fn_max.map_or(h, |prev| prev.max(h)));
-                        }
-                        child = c.get_next(ast);
-                    }
-                    let height = fn_max.map_or(0, |h| h.saturating_add(1));
-                    if let Some(body) = n.get_last_child(ast)
-                        && body.is_block(ast)
-                    {
-                        if height <= MAX_BOTTOM_UP_HEIGHT {
-                            if include_empty || body.has_children(ast) {
-                                out.push((height, n, body));
-                            }
-                        } else if body.has_children(ast) {
-                            out.push((MAX_BOTTOM_UP_HEIGHT + 1, n, body));
-                        }
-                    }
-                    return Some(max_child.map_or(height, |prev| prev.max(height)));
-                }
-                if skip_externs && token == Token::SCRIPT && n.is_from_externs(ast) {
-                    return max_child;
-                }
-                let mut child = n.get_first_child(ast);
-                let mut tail = None;
-                while let Some(c) = child {
-                    let next = c.get_next(ast);
-                    if c.get_first_child(ast).is_some() || c.is_function(ast) {
-                        if next.is_none() {
-                            tail = Some(c);
-                            break;
-                        }
-                        if let Some(h) =
-                            collect_functions_by_height_in(ast, c, include_empty, skip_externs, out)
-                        {
-                            max_child = Some(max_child.map_or(h, |prev| prev.max(h)));
-                        }
-                    }
-                    child = next;
-                }
-                match tail {
-                    Some(c) => n = c,
-                    None => return max_child,
-                }
-            }
-        }
-
-        /// Collects all candidate functions under `root` grouped by function nesting height
-        /// (`0` = leaf, `1..=MAX_BOTTOM_UP_HEIGHT` = non-leaf bottom-up levels, and
-        /// `MAX_BOTTOM_UP_HEIGHT + 1` = deeper non-leaf bodies whose delegating sites can be
-        /// precomputed in parallel).
-        fn collect_all_functions_by_height(
+        /// Rust-only (performance divergence): collects every `FUNCTION` under `root` in a single
+        /// exact post-order list `(fn_node, direct_child_fn_count)`, including split giant IIFEs
+        /// immediately after their contiguous child unit spans so arbitrary-height bottom-up DAG
+        /// analysis covers the entire program in one parallel wave.
+        fn collect_all_functions_in_post_order_with_iifes(
             ast: &Ast,
             root: NodeId,
-            include_empty: bool,
             skip_externs: bool,
-        ) -> Vec<Vec<(NodeId, NodeId)>> {
-            let mut levels: Vec<Vec<(NodeId, NodeId)>> =
-                vec![Vec::new(); (MAX_BOTTOM_UP_HEIGHT as usize) + 2];
+        ) -> Vec<(NodeId, u32)> {
             let root_chars = crate::parallel_parse::root_source_chars(ast, root);
             if *crate::parallel_parse::PARALLEL_ANALYSIS != ParallelAnalysisMode::Off
-                && root_chars >= 1_000_000
+                && root_chars >= 250_000
                 && crate::parallel_parse::parallel_thread_count(usize::MAX, 2, 8) > 1
             {
-                let (units, split_iifes) = split_units_with_iifes(ast, root);
+                let (units, split_iifes) = split_units_with_iifes(ast, root, skip_externs);
                 let threads = crate::parallel_parse::parallel_thread_count_for_chars(
                     units.len(),
                     2,
                     root_chars,
-                    500_000,
+                    250_000,
                     8,
                 );
                 if threads > 1 {
                     let batches = crate::parallel_parse::run_scoped_indexed(
-                        "closure-reffns-h",
+                        "closure-reffns-dag",
                         threads,
                         &units,
                         |_idx, &unit| {
                             let mut fns = Vec::new();
-                            let max_h = collect_functions_by_height_in(
-                                ast,
-                                unit,
-                                include_empty,
-                                skip_externs,
-                                &mut fns,
-                            );
-                            if fns.is_empty() && max_h.is_none() {
-                                None
-                            } else {
-                                Some((max_h, fns))
-                            }
+                            let top =
+                                collect_functions_in_post_order(ast, unit, skip_externs, &mut fns);
+                            (!fns.is_empty()).then_some((top, fns))
                         },
                     );
-                    let mut unit_max_h: Vec<Option<u16>> = if split_iifes.is_empty() {
-                        Vec::new()
-                    } else {
-                        vec![None; units.len()]
-                    };
+                    let mut unit_tops: Vec<u32> = vec![0; units.len()];
+                    let mut unit_fns: Vec<Vec<(NodeId, u32)>> = vec![Vec::new(); units.len()];
+                    let mut total_fns = split_iifes.len();
                     for batch in batches {
-                        for (idx, (max_h, fns)) in batch {
-                            if !unit_max_h.is_empty() {
-                                unit_max_h[idx] = max_h;
-                            }
-                            for (h, fn_node, body) in fns {
-                                levels[h as usize].push((fn_node, body));
-                            }
+                        for (idx, (top, fns)) in batch {
+                            total_fns += fns.len();
+                            unit_tops[idx] = top;
+                            unit_fns[idx] = fns;
                         }
                     }
-                    for (fn_node, body, start, end) in split_iifes {
-                        if skip_externs && fn_node.is_from_externs(ast) {
-                            continue;
+                    let mut all_fns = Vec::with_capacity(total_fns);
+                    let mut iife_idx = 0usize;
+                    for (u, mut fns) in unit_fns.into_iter().enumerate() {
+                        all_fns.append(&mut fns);
+                        if iife_idx < split_iifes.len() && u + 1 == split_iifes[iife_idx].3 {
+                            let (fn_node, _body, start, end) = split_iifes[iife_idx];
+                            let kids: u32 = unit_tops[start..end].iter().copied().sum();
+                            all_fns.push((fn_node, kids));
+                            iife_idx += 1;
                         }
-                        let mut max_child: Option<u16> = None;
-                        for &h in &unit_max_h[start..end] {
-                            if let Some(h) = h {
-                                max_child = Some(max_child.map_or(h, |prev| prev.max(h)));
-                            }
-                        }
-                        let height = max_child.map_or(0, |h| h.saturating_add(1));
-                        let bucket = height.min(MAX_BOTTOM_UP_HEIGHT + 1);
-                        levels[bucket as usize].push((fn_node, body));
                     }
-                    return levels;
+                    debug_assert_eq!(iife_idx, split_iifes.len());
+                    return all_fns;
                 }
             }
             let mut out = Vec::new();
-            collect_functions_by_height_in(ast, root, include_empty, skip_externs, &mut out);
-            for (h, fn_node, body) in out {
-                levels[h as usize].push((fn_node, body));
-            }
-            levels
+            collect_functions_in_post_order(ast, root, skip_externs, &mut out);
+            out
         }
 
         /// The functions among `changed` that `cache` does not know as they are now, and those
         /// around them: what a function is depends on all functions in it.
+        ///
+        /// Rust-only (performance divergence): deduplicates changed roots, refreshes flag-only
+        /// hits and evicts stale entries in place via `is_miss_or_evict` with zero `drain_changes`
+        /// or `Arc::clone` traffic, and stops climbing at already-visited clean ancestors when
+        /// `kid.is_none()`.
         fn changed_functions_and_those_around(
-            compiler: &mut AbstractCompiler,
-            cache: CacheOf,
+            ast: &Ast,
+            stamps: &SyntacticScopeCache,
+            kept: &mut CleanSubtreeCache,
             changed: Vec<NodeId>,
         ) -> Items {
             let mut items = Items::default();
+            let mut seen_start: LookupSet<NodeId> = LookupSet::default();
+            let mut visited_clean: LookupSet<NodeId> = LookupSet::default();
             for fn_node in changed {
-                if !fn_node.is_function(compiler) {
+                if !fn_node.is_function(ast) || !seen_start.insert(fn_node) {
                     continue;
                 }
                 let mut kid = None;
                 let mut n = fn_node;
                 // A function that is itself the root of a detached tree is none to screen.
-                while let Some(parent) = n.get_parent(compiler) {
-                    if n.is_function(compiler) {
-                        if matches!(
-                            CleanSubtreeCache::lookup(compiler, cache, n),
-                            CacheLookup::Miss
-                        ) {
+                while let Some(parent) = n.get_parent(ast) {
+                    if n.is_function(ast) {
+                        if kept.is_miss_or_evict(ast, stamps, n) {
                             let (index, seen) = items.add_around(n, kid);
                             if seen {
                                 break;
                             }
                             kid = Some(index);
                         } else {
+                            if kid.is_none() && !visited_clean.insert(n) {
+                                break;
+                            }
                             kid = None;
                         }
                     }
@@ -1777,50 +1704,203 @@ impl FunctionReferenceCache {
             items
         }
 
-        fn precompute_delegating_bodies_parallel(
+        const DAG_NONE: u32 = u32::MAX;
+
+        struct DagItem {
+            fn_node: NodeId,
+            parent: u32,
+            kids: u32,
+            size: u32,
+        }
+
+        struct DagDone<L> {
+            fresh_sites: Option<(NodeId, u32, Option<Arc<FunctionBodySites>>)>,
+            leaf: Option<L>,
+        }
+
+        fn build_dag(post_order: &[(NodeId, u32)]) -> (Vec<DagItem>, Vec<u32>) {
+            let mut items: Vec<DagItem> = Vec::with_capacity(post_order.len());
+            let mut leaves: Vec<u32> = Vec::with_capacity(post_order.len());
+            for (i, &(fn_node, kids)) in post_order.iter().enumerate() {
+                let mut size = 1u32;
+                for _ in 0..kids {
+                    let kid = &mut items[i - size as usize];
+                    kid.parent = i as u32;
+                    size += kid.size;
+                }
+                items.push(DagItem {
+                    fn_node,
+                    parent: DAG_NONE,
+                    kids,
+                    size,
+                });
+                if kids == 0 {
+                    leaves.push(i as u32);
+                }
+            }
+            (items, leaves)
+        }
+
+        fn run_bottom_up_dag<L: Send + Sync>(
             compiler: &mut AbstractCompiler,
-            fns: &[(NodeId, NodeId)],
-            skip_externs: bool,
+            post_order: &[(NodeId, u32)],
+            threads: usize,
+            thread_name: &'static str,
+            compute_fn: impl Fn(&Ast, NodeId, Option<&FunctionBodySites>, &[&L]) -> Option<L> + Sync,
+            can_guarantee_skip: impl Fn(&Ast, NodeId, &L) -> bool,
+            out_map: &mut LookupMap<NodeId, L>,
         ) {
-            if !*super::DELEGATING_SITES || fns.is_empty() {
+            if post_order.is_empty() {
                 return;
             }
-            let mut dirty: Vec<(NodeId, u32)> = Vec::new();
-            for &(fn_node, body) in fns {
-                if skip_externs && fn_node.is_from_externs(compiler) {
-                    continue;
-                }
-                let stamp = SyntacticScopeCache::cached_subtree_stamp(compiler, body);
-                let up_to_date = compiler
-                    .function_reference_sites
-                    .bodies
-                    .get(&body)
-                    .is_some_and(|(old_stamp, _)| *old_stamp == stamp);
-                if !up_to_date {
-                    dirty.push((body, stamp));
-                }
-            }
-            let threads = crate::parallel_parse::parallel_thread_count(dirty.len(), 8, 8);
-            if threads < 2 {
-                return;
-            }
+            let (items, leaves) = build_dag(post_order);
+            SyntacticScopeCache::drain_changes(compiler);
             let ast = &compiler.ast;
-            let batches = crate::parallel_parse::run_scoped_indexed(
-                "closure-refsites-hi",
-                threads,
-                &dirty,
-                |_idx, &(body, stamp)| {
-                    let sites = FunctionBodySites::collect_delegating(ast, body).map(Arc::new);
-                    Some((body, stamp, sites))
-                },
-            );
-            for batch in batches {
-                for (_idx, (body, stamp, sites)) in batch {
-                    compiler
-                        .function_reference_sites
-                        .bodies
-                        .insert(body, (stamp, sites));
+            let stamps = &compiler.syntactic_scope_cache;
+            let bodies = &compiler.function_reference_sites;
+            let allow_delegating = *super::DELEGATING_SITES;
+            let waiting: Vec<AtomicU32> =
+                items.iter().map(|item| AtomicU32::new(item.kids)).collect();
+            let done: Vec<OnceLock<DagDone<L>>> = items.iter().map(|_| OnceLock::new()).collect();
+
+            let process_one = |i: u32| -> DagDone<L> {
+                let item = &items[i as usize];
+                let fn_node = item.fn_node;
+                let Some(body) = fn_node.get_last_child(ast) else {
+                    return DagDone {
+                        fresh_sites: None,
+                        leaf: None,
+                    };
+                };
+                if !body.is_block(ast) {
+                    return DagDone {
+                        fresh_sites: None,
+                        leaf: None,
+                    };
                 }
+                let non_empty = body.has_children(ast);
+                let (fresh_sites, sites) = if !non_empty {
+                    (None, None)
+                } else {
+                    let stamp = stamps.recorded_subtree_stamp(body);
+                    match bodies.sites_with_stamp(body, stamp) {
+                        Some(existing) => (None, existing),
+                        None => {
+                            let collected = FunctionBodySites::collect_for(
+                                ast,
+                                body,
+                                item.kids > 0 || allow_delegating,
+                            )
+                            .map(Arc::new);
+                            (Some((body, stamp, collected.clone())), collected)
+                        }
+                    }
+                };
+                if non_empty && sites.is_none() {
+                    return DagDone {
+                        fresh_sites,
+                        leaf: None,
+                    };
+                }
+                let leaf = if let Some(s) = sites.as_deref()
+                    && s.has_delegates
+                {
+                    // Resolve direct child leaves once in exact AST order using the post-order
+                    // subtree layout (O(1) cursor match with zero hashing).
+                    let mut kids_rev: Vec<(NodeId, usize)> = Vec::with_capacity(item.kids as usize);
+                    let mut last = i as usize;
+                    for _ in 0..item.kids {
+                        let kid = last - 1;
+                        kids_rev.push((items[kid].fn_node, kid));
+                        last = kid + 1 - items[kid].size as usize;
+                    }
+                    let mut expected = kids_rev.len();
+                    let mut delegate_leaves: Vec<&L> = Vec::with_capacity(kids_rev.len());
+                    let mut all_ok = true;
+                    for &site in &s.sites {
+                        if let SiteKind::Delegate(d) = site.decode() {
+                            if !d.is_function(ast) {
+                                all_ok = false;
+                                break;
+                            }
+                            expected = expected.wrapping_sub(1);
+                            let kid_idx = match kids_rev.get(expected) {
+                                Some(&(kf, idx)) if kf == d => Some(idx),
+                                _ => kids_rev
+                                    .iter()
+                                    .find(|&&(kf, _)| kf == d)
+                                    .map(|&(_, idx)| idx),
+                            };
+                            let Some(child_leaf) =
+                                kid_idx.and_then(|idx| done[idx].get()?.leaf.as_ref())
+                            else {
+                                all_ok = false;
+                                break;
+                            };
+                            delegate_leaves.push(child_leaf);
+                        }
+                    }
+                    if all_ok {
+                        compute_fn(ast, fn_node, Some(s), &delegate_leaves)
+                    } else {
+                        None
+                    }
+                } else {
+                    compute_fn(ast, fn_node, sites.as_deref(), &[])
+                };
+                DagDone { fresh_sites, leaf }
+            };
+
+            let work = |_: usize, &leaf: &u32| -> Option<()> {
+                let mut i = leaf;
+                loop {
+                    let res = process_one(i);
+                    let _ = done[i as usize].set(res);
+                    i = items[i as usize].parent;
+                    if i == DAG_NONE || waiting[i as usize].fetch_sub(1, Ordering::AcqRel) != 1 {
+                        return None;
+                    }
+                }
+            };
+
+            if threads >= 2 {
+                crate::parallel_parse::run_scoped_indexed(thread_name, threads, &leaves, work);
+            } else {
+                for &leaf in &leaves {
+                    work(0, &leaf);
+                }
+            }
+
+            let done: Vec<DagDone<L>> = done
+                .into_iter()
+                .map(|d| d.into_inner().expect("every DAG item is evaluated"))
+                .collect();
+            let mut skip_children = vec![false; items.len()];
+            let mut keep_leaves = 0usize;
+            for i in (0..items.len()).rev() {
+                let parent = items[i].parent;
+                let ancestor_skips = parent != DAG_NONE && skip_children[parent as usize];
+                if ancestor_skips {
+                    skip_children[i] = true;
+                } else if let Some(ref leaf) = done[i].leaf {
+                    keep_leaves += 1;
+                    if can_guarantee_skip(&compiler.ast, items[i].fn_node, leaf) {
+                        skip_children[i] = true;
+                    }
+                }
+            }
+            out_map.reserve(keep_leaves);
+            let bodies_map = &mut compiler.function_reference_sites.bodies;
+            for (i, (item, entry)) in items.iter().zip(done).enumerate() {
+                if let Some((body, stamp, sites)) = entry.fresh_sites {
+                    bodies_map.insert(body, (stamp, sites));
+                }
+                let parent = item.parent;
+                let ancestor_skips = parent != DAG_NONE && skip_children[parent as usize];
+                if !ancestor_skips && let Some(leaf) = entry.leaf {
+                    out_map.insert(item.fn_node, leaf);
+                }
+                let _ = i;
             }
         }
 
@@ -1915,6 +1995,7 @@ impl FunctionReferenceCache {
                 // from this cache's own `last_screen_mark`, so that intervening `SitesOnly` passes
                 // (such as `collapseObjectLiterals`) never steal changed functions.
                 let prev_mark = cache(compiler).last_screen_mark();
+                let evicted_since_mark = cache(compiler).take_evicted_since_mark();
                 let changed_nodes = if !seed_all {
                     prev_mark.and_then(|mark| {
                         let mut structural =
@@ -1924,6 +2005,7 @@ impl FunctionReferenceCache {
                         {
                             structural.extend(flags);
                         }
+                        structural.extend(evicted_since_mark);
                         Some(structural)
                     })
                 } else {
@@ -1932,8 +2014,14 @@ impl FunctionReferenceCache {
                 let now_mark = SyntacticScopeCache::change_mark(compiler);
                 cache(compiler).set_last_screen_mark(now_mark);
                 SyntacticScopeCache::drain_changes(compiler);
+                let mut kept = std::mem::take(cache(compiler));
                 let items = match changed_nodes {
-                    Some(changed) => changed_functions_and_those_around(compiler, cache, changed),
+                    Some(changed) => changed_functions_and_those_around(
+                        &compiler.ast,
+                        &compiler.syntactic_scope_cache,
+                        &mut kept,
+                        changed,
+                    ),
                     None => {
                         let (functions, split) =
                             collect_all_functions_in_post_order(&compiler.ast, root);
@@ -1948,7 +2036,6 @@ impl FunctionReferenceCache {
                 } else {
                     crate::parallel_parse::parallel_thread_count(items.len(), 64, 8)
                 };
-                let kept = std::mem::take(cache(compiler));
                 let ast_analyzer = InliningBehavior::ast_analyzer_without_types(compiler);
                 let outcome = TreeScreener {
                     ast: &compiler.ast,
@@ -1981,133 +2068,40 @@ impl FunctionReferenceCache {
                 if mode == ParallelAnalysisMode::Off && !verify_force_small {
                     return Self::precompute_parallel(compiler, root, PrecomputePlan::SitesOnly);
                 }
-                if !verify_force_small
-                    && (root_chars < 1_000_000
-                        || crate::parallel_parse::parallel_thread_count(usize::MAX, 64, 8) < 2)
-                {
-                    return PrecomputeOutput::default();
-                }
                 let _ = SyntacticScopeCache::take_changed_functions(compiler);
-                let mut levels = collect_all_functions_by_height(&compiler.ast, root, true, false);
-                let high_fns = levels.pop().unwrap_or_default();
-                let total_fns: usize = levels.iter().map(Vec::len).sum();
-                if !verify_force_small
-                    && crate::parallel_parse::parallel_thread_count(total_fns, 64, 8) < 2
-                {
-                    return PrecomputeOutput::default();
-                }
-                type WorkItem = (
-                    NodeId,
-                    NodeId,
-                    u32,
-                    Option<DeepFunctionStamp>,
-                    bool,
-                    Option<Option<Arc<FunctionBodySites>>>,
-                );
+                let post_order =
+                    collect_all_functions_in_post_order_with_iifes(&compiler.ast, root, false);
                 let mut out = PrecomputeOutput::default();
-                out.infer_leaves.reserve(total_fns);
-                out.infer_leaves_precomputed =
-                    mode == ParallelAnalysisMode::On || verify_force_small;
-                SyntacticScopeCache::drain_changes(compiler);
-                for (height, level_fns) in levels.into_iter().enumerate() {
-                    if level_fns.is_empty() {
-                        continue;
-                    }
-                    let is_nonleaf = height > 0;
-                    let mut work: Vec<WorkItem> = Vec::with_capacity(level_fns.len());
-                    for (fn_node, body) in level_fns {
-                        let non_empty = body.has_children(compiler);
-                        let stamp = SyntacticScopeCache::cached_subtree_stamp(compiler, body);
-                        let deep_stamp = is_nonleaf
-                            .then(|| compiler.syntactic_scope_cache.recorded_deep_stamp(fn_node));
-                        let cached = if !non_empty {
-                            Some(None)
-                        } else {
-                            compiler
-                                .function_reference_sites
-                                .bodies
-                                .get(&body)
-                                .and_then(|(old_stamp, sites)| {
-                                    (*old_stamp == stamp).then(|| sites.clone())
-                                })
-                        };
-                        if matches!(&cached, Some(None)) && non_empty {
-                            continue;
-                        }
-                        work.push((fn_node, body, stamp, deep_stamp, non_empty, cached));
-                    }
-                    if work.is_empty() {
-                        continue;
-                    }
-                    let threads = crate::parallel_parse::parallel_thread_count(work.len(), 64, 8);
-                    let ast = &compiler.ast;
-                    let completed = &out.infer_leaves;
-                    let allow_delegating = is_nonleaf || *super::DELEGATING_SITES;
-                    let process_item =
-                        |&(fn_node, body, stamp, deep_stamp, non_empty, ref cached): &WorkItem| {
-                            let (fresh_sites, sites) = if !non_empty {
-                                (false, None)
-                            } else {
-                                match cached {
-                                    Some(existing) => (false, existing.clone()),
-                                    None => {
-                                        let collected = if allow_delegating {
-                                            FunctionBodySites::collect_delegating(ast, body)
-                                        } else {
-                                            FunctionBodySites::collect(ast, body)
-                                        };
-                                        (true, collected.map(Arc::new))
-                                    }
-                                }
-                            };
-                            let child_map = is_nonleaf.then_some(completed);
-                            let leaf = if non_empty {
-                                sites.as_deref().and_then(|s| {
-                                    compute_infer_const_fn(
-                                        ast,
-                                        fn_node,
-                                        stamp,
-                                        deep_stamp,
-                                        Some(s),
-                                        child_map,
-                                    )
-                                })
-                            } else {
-                                compute_infer_const_fn(
-                                    ast, fn_node, stamp, deep_stamp, None, child_map,
-                                )
-                            };
-                            if !fresh_sites && leaf.is_none() {
-                                return None;
-                            }
-                            Some((fn_node, body, stamp, fresh_sites, sites, leaf))
-                        };
-                    let results: Vec<_> = if threads >= 2 {
-                        crate::parallel_parse::run_scoped_indexed(
-                            "closure-inferconst-leaf",
-                            threads,
-                            &work,
-                            |_idx, item| process_item(item),
-                        )
-                        .into_iter()
-                        .flat_map(|batch| batch.into_iter().map(|(_, r)| r))
-                        .collect()
-                    } else {
-                        work.iter().filter_map(process_item).collect()
-                    };
-                    for (fn_node, body, stamp, fresh_sites, sites, leaf) in results {
-                        if fresh_sites {
-                            compiler
-                                .function_reference_sites
-                                .bodies
-                                .insert(body, (stamp, sites));
-                        }
-                        if let Some(leaf) = leaf {
-                            out.infer_leaves.insert(fn_node, leaf);
-                        }
-                    }
-                }
-                precompute_delegating_bodies_parallel(compiler, &high_fns, false);
+                let precomputed = mode == ParallelAnalysisMode::On || verify_force_small;
+                out.infer_leaves_precomputed = precomputed;
+                let threads = if root_chars >= 1_000_000 {
+                    crate::parallel_parse::parallel_thread_count(post_order.len(), 64, 8)
+                } else {
+                    crate::parallel_parse::parallel_thread_count_for_chars(
+                        post_order.len(),
+                        64,
+                        root_chars,
+                        250_000,
+                        8,
+                    )
+                };
+                let allow_guarantee_skip =
+                    precomputed && *super::REPLAY_JUMPS && *super::REUSE_REFERENCE_SITES;
+                run_bottom_up_dag(
+                    compiler,
+                    &post_order,
+                    threads,
+                    "closure-inferconst-dag",
+                    |ast, fn_node, sites, delegates| {
+                        compute_infer_const_fn(ast, fn_node, sites, delegates)
+                    },
+                    |ast, fn_node, _leaf| {
+                        allow_guarantee_skip
+                            && !fn_node.is_from_externs(ast)
+                            && !NodeUtil::is_function_declaration(ast, fn_node)
+                    },
+                    &mut out.infer_leaves,
+                );
                 out
             }
             PrecomputePlan::VrcLeaf { want_handoff } => {
@@ -2115,145 +2109,40 @@ impl FunctionReferenceCache {
                 if mode == ParallelAnalysisMode::Off {
                     return Self::precompute_parallel(compiler, root, PrecomputePlan::SitesOnly);
                 }
-                // This analysis of the functions costs less than that of the traversal, which makes the
-                // scopes of each, so it is worth it on the compiler thread alone too.
-                let is_large = root_chars >= 1_000_000;
                 let _ = SyntacticScopeCache::take_changed_functions(compiler);
-                let mut levels = collect_all_functions_by_height(&compiler.ast, root, true, true);
-                let high_fns = levels.pop().unwrap_or_default();
-                let total_fns: usize = levels.iter().map(Vec::len).sum();
-                type WorkItem = (
-                    NodeId,
-                    NodeId,
-                    u32,
-                    Option<DeepFunctionStamp>,
-                    bool,
-                    Option<Option<Arc<FunctionBodySites>>>,
-                );
+                let post_order =
+                    collect_all_functions_in_post_order_with_iifes(&compiler.ast, root, true);
                 let mut out = PrecomputeOutput::default();
-                out.vrc_leaves.reserve(total_fns);
-                SyntacticScopeCache::drain_changes(compiler);
-                for (height, level_fns) in levels.into_iter().enumerate() {
-                    if level_fns.is_empty() {
-                        continue;
-                    }
-                    let is_nonleaf = height > 0;
-                    let mut work: Vec<WorkItem> = Vec::with_capacity(level_fns.len());
-                    for (fn_node, body) in level_fns {
-                        if fn_node.is_from_externs(compiler) {
-                            continue;
-                        }
-                        let non_empty = body.has_children(compiler);
-                        let stamp = SyntacticScopeCache::cached_subtree_stamp(compiler, body);
-                        let deep_stamp = is_nonleaf
-                            .then(|| compiler.syntactic_scope_cache.recorded_deep_stamp(fn_node));
-                        let cached = if !non_empty {
-                            Some(None)
-                        } else {
-                            compiler
-                                .function_reference_sites
-                                .bodies
-                                .get(&body)
-                                .and_then(|(old_stamp, sites)| {
-                                    (*old_stamp == stamp).then(|| sites.clone())
-                                })
-                        };
-                        if matches!(&cached, Some(None)) && non_empty {
-                            continue;
-                        }
-                        work.push((fn_node, body, stamp, deep_stamp, non_empty, cached));
-                    }
-                    if work.is_empty() {
-                        continue;
-                    }
-                    let threads = if is_large {
-                        crate::parallel_parse::parallel_thread_count(work.len(), 64, 8)
-                    } else {
-                        crate::parallel_parse::parallel_thread_count_for_chars(
-                            work.len(),
-                            64,
-                            root_chars,
-                            250_000,
-                            8,
-                        )
-                    };
-                    let ast = &compiler.ast;
-                    let completed = &out.vrc_leaves;
-                    let allow_delegating = is_nonleaf || *super::DELEGATING_SITES;
-                    let process_item =
-                        |&(fn_node, body, stamp, deep_stamp, non_empty, ref cached): &WorkItem| {
-                            let (fresh_sites, sites) = if !non_empty {
-                                (false, None)
-                            } else {
-                                match cached {
-                                    Some(existing) => (false, existing.clone()),
-                                    None => {
-                                        let collected = if allow_delegating {
-                                            FunctionBodySites::collect_delegating(ast, body)
-                                        } else {
-                                            FunctionBodySites::collect(ast, body)
-                                        };
-                                        (true, collected.map(Arc::new))
-                                    }
-                                }
-                            };
-                            let child_map = is_nonleaf.then_some(completed);
-                            let leaf = if non_empty {
-                                sites.as_deref().and_then(|s| {
-                                    compute_vrc_fn(
-                                        ast,
-                                        fn_node,
-                                        stamp,
-                                        deep_stamp,
-                                        Some(s),
-                                        want_handoff,
-                                        child_map,
-                                    )
-                                })
-                            } else {
-                                compute_vrc_fn(
-                                    ast,
-                                    fn_node,
-                                    stamp,
-                                    deep_stamp,
-                                    None,
-                                    want_handoff,
-                                    child_map,
-                                )
-                            };
-                            if !fresh_sites && leaf.is_none() {
-                                return None;
-                            }
-                            Some((fn_node, body, stamp, fresh_sites, sites, leaf))
-                        };
-                    let results: Vec<_> = if threads >= 2 {
-                        crate::parallel_parse::run_scoped_indexed(
-                            "closure-vrc-leaf",
-                            threads,
-                            &work,
-                            |_idx, item| process_item(item),
-                        )
-                        .into_iter()
-                        .flat_map(|batch| batch.into_iter().map(|(_, r)| r))
-                        .collect()
-                    } else {
-                        work.iter().filter_map(process_item).collect()
-                    };
-                    for (fn_node, body, stamp, fresh_sites, sites, leaf) in results {
-                        if fresh_sites {
-                            compiler
-                                .function_reference_sites
-                                .bodies
-                                .insert(body, (stamp, sites));
-                        }
-                        if let Some(leaf) = leaf {
-                            out.vrc_leaves.insert(fn_node, leaf);
-                        }
-                    }
-                }
-                if is_large {
-                    precompute_delegating_bodies_parallel(compiler, &high_fns, true);
-                }
+                let threads = if root_chars >= 1_000_000 {
+                    crate::parallel_parse::parallel_thread_count(post_order.len(), 64, 8)
+                } else {
+                    crate::parallel_parse::parallel_thread_count_for_chars(
+                        post_order.len(),
+                        64,
+                        root_chars,
+                        250_000,
+                        8,
+                    )
+                };
+                let allow_guarantee_skip = mode == ParallelAnalysisMode::On
+                    && *super::REPLAY_JUMPS
+                    && *super::REUSE_REFERENCE_SITES;
+                run_bottom_up_dag(
+                    compiler,
+                    &post_order,
+                    threads,
+                    "closure-vrc-dag",
+                    |ast, fn_node, sites, delegates| {
+                        compute_vrc_fn(ast, fn_node, sites, want_handoff, delegates)
+                    },
+                    |ast, fn_node, leaf| {
+                        allow_guarantee_skip
+                            && !fn_node.is_from_externs(ast)
+                            && !NodeUtil::is_function_declaration(ast, fn_node)
+                            && leaf.diags.is_empty()
+                    },
+                    &mut out.vrc_leaves,
+                );
                 out
             }
         }
@@ -2304,31 +2193,152 @@ fn block_provably_executes_before(blocks: &[LeafBlock], earlier: u32, later: u32
     }
 }
 
-/// Rust-only (performance divergence): pure `&Ast` leaf and bottom-up non-leaf function analysis
-/// for `InferConsts`, deduplicating read-only `free_refs` per `(free_idx, is_lvalue)` and
-/// absorbing precomputed child function expressions/arrow functions.
+/// Rust-only (performance divergence): reusable per-thread scratch state for
+/// `compute_infer_const_fn`, eliminating ~1M per-function temporary `Vec` allocations.
+#[derive(Default)]
+struct InferScratch {
+    locals: Vec<InferLocal>,
+    scope_roots: Vec<NodeId>,
+    scope_decl_head: Vec<u32>,
+    scope_decl_tail: Vec<u32>,
+    scope_id_stack: Vec<u32>,
+    hoisted_fns: Vec<(NodeId, u32, usize)>,
+    hoisted_collected: Vec<bool>,
+    delegate_to_hoisted: Vec<u32>,
+    body_slot_map: Vec<u32>,
+    slot_has_nested_decl: Vec<bool>,
+    free_first_names: Vec<NodeId>,
+    free_seen_read: Vec<bool>,
+    free_refs: Vec<(NodeId, u32)>,
+    flag_updates: Vec<(NodeId, bool, bool)>,
+    blocks: Vec<LeafBlock>,
+    block_stack: Vec<u32>,
+    pass2_scope_stack: Vec<u32>,
+    child_slot_stack: Vec<u32>,
+}
+
+struct InferLocal {
+    decl_node: NodeId,
+    decl_token: Token,
+    decl_scope_root: NodeId,
+    slot: u32,
+    hoisted_idx: u32,
+    next_in_scope: u32,
+    assign_count: u8,
+    assign_in_loop: bool,
+    seen_first_ref: bool,
+    first_is_init_decl: bool,
+    init_block_id: u32,
+    well_defined: bool,
+}
+
+impl InferScratch {
+    #[inline]
+    fn reset(&mut self) {
+        self.locals.clear();
+        self.scope_roots.clear();
+        self.scope_decl_head.clear();
+        self.scope_decl_tail.clear();
+        self.scope_id_stack.clear();
+        self.hoisted_fns.clear();
+        self.hoisted_collected.clear();
+        self.delegate_to_hoisted.clear();
+        self.body_slot_map.clear();
+        self.slot_has_nested_decl.clear();
+        self.free_first_names.clear();
+        self.free_seen_read.clear();
+        self.free_refs.clear();
+        self.flag_updates.clear();
+        self.blocks.clear();
+        self.block_stack.clear();
+        self.pass2_scope_stack.clear();
+        self.child_slot_stack.clear();
+        if self.locals.capacity() > 4096 {
+            self.locals.shrink_to(256);
+        }
+        if self.body_slot_map.capacity() > 4096 {
+            self.body_slot_map.shrink_to(256);
+        }
+        if self.free_refs.capacity() > 4096 {
+            self.free_refs.shrink_to(256);
+        }
+        if self.blocks.capacity() > 4096 {
+            self.blocks.shrink_to(256);
+        }
+    }
+
+    #[inline]
+    fn link_local(&mut self, sid: u32, local_idx: u32) {
+        let s = sid as usize;
+        let tail = self.scope_decl_tail[s];
+        if tail == u32::MAX {
+            self.scope_decl_head[s] = local_idx;
+            self.scope_decl_tail[s] = local_idx;
+        } else {
+            self.locals[tail as usize].next_in_scope = local_idx;
+            self.scope_decl_tail[s] = local_idx;
+        }
+    }
+
+    #[inline]
+    fn find_slot_in_scope(&self, sid: u32, slot: u32) -> Option<u32> {
+        let mut cur = self.scope_decl_head[sid as usize];
+        while cur != u32::MAX {
+            let l = &self.locals[cur as usize];
+            if l.slot == slot {
+                return Some(cur);
+            }
+            cur = l.next_in_scope;
+        }
+        None
+    }
+
+    #[inline]
+    fn find_spelling_in_scope(&self, ast: &Ast, sid: u32, sp: &JsString) -> Option<u32> {
+        let mut cur = self.scope_decl_head[sid as usize];
+        while cur != u32::MAX {
+            let l = &self.locals[cur as usize];
+            if l.decl_node.get_string_ref(ast) == sp {
+                return Some(cur);
+            }
+            cur = l.next_in_scope;
+        }
+        None
+    }
+}
+
+/// Rust-only (performance divergence): pure `&Ast` leaf and arbitrary-height bottom-up non-leaf
+/// function analysis for `InferConsts`, supporting nested `let`/`const` scopes, direct hoisted
+/// function declarations with reference-order jumps, simple `ITER_REST`/`DEFAULT_VALUE` params,
+/// and read-only `free_refs` deduplication.
 fn compute_infer_const_fn(
     ast: &Ast,
     fn_node: NodeId,
-    body_stamp: u32,
-    deep_stamp: Option<DeepFunctionStamp>,
     body_sites: Option<&FunctionBodySites>,
-    child_leaves: Option<&LookupMap<NodeId, PrecomputedInferConstLeaf>>,
+    delegate_leaves: &[&PrecomputedInferConstLeaf],
+) -> Option<PrecomputedInferConstLeaf> {
+    thread_local! {
+        static INFER_SCRATCH: std::cell::Cell<Option<Box<InferScratch>>> =
+            const { std::cell::Cell::new(None) };
+    }
+    let mut scratch = INFER_SCRATCH.take().unwrap_or_default();
+    let result =
+        compute_infer_const_fn_inner(ast, fn_node, body_sites, delegate_leaves, &mut scratch);
+    scratch.reset();
+    INFER_SCRATCH.set(Some(scratch));
+    result
+}
+
+fn compute_infer_const_fn_inner(
+    ast: &Ast,
+    fn_node: NodeId,
+    body_sites: Option<&FunctionBodySites>,
+    delegate_leaves: &[&PrecomputedInferConstLeaf],
+    s: &mut InferScratch,
 ) -> Option<PrecomputedInferConstLeaf> {
     const SLOT_UNASSIGNED: u32 = u32::MAX;
+    const SLOT_LAZY_FREE: u32 = u32::MAX - 1;
     const SLOT_FREE_BIT: u32 = 1 << 31;
-
-    struct LocalState {
-        decl_node: NodeId,
-        decl_token: Token,
-        decl_scope_root: NodeId,
-        assign_count: u8,
-        assign_in_loop: bool,
-        seen_first_ref: bool,
-        first_is_init_decl: bool,
-        init_block_id: u32,
-        well_defined: bool,
-    }
 
     let fn_name = fn_node.get_first_child(ast)?;
     let args = fn_name.get_next(ast)?;
@@ -2347,48 +2357,28 @@ fn compute_infer_const_fn(
 
     let mut param = args.get_first_child(ast);
     while let Some(p) = param {
-        if !p.is_name(ast) {
+        let p_name = leaf_screen::param_name(ast, p)?;
+        if p != p_name && p.get_jsdoc_info(ast).is_some() {
             return None;
         }
-        let spelling = p.string_payload(ast)?;
+        let spelling = p_name.string_payload(ast)?;
         if spelling.is_empty() || spelling == "arguments" {
             return None;
         }
-        param = p.get_next(ast);
-    }
-
-    if let Some(sites) = body_sites {
-        if sites.declares_in_nested_scopes && (sites.nested_names_escape || sites.has_delegates) {
-            return None;
-        }
-        if sites.has_delegates {
-            let completed = child_leaves?;
-            for &site in &sites.sites {
-                if let SiteKind::Delegate(d) = site.decode()
-                    && (!d.is_function(ast)
-                        || NodeUtil::is_function_declaration(ast, d)
-                        || !completed.contains_key(&d))
-                {
-                    return None;
-                }
-            }
-        }
-    }
-
-    let mut locals: Vec<LocalState> = Vec::new();
-    let mut param = args.get_first_child(ast);
-    while let Some(p) = param {
-        let spelling = p.get_string_ref(ast);
-        if let Some(existing) = locals
+        if let Some(existing) = s
+            .locals
             .iter_mut()
             .find(|l| l.decl_node.get_string_ref(ast) == spelling)
         {
             existing.assign_count = existing.assign_count.saturating_add(1);
         } else {
-            locals.push(LocalState {
-                decl_node: p,
+            s.locals.push(InferLocal {
+                decl_node: p_name,
                 decl_token: Token::PARAM_LIST,
                 decl_scope_root: fn_node,
+                slot: u32::MAX,
+                hoisted_idx: u32::MAX,
+                next_in_scope: u32::MAX,
                 assign_count: 1,
                 assign_in_loop: false,
                 seen_first_ref: true,
@@ -2401,16 +2391,20 @@ fn compute_infer_const_fn(
     }
     if is_fn_expr_named {
         let spelling = fn_name.get_string_ref(ast);
-        if let Some(existing) = locals
+        if let Some(existing) = s
+            .locals
             .iter_mut()
             .find(|l| l.decl_node.get_string_ref(ast) == spelling)
         {
             existing.assign_count = existing.assign_count.saturating_add(1);
         } else {
-            locals.push(LocalState {
+            s.locals.push(InferLocal {
                 decl_node: fn_name,
                 decl_token: Token::FUNCTION,
                 decl_scope_root: fn_node,
+                slot: u32::MAX,
+                hoisted_idx: u32::MAX,
+                next_in_scope: u32::MAX,
                 assign_count: 1,
                 assign_in_loop: false,
                 seen_first_ref: true,
@@ -2420,26 +2414,96 @@ fn compute_infer_const_fn(
             });
         }
     }
-    let fn_scope_local_count = locals.len();
-
-    let mut flag_updates: Vec<(NodeId, bool, bool)> = Vec::new();
-    let mut free_first_names: Vec<NodeId> = Vec::new();
-    let mut free_seen_read: Vec<bool> = Vec::new();
-    let mut free_refs: Vec<(NodeId, u32)> = Vec::new();
+    let fn_scope_local_count = s.locals.len();
     let mut has_free_lvalues = false;
 
     if let Some(sites) = body_sites {
-        let mut slot_map: Vec<u32> = vec![SLOT_UNASSIGNED; sites.first_names.len()];
-        let mut scope_root_stack: Vec<NodeId> = vec![body];
+        let num_slots = sites.first_names.len();
+        s.body_slot_map.resize(num_slots, SLOT_UNASSIGNED);
+        s.slot_has_nested_decl.resize(num_slots, false);
+        s.scope_roots.push(body);
+        s.scope_decl_head.push(u32::MAX);
+        s.scope_decl_tail.push(u32::MAX);
+        s.scope_id_stack.push(0);
+
+        let spelling_to_slot: LookupMap<&JsString, u32> = if sites.has_delegates {
+            let mut map = LookupMap::with_capacity(num_slots);
+            for (slot, &first_name) in sites.first_names.iter().enumerate() {
+                map.insert(first_name.get_string_ref(ast), slot as u32);
+            }
+            map
+        } else {
+            LookupMap::default()
+        };
+
+        let mut delegate_cursor = 0usize;
         for &site in &sites.sites {
             match site.decode() {
                 SiteKind::EnterScope(root) => {
-                    scope_root_stack.push(root);
-                    continue;
+                    let sid = s.scope_roots.len() as u32;
+                    s.scope_roots.push(root);
+                    s.scope_decl_head.push(u32::MAX);
+                    s.scope_decl_tail.push(u32::MAX);
+                    s.scope_id_stack.push(sid);
                 }
                 SiteKind::ExitScope => {
-                    scope_root_stack.pop();
-                    continue;
+                    s.scope_id_stack.pop();
+                }
+                SiteKind::Delegate(d) => {
+                    let del_idx = delegate_cursor;
+                    delegate_cursor += 1;
+                    if NodeUtil::is_function_declaration(ast, d) {
+                        if d.get_parent(ast) != Some(body)
+                            || !NodeUtil::is_hoisted_function_declaration(ast, d)
+                        {
+                            return None;
+                        }
+                        let h_name = d.get_first_child(ast)?;
+                        let spelling = h_name.string_payload(ast)?;
+                        if spelling.is_empty() || spelling == "arguments" {
+                            return None;
+                        }
+                        if s.locals[..fn_scope_local_count]
+                            .iter()
+                            .any(|l| l.decl_node.get_string_ref(ast) == spelling)
+                            || s.hoisted_fns
+                                .iter()
+                                .any(|&(prev_name, _, _)| prev_name.get_string_ref(ast) == spelling)
+                        {
+                            return None;
+                        }
+                        let slot = spelling_to_slot.get(spelling).copied();
+                        if let Some(sl) = slot
+                            && s.body_slot_map[sl as usize] != SLOT_UNASSIGNED
+                        {
+                            return None;
+                        }
+                        let local_idx = s.locals.len() as u32;
+                        let hoisted_idx = s.hoisted_fns.len() as u32;
+                        s.locals.push(InferLocal {
+                            decl_node: h_name,
+                            decl_token: Token::FUNCTION,
+                            decl_scope_root: body,
+                            slot: slot.unwrap_or(u32::MAX),
+                            hoisted_idx,
+                            next_in_scope: u32::MAX,
+                            assign_count: 0,
+                            assign_in_loop: false,
+                            seen_first_ref: false,
+                            first_is_init_decl: false,
+                            init_block_id: 0,
+                            well_defined: true,
+                        });
+                        s.link_local(0, local_idx);
+                        s.hoisted_fns.push((h_name, local_idx, del_idx));
+                        s.hoisted_collected.push(false);
+                        s.delegate_to_hoisted.push(hoisted_idx);
+                        if let Some(sl) = slot {
+                            s.body_slot_map[sl as usize] = local_idx;
+                        }
+                    } else {
+                        s.delegate_to_hoisted.push(u32::MAX);
+                    }
                 }
                 SiteKind::Reference(node, slot) => {
                     if node.is_import_star(ast) {
@@ -2453,41 +2517,74 @@ fn compute_infer_const_fn(
                             if spelling.is_empty() || spelling == "arguments" {
                                 return None;
                             }
-                            let target_scope_root = if pt == Token::VAR {
-                                body
+                            let target_sid = if pt == Token::VAR {
+                                0
                             } else {
-                                *scope_root_stack.last().expect("scope root")
+                                *s.scope_id_stack.last().expect("scope id")
                             };
-                            if slot_map[slot as usize] != SLOT_UNASSIGNED {
-                                let existing_idx = slot_map[slot as usize] as usize;
-                                if target_scope_root != body
-                                    || locals[existing_idx].decl_scope_root != target_scope_root
-                                {
-                                    // Nested lexical shadowing or mixed var/nested-let: fall back.
-                                    if locals[existing_idx].decl_scope_root != target_scope_root {
+                            let target_scope_root = s.scope_roots[target_sid as usize];
+                            if target_sid == 0 {
+                                if s.body_slot_map[slot as usize] != SLOT_UNASSIGNED {
+                                    let existing_idx = s.body_slot_map[slot as usize] as usize;
+                                    let existing_tok = s.locals[existing_idx].decl_token;
+                                    if existing_tok == Token::FUNCTION {
                                         return None;
                                     }
+                                    if existing_idx < fn_scope_local_count {
+                                        if pt != Token::VAR {
+                                            return None;
+                                        }
+                                    } else if existing_tok != pt {
+                                        return None;
+                                    }
+                                    continue;
                                 }
-                                continue;
-                            }
-                            if let Some((idx, existing)) = locals[..fn_scope_local_count]
-                                .iter()
-                                .enumerate()
-                                .find(|(_, l)| l.decl_node.get_string_ref(ast) == spelling)
-                            {
-                                if target_scope_root == body
-                                    && existing.decl_token == Token::PARAM_LIST
+                                if let Some((idx, existing)) = s.locals[..fn_scope_local_count]
+                                    .iter()
+                                    .enumerate()
+                                    .find(|(_, l)| l.decl_node.get_string_ref(ast) == spelling)
                                 {
-                                    slot_map[slot as usize] = idx as u32;
+                                    if pt == Token::VAR && existing.decl_token == Token::PARAM_LIST
+                                    {
+                                        s.body_slot_map[slot as usize] = idx as u32;
+                                    } else {
+                                        return None;
+                                    }
                                 } else {
-                                    return None;
+                                    let idx = s.locals.len() as u32;
+                                    s.locals.push(InferLocal {
+                                        decl_node: node,
+                                        decl_token: pt,
+                                        decl_scope_root: target_scope_root,
+                                        slot,
+                                        hoisted_idx: u32::MAX,
+                                        next_in_scope: u32::MAX,
+                                        assign_count: 0,
+                                        assign_in_loop: false,
+                                        seen_first_ref: false,
+                                        first_is_init_decl: false,
+                                        init_block_id: 0,
+                                        well_defined: true,
+                                    });
+                                    s.link_local(0, idx);
+                                    s.body_slot_map[slot as usize] = idx;
                                 }
                             } else {
-                                let idx = locals.len() as u32;
-                                locals.push(LocalState {
+                                s.slot_has_nested_decl[slot as usize] = true;
+                                if let Some(existing_idx) = s.find_slot_in_scope(target_sid, slot) {
+                                    if s.locals[existing_idx as usize].decl_token != pt {
+                                        return None;
+                                    }
+                                    continue;
+                                }
+                                let idx = s.locals.len() as u32;
+                                s.locals.push(InferLocal {
                                     decl_node: node,
                                     decl_token: pt,
                                     decl_scope_root: target_scope_root,
+                                    slot,
+                                    hoisted_idx: u32::MAX,
+                                    next_in_scope: u32::MAX,
                                     assign_count: 0,
                                     assign_in_loop: false,
                                     seen_first_ref: false,
@@ -2495,7 +2592,7 @@ fn compute_infer_const_fn(
                                     init_block_id: 0,
                                     well_defined: true,
                                 });
-                                slot_map[slot as usize] = idx;
+                                s.link_local(target_sid, idx);
                             }
                         }
                         Token::ARRAY_PATTERN
@@ -2518,41 +2615,53 @@ fn compute_infer_const_fn(
                         _ => {}
                     }
                 }
-                _ => continue,
+                _ => {}
             }
         }
 
         let is_arrow = fn_node.is_arrow_function(ast);
         for (slot, &first_name) in sites.first_names.iter().enumerate() {
-            if slot_map[slot] != SLOT_UNASSIGNED {
+            if s.body_slot_map[slot] != SLOT_UNASSIGNED {
                 continue;
             }
             let spelling = first_name.get_string_ref(ast);
             if spelling.is_empty() {
                 return None;
             }
-            if let Some(idx) = locals[..fn_scope_local_count]
+            if let Some(idx) = s.locals[..fn_scope_local_count]
                 .iter()
                 .position(|l| l.decl_node.get_string_ref(ast) == spelling)
             {
-                slot_map[slot] = idx as u32;
+                s.body_slot_map[slot] = idx as u32;
                 continue;
             }
             if !is_arrow && spelling == "arguments" {
                 continue;
             }
-            let free_idx = free_first_names.len() as u32;
-            free_first_names.push(first_name);
-            free_seen_read.push(false);
-            slot_map[slot] = SLOT_FREE_BIT | free_idx;
+            if s.slot_has_nested_decl[slot] {
+                s.body_slot_map[slot] = SLOT_LAZY_FREE;
+                continue;
+            }
+            let free_idx = s.free_first_names.len() as u32;
+            s.free_first_names.push(first_name);
+            s.free_seen_read.push(false);
+            s.body_slot_map[slot] = SLOT_FREE_BIT | free_idx;
         }
 
-        let mut name_to_slot: LookupMap<&JsString, u32> = if sites.has_delegates {
-            let mut map = LookupMap::with_capacity(locals.len() + free_first_names.len());
-            for (idx, l) in locals.iter().enumerate() {
+        let mut name_to_body_or_fn: LookupMap<&JsString, u32> = if sites.has_delegates {
+            let mut map = LookupMap::with_capacity(
+                fn_scope_local_count + s.locals.len() + s.free_first_names.len(),
+            );
+            for (idx, l) in s.locals[..fn_scope_local_count].iter().enumerate() {
                 map.insert(l.decl_node.get_string_ref(ast), idx as u32);
             }
-            for (free_idx, &first_name) in free_first_names.iter().enumerate() {
+            let mut cur = s.scope_decl_head[0];
+            while cur != u32::MAX {
+                let l = &s.locals[cur as usize];
+                map.insert(l.decl_node.get_string_ref(ast), cur);
+                cur = l.next_in_scope;
+            }
+            for (free_idx, &first_name) in s.free_first_names.iter().enumerate() {
                 map.insert(
                     first_name.get_string_ref(ast),
                     SLOT_FREE_BIT | (free_idx as u32),
@@ -2562,166 +2671,361 @@ fn compute_infer_const_fn(
         } else {
             LookupMap::default()
         };
-        let mut child_slot_map: Vec<u32> = Vec::new();
 
-        let mut blocks: Vec<LeafBlock> = vec![LeafBlock {
-            root: body,
-            parent: u32::MAX,
-            in_loop: false,
-            is_loop_self: false,
-            is_case_body: false,
-        }];
-        let mut block_stack: Vec<u32> = vec![0];
-        for &site in &sites.sites {
-            match site.decode() {
-                SiteKind::Reference(node, slot) => {
-                    let mapped = slot_map[slot as usize];
-                    if mapped == SLOT_UNASSIGNED {
-                        continue;
+        #[allow(clippy::too_many_arguments)]
+        fn collect_hoisted_infer_child<'a>(
+            ast: &'a Ast,
+            is_arrow: bool,
+            hoisted_idx: u32,
+            delegate_leaves: &[&PrecomputedInferConstLeaf],
+            name_to_body_or_fn: &mut LookupMap<&'a JsString, u32>,
+            has_free_lvalues: &mut bool,
+            s: &mut InferScratch,
+        ) {
+            let hi = hoisted_idx as usize;
+            if s.hoisted_collected[hi] {
+                return;
+            }
+            s.hoisted_collected[hi] = true;
+            let (_, local_idx, del_idx) = s.hoisted_fns[hi];
+            {
+                let local = &mut s.locals[local_idx as usize];
+                if !local.seen_first_ref {
+                    local.seen_first_ref = true;
+                    local.first_is_init_decl = true;
+                    local.init_block_id = 0;
+                } else if local.well_defined
+                    && !block_provably_executes_before(&s.blocks, local.init_block_id, 0)
+                {
+                    local.well_defined = false;
+                }
+                local.assign_count = local.assign_count.saturating_add(1);
+            }
+            let child = delegate_leaves[del_idx];
+            process_infer_child_refs(
+                ast,
+                is_arrow,
+                child,
+                0,
+                0,
+                delegate_leaves,
+                name_to_body_or_fn,
+                has_free_lvalues,
+                s,
+            );
+            s.flag_updates.extend_from_slice(&child.flag_updates);
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn process_infer_child_refs<'a>(
+            ast: &'a Ast,
+            is_arrow: bool,
+            child: &PrecomputedInferConstLeaf,
+            cur_block: u32,
+            open_nested_len: usize,
+            delegate_leaves: &[&PrecomputedInferConstLeaf],
+            name_to_body_or_fn: &mut LookupMap<&'a JsString, u32>,
+            has_free_lvalues: &mut bool,
+            s: &mut InferScratch,
+        ) {
+            let slot_base = s.child_slot_stack.len();
+            s.child_slot_stack.reserve(child.free_first_names.len());
+            for &first_name in &child.free_first_names {
+                let spelling = first_name.get_string_ref(ast);
+                let mut found = None;
+                for &sid in s.pass2_scope_stack[1..1 + open_nested_len].iter().rev() {
+                    if let Some(idx) = s.find_spelling_in_scope(ast, sid, spelling) {
+                        found = Some(idx);
+                        break;
                     }
-                    if mapped & SLOT_FREE_BIT != 0 {
-                        let free_idx = mapped & !SLOT_FREE_BIT;
-                        let is_lvalue = Reference::is_lvalue_node(ast, node);
-                        if is_lvalue || !free_seen_read[free_idx as usize] {
-                            let packed = if is_lvalue {
-                                has_free_lvalues = true;
-                                free_idx | FREE_REF_LVALUE_BIT
-                            } else {
-                                free_seen_read[free_idx as usize] = true;
-                                free_idx
-                            };
-                            free_refs.push((node, packed));
-                        }
-                    } else {
-                        let cur_block = *block_stack.last().expect("block");
-                        let local = &mut locals[mapped as usize];
-                        let is_init_decl = Reference::is_initializing_declaration_node(ast, node);
-                        let is_assign = is_init_decl || Reference::is_lvalue_node(ast, node);
+                }
+                let mapped = if let Some(idx) = found {
+                    idx
+                } else if let Some(&m) = name_to_body_or_fn.get(spelling) {
+                    m
+                } else if !is_arrow && spelling == "arguments" {
+                    SLOT_UNASSIGNED
+                } else {
+                    let free_idx = s.free_first_names.len() as u32;
+                    s.free_first_names.push(first_name);
+                    s.free_seen_read.push(false);
+                    let m = SLOT_FREE_BIT | free_idx;
+                    name_to_body_or_fn.insert(spelling, m);
+                    m
+                };
+                s.child_slot_stack.push(mapped);
+            }
+            for &(ref_node, raw_child_free_idx) in &child.free_refs {
+                let child_free_idx = (raw_child_free_idx & !FREE_REF_LVALUE_BIT) as usize;
+                let is_lvalue = (raw_child_free_idx & FREE_REF_LVALUE_BIT) != 0;
+                let mapped = s.child_slot_stack[slot_base + child_free_idx];
+                if mapped == SLOT_UNASSIGNED {
+                    continue;
+                }
+                if mapped & SLOT_FREE_BIT != 0 {
+                    let free_idx = mapped & !SLOT_FREE_BIT;
+                    if is_lvalue || !s.free_seen_read[free_idx as usize] {
+                        let packed = if is_lvalue {
+                            *has_free_lvalues = true;
+                            free_idx | FREE_REF_LVALUE_BIT
+                        } else {
+                            s.free_seen_read[free_idx as usize] = true;
+                            free_idx
+                        };
+                        s.free_refs.push((ref_node, packed));
+                    }
+                } else {
+                    let hoisted_idx = {
+                        let local = &mut s.locals[mapped as usize];
                         if !local.seen_first_ref {
                             local.seen_first_ref = true;
-                            local.first_is_init_decl = is_init_decl;
+                            local.first_is_init_decl = false;
                             local.init_block_id = cur_block;
                         } else if local.well_defined
                             && !block_provably_executes_before(
-                                &blocks,
+                                &s.blocks,
                                 local.init_block_id,
                                 cur_block,
                             )
                         {
                             local.well_defined = false;
                         }
-                        if is_assign {
+                        if is_lvalue {
                             local.assign_count = local.assign_count.saturating_add(1);
-                            let in_loop = if local.decl_scope_root == body
-                                || local.decl_scope_root == fn_node
-                            {
-                                blocks[cur_block as usize].in_loop
-                            } else {
-                                leaf_block_in_loop_for_scope(
-                                    &blocks,
-                                    cur_block,
-                                    local.decl_scope_root,
-                                )
-                            };
-                            if in_loop {
-                                local.assign_in_loop = true;
-                            }
+                            // An assignment inside a nested function is never assigned once in
+                            // lifetime (`ReferenceCollection::is_assigned_once_in_lifetime`).
+                            local.assign_in_loop = true;
                         }
+                        local.hoisted_idx
+                    };
+                    if hoisted_idx != u32::MAX && !s.hoisted_collected[hoisted_idx as usize] {
+                        collect_hoisted_infer_child(
+                            ast,
+                            is_arrow,
+                            hoisted_idx,
+                            delegate_leaves,
+                            name_to_body_or_fn,
+                            has_free_lvalues,
+                            s,
+                        );
                     }
                 }
-                SiteKind::Delegate(child_fn) => {
-                    let child = child_leaves?.get(&child_fn)?;
-                    flag_updates.extend_from_slice(&child.flag_updates);
-                    child_slot_map.clear();
-                    child_slot_map.reserve(child.free_first_names.len());
-                    for &first_name in &child.free_first_names {
-                        let spelling = first_name.get_string_ref(ast);
-                        let mapped = if let Some(&m) = name_to_slot.get(spelling) {
-                            m
-                        } else if !is_arrow && spelling == "arguments" {
-                            SLOT_UNASSIGNED
-                        } else {
-                            let free_idx = free_first_names.len() as u32;
-                            free_first_names.push(first_name);
-                            free_seen_read.push(false);
-                            let m = SLOT_FREE_BIT | free_idx;
-                            name_to_slot.insert(spelling, m);
-                            m
-                        };
-                        child_slot_map.push(mapped);
-                    }
-                    let cur_block = *block_stack.last().expect("block");
-                    for &(ref_node, raw_child_free_idx) in &child.free_refs {
-                        let child_free_idx = raw_child_free_idx & !FREE_REF_LVALUE_BIT;
-                        let is_lvalue = (raw_child_free_idx & FREE_REF_LVALUE_BIT) != 0;
-                        let mapped = child_slot_map[child_free_idx as usize];
-                        if mapped == SLOT_UNASSIGNED {
-                            continue;
+            }
+            s.child_slot_stack.truncate(slot_base);
+        }
+
+        s.blocks.push(LeafBlock {
+            root: body,
+            parent: u32::MAX,
+            in_loop: false,
+            is_loop_self: false,
+            is_case_body: false,
+        });
+        s.block_stack.push(0);
+        s.pass2_scope_stack.push(0);
+        let mut next_pass2_sid = 1u32;
+        let mut delegate_cursor = 0usize;
+
+        for &site in &sites.sites {
+            match site.decode() {
+                SiteKind::Reference(node, slot) => {
+                    let slot_u = slot as usize;
+                    let mapped = if s.slot_has_nested_decl[slot_u] {
+                        if s.pass2_scope_stack.len() > 1
+                            && node.get_parent(ast).is_some_and(|p| p.is_var(ast))
+                            && s.pass2_scope_stack[1..]
+                                .iter()
+                                .any(|&sid| s.find_slot_in_scope(sid, slot).is_some())
+                        {
+                            return None;
                         }
-                        if mapped & SLOT_FREE_BIT != 0 {
-                            let free_idx = mapped & !SLOT_FREE_BIT;
-                            if is_lvalue || !free_seen_read[free_idx as usize] {
-                                let packed = if is_lvalue {
-                                    has_free_lvalues = true;
-                                    free_idx | FREE_REF_LVALUE_BIT
-                                } else {
-                                    free_seen_read[free_idx as usize] = true;
-                                    free_idx
-                                };
-                                free_refs.push((ref_node, packed));
+                        let mut found = None;
+                        for &sid in s.pass2_scope_stack[1..].iter().rev() {
+                            if let Some(idx) = s.find_slot_in_scope(sid, slot) {
+                                found = Some(idx);
+                                break;
                             }
-                        } else {
-                            let local = &mut locals[mapped as usize];
+                        }
+                        match found {
+                            Some(idx) => idx,
+                            None => {
+                                let m = s.body_slot_map[slot_u];
+                                if m == SLOT_LAZY_FREE {
+                                    let sp = node.get_string_ref(ast);
+                                    let resolved = if sites.has_delegates
+                                        && let Some(&existing) = name_to_body_or_fn.get(sp)
+                                    {
+                                        existing
+                                    } else {
+                                        let free_idx = s.free_first_names.len() as u32;
+                                        s.free_first_names.push(node);
+                                        s.free_seen_read.push(false);
+                                        let m = SLOT_FREE_BIT | free_idx;
+                                        if sites.has_delegates {
+                                            name_to_body_or_fn.insert(sp, m);
+                                        }
+                                        m
+                                    };
+                                    s.body_slot_map[slot_u] = resolved;
+                                    resolved
+                                } else {
+                                    m
+                                }
+                            }
+                        }
+                    } else {
+                        s.body_slot_map[slot_u]
+                    };
+                    if mapped == SLOT_UNASSIGNED {
+                        continue;
+                    }
+                    if mapped & SLOT_FREE_BIT != 0 {
+                        let free_idx = mapped & !SLOT_FREE_BIT;
+                        let is_lvalue = Reference::is_lvalue_node(ast, node);
+                        if is_lvalue || !s.free_seen_read[free_idx as usize] {
+                            let packed = if is_lvalue {
+                                has_free_lvalues = true;
+                                free_idx | FREE_REF_LVALUE_BIT
+                            } else {
+                                s.free_seen_read[free_idx as usize] = true;
+                                free_idx
+                            };
+                            s.free_refs.push((node, packed));
+                        }
+                    } else {
+                        let cur_block = *s.block_stack.last().expect("block");
+                        let hoisted_idx = {
+                            let local = &mut s.locals[mapped as usize];
+                            let is_init_decl =
+                                Reference::is_initializing_declaration_node(ast, node);
+                            let is_assign = is_init_decl || Reference::is_lvalue_node(ast, node);
                             if !local.seen_first_ref {
                                 local.seen_first_ref = true;
-                                local.first_is_init_decl = false;
+                                local.first_is_init_decl = is_init_decl;
                                 local.init_block_id = cur_block;
                             } else if local.well_defined
                                 && !block_provably_executes_before(
-                                    &blocks,
+                                    &s.blocks,
                                     local.init_block_id,
                                     cur_block,
                                 )
                             {
                                 local.well_defined = false;
                             }
-                            if is_lvalue {
+                            if is_assign {
                                 local.assign_count = local.assign_count.saturating_add(1);
-                                // An assignment inside a nested function is never assigned once in
-                                // lifetime (`ReferenceCollection::is_assigned_once_in_lifetime`).
-                                local.assign_in_loop = true;
+                                let in_loop = if local.decl_scope_root == body
+                                    || local.decl_scope_root == fn_node
+                                {
+                                    s.blocks[cur_block as usize].in_loop
+                                } else {
+                                    leaf_block_in_loop_for_scope(
+                                        &s.blocks,
+                                        cur_block,
+                                        local.decl_scope_root,
+                                    )
+                                };
+                                if in_loop {
+                                    local.assign_in_loop = true;
+                                }
                             }
+                            local.hoisted_idx
+                        };
+                        if hoisted_idx != u32::MAX && !s.hoisted_collected[hoisted_idx as usize] {
+                            collect_hoisted_infer_child(
+                                ast,
+                                is_arrow,
+                                hoisted_idx,
+                                delegate_leaves,
+                                &mut name_to_body_or_fn,
+                                &mut has_free_lvalues,
+                                s,
+                            );
                         }
                     }
                 }
+                SiteKind::Delegate(child_fn) => {
+                    let del_idx = delegate_cursor;
+                    delegate_cursor += 1;
+                    let hoisted_idx = s.delegate_to_hoisted[del_idx];
+                    if hoisted_idx != u32::MAX {
+                        collect_hoisted_infer_child(
+                            ast,
+                            is_arrow,
+                            hoisted_idx,
+                            delegate_leaves,
+                            &mut name_to_body_or_fn,
+                            &mut has_free_lvalues,
+                            s,
+                        );
+                    } else {
+                        let cur_block = *s.block_stack.last().expect("block");
+                        let del_block = if BasicBlock::is_block_boundary(
+                            ast,
+                            child_fn,
+                            child_fn.get_parent(ast),
+                        ) {
+                            let id = s.blocks.len() as u32;
+                            s.blocks.push(LeafBlock {
+                                root: child_fn,
+                                parent: cur_block,
+                                in_loop: s.blocks[cur_block as usize].in_loop,
+                                is_loop_self: false,
+                                is_case_body: false,
+                            });
+                            id
+                        } else {
+                            cur_block
+                        };
+                        let child = delegate_leaves[del_idx];
+                        let open_nested_len = s.pass2_scope_stack.len() - 1;
+                        process_infer_child_refs(
+                            ast,
+                            is_arrow,
+                            child,
+                            del_block,
+                            open_nested_len,
+                            delegate_leaves,
+                            &mut name_to_body_or_fn,
+                            &mut has_free_lvalues,
+                            s,
+                        );
+                        s.flag_updates.extend_from_slice(&child.flag_updates);
+                    }
+                }
                 SiteKind::EnterBlock(n) => {
-                    let parent_id = *block_stack.last().expect("block");
+                    let parent_id = *s.block_stack.last().expect("block");
                     let is_loop = BasicBlock::is_loop_root(ast, n);
                     let is_case_body = n
                         .get_parent(ast)
                         .is_some_and(|p| p.is_case(ast) && n.is_block(ast));
-                    let id = blocks.len() as u32;
-                    blocks.push(LeafBlock {
+                    let id = s.blocks.len() as u32;
+                    s.blocks.push(LeafBlock {
                         root: n,
                         parent: parent_id,
-                        in_loop: blocks[parent_id as usize].in_loop || is_loop,
+                        in_loop: s.blocks[parent_id as usize].in_loop || is_loop,
                         is_loop_self: is_loop,
                         is_case_body,
                     });
-                    block_stack.push(id);
+                    s.block_stack.push(id);
                 }
                 SiteKind::ExitBlock(_) => {
-                    block_stack.pop();
+                    s.block_stack.pop();
                 }
-                SiteKind::EnterEmptyScope(_, _)
-                | SiteKind::ExitEmptyScope
-                | SiteKind::EnterScope(_)
-                | SiteKind::ExitScope => {}
+                SiteKind::EnterScope(_) => {
+                    let sid = next_pass2_sid;
+                    next_pass2_sid += 1;
+                    s.pass2_scope_stack.push(sid);
+                }
+                SiteKind::ExitScope => {
+                    s.pass2_scope_stack.pop();
+                }
+                SiteKind::EnterEmptyScope(_, _) | SiteKind::ExitEmptyScope => {}
             }
         }
     }
 
-    for local in &locals {
+    for local in &s.locals {
         let name_node = local.decl_node;
         let declared = !name_node.is_declared_constant_var(ast)
             && (local.decl_token == Token::CONST
@@ -2738,34 +3042,195 @@ fn compute_infer_const_fn(
                 _ => false,
             };
         if declared || inferred {
-            flag_updates.push((name_node, declared, inferred));
+            s.flag_updates.push((name_node, declared, inferred));
         }
     }
 
     Some(PrecomputedInferConstLeaf {
-        body_stamp,
-        deep_stamp,
-        flag_updates: flag_updates.into_boxed_slice(),
-        free_first_names: free_first_names.into_boxed_slice(),
-        free_refs: free_refs.into_boxed_slice(),
+        flag_updates: s.flag_updates.as_slice().into(),
+        free_first_names: s.free_first_names.as_slice().into(),
+        free_refs: s.free_refs.as_slice().into(),
         has_free_lvalues,
     })
 }
 
-/// Rust-only (performance divergence): pure `&Ast` leaf and bottom-up non-leaf function analysis
-/// for `VariableReferenceCheck` (and its `InferConstsHandoff` decisions), evaluated in exact scope
-/// exit order (nested child functions in traversal order, then `body_scope` locals in declaration
-/// order, then `fn_scope` locals in declaration order), with read-only `free_refs` deduplication.
+/// Rust-only (performance divergence): reusable per-thread scratch state for `compute_vrc_fn`,
+/// eliminating ~1M per-function temporary `Vec` allocations across 57K functions.
+#[derive(Default)]
+struct VrcScratch {
+    fn_locals: Vec<(NodeId, Token)>,
+    fn_local_assign_count: Vec<u8>,
+    fn_local_assign_in_loop: Vec<bool>,
+    body_locals: Vec<VrcLocal>,
+    body_local_refs: Vec<Vec<(NodeId, u32, bool)>>,
+    scope_roots: Vec<NodeId>,
+    scope_decl_head: Vec<u32>,
+    scope_decl_tail: Vec<u32>,
+    scope_id_stack: Vec<u32>,
+    hoisted_fns: Vec<(NodeId, u32, usize)>,
+    hoisted_collected: Vec<bool>,
+    delegate_to_hoisted: Vec<u32>,
+    body_slot_map: Vec<u32>,
+    slot_has_nested_decl: Vec<bool>,
+    free_first_names: Vec<NodeId>,
+    free_seen_read: Vec<bool>,
+    free_refs: Vec<(NodeId, u32)>,
+    blocks: Vec<LeafBlock>,
+    block_stack: Vec<u32>,
+    pass2_scope_stack: Vec<u32>,
+    blocks_with_decl: Vec<u32>,
+    child_slot_stack: Vec<u32>,
+    diags: Vec<VrcLeafDiag>,
+    infer_consts_decisions: Vec<(NodeId, bool, bool)>,
+}
+
+struct VrcLocal {
+    decl_node: NodeId,
+    decl_token: Token,
+    slot: u32,
+    hoisted_idx: u32,
+    next_in_scope: u32,
+}
+
+impl VrcScratch {
+    #[inline]
+    fn reset(&mut self) {
+        let used_refs = self.body_locals.len();
+        for refs in &mut self.body_local_refs[..used_refs] {
+            refs.clear();
+            if refs.capacity() > 256 {
+                refs.shrink_to(32);
+            }
+        }
+        if self.body_local_refs.len() > 256 {
+            self.body_local_refs.truncate(64);
+            self.body_local_refs.shrink_to(64);
+        }
+        self.fn_locals.clear();
+        self.fn_local_assign_count.clear();
+        self.fn_local_assign_in_loop.clear();
+        self.body_locals.clear();
+        self.scope_roots.clear();
+        self.scope_decl_head.clear();
+        self.scope_decl_tail.clear();
+        self.scope_id_stack.clear();
+        self.hoisted_fns.clear();
+        self.hoisted_collected.clear();
+        self.delegate_to_hoisted.clear();
+        self.body_slot_map.clear();
+        self.slot_has_nested_decl.clear();
+        self.free_first_names.clear();
+        self.free_seen_read.clear();
+        self.free_refs.clear();
+        self.blocks.clear();
+        self.block_stack.clear();
+        self.pass2_scope_stack.clear();
+        self.blocks_with_decl.clear();
+        self.child_slot_stack.clear();
+        self.diags.clear();
+        self.infer_consts_decisions.clear();
+        if self.body_locals.capacity() > 4096 {
+            self.body_locals.shrink_to(256);
+        }
+        if self.body_slot_map.capacity() > 4096 {
+            self.body_slot_map.shrink_to(256);
+        }
+        if self.free_refs.capacity() > 4096 {
+            self.free_refs.shrink_to(256);
+        }
+        if self.blocks.capacity() > 4096 {
+            self.blocks.shrink_to(256);
+        }
+    }
+
+    #[inline]
+    fn push_body_local(&mut self, sid: u32, local: VrcLocal) -> u32 {
+        let idx = self.body_locals.len() as u32;
+        self.body_locals.push(local);
+        if self.body_local_refs.len() <= idx as usize {
+            self.body_local_refs.push(Vec::new());
+        } else {
+            self.body_local_refs[idx as usize].clear();
+        }
+        let s = sid as usize;
+        let tail = self.scope_decl_tail[s];
+        if tail == u32::MAX {
+            self.scope_decl_head[s] = idx;
+            self.scope_decl_tail[s] = idx;
+        } else {
+            self.body_locals[tail as usize].next_in_scope = idx;
+            self.scope_decl_tail[s] = idx;
+        }
+        idx
+    }
+
+    #[inline]
+    fn find_slot_in_scope(&self, sid: u32, slot: u32) -> Option<u32> {
+        let mut cur = self.scope_decl_head[sid as usize];
+        while cur != u32::MAX {
+            let l = &self.body_locals[cur as usize];
+            if l.slot == slot {
+                return Some(cur);
+            }
+            cur = l.next_in_scope;
+        }
+        None
+    }
+
+    #[inline]
+    fn find_spelling_in_scope(&self, ast: &Ast, sid: u32, sp: &JsString) -> Option<u32> {
+        let mut cur = self.scope_decl_head[sid as usize];
+        while cur != u32::MAX {
+            let l = &self.body_locals[cur as usize];
+            if l.decl_node.get_string_ref(ast) == sp {
+                return Some(cur);
+            }
+            cur = l.next_in_scope;
+        }
+        None
+    }
+}
+
+/// Rust-only (performance divergence): pure `&Ast` leaf and arbitrary-height bottom-up non-leaf
+/// function analysis for `VariableReferenceCheck` (and its `InferConstsHandoff` decisions),
+/// supporting nested `let`/`const` scopes, direct hoisted function declarations with
+/// reference-order jumps, simple `ITER_REST`/`DEFAULT_VALUE` params, and read-only `free_refs`
+/// deduplication.
 fn compute_vrc_fn(
     ast: &Ast,
     fn_node: NodeId,
-    body_stamp: u32,
-    deep_stamp: Option<DeepFunctionStamp>,
     body_sites: Option<&FunctionBodySites>,
     want_handoff: bool,
-    child_leaves: Option<&LookupMap<NodeId, PrecomputedVrcLeaf>>,
+    delegate_leaves: &[&PrecomputedVrcLeaf],
+) -> Option<PrecomputedVrcLeaf> {
+    thread_local! {
+        static VRC_SCRATCH: std::cell::Cell<Option<Box<VrcScratch>>> =
+            const { std::cell::Cell::new(None) };
+    }
+    let mut scratch = VRC_SCRATCH.take().unwrap_or_default();
+    let result = compute_vrc_fn_inner(
+        ast,
+        fn_node,
+        body_sites,
+        want_handoff,
+        delegate_leaves,
+        &mut scratch,
+    );
+    scratch.reset();
+    VRC_SCRATCH.set(Some(scratch));
+    result
+}
+
+fn compute_vrc_fn_inner(
+    ast: &Ast,
+    fn_node: NodeId,
+    body_sites: Option<&FunctionBodySites>,
+    want_handoff: bool,
+    delegate_leaves: &[&PrecomputedVrcLeaf],
+    s: &mut VrcScratch,
 ) -> Option<PrecomputedVrcLeaf> {
     const SLOT_UNASSIGNED: u32 = u32::MAX;
+    const SLOT_LAZY_FREE: u32 = u32::MAX - 1;
     const SLOT_FN_LOCAL_BIT: u32 = 1 << 30;
     const SLOT_FREE_BIT: u32 = 1 << 31;
 
@@ -2784,77 +3249,40 @@ fn compute_vrc_fn(
         return None;
     }
 
-    // Require simple NAME-only parameters without default values or duplicates.
-    let mut fn_locals: Vec<(NodeId, Token)> = Vec::new();
+    // Require simple NAME, ITER_REST, or name-free DEFAULT_VALUE parameters without duplicates.
     let mut param = args.get_first_child(ast);
     while let Some(p) = param {
-        if !p.is_name(ast) || p.has_children(ast) {
+        let p_name = leaf_screen::param_name(ast, p)?;
+        if p != p_name && p.get_jsdoc_info(ast).is_some() {
             return None;
         }
-        let spelling = p.string_payload(ast)?;
+        let spelling = p_name.string_payload(ast)?;
         if spelling.is_empty() || spelling == "arguments" {
             return None;
         }
-        if fn_locals
+        if s.fn_locals
             .iter()
             .any(|&(prev, _)| prev.get_string_ref(ast) == spelling)
         {
             return None;
         }
-        fn_locals.push((p, Token::PARAM_LIST));
+        s.fn_locals.push((p_name, Token::PARAM_LIST));
         param = p.get_next(ast);
     }
     if is_fn_expr_named {
         let spelling = fn_name.get_string_ref(ast);
-        if fn_locals
+        if s.fn_locals
             .iter()
             .any(|&(prev, _)| prev.get_string_ref(ast) == spelling)
         {
             return None;
         }
-        fn_locals.push((fn_name, Token::FUNCTION));
+        s.fn_locals.push((fn_name, Token::FUNCTION));
     }
+    s.fn_local_assign_count.resize(s.fn_locals.len(), 1);
+    s.fn_local_assign_in_loop.resize(s.fn_locals.len(), false);
 
-    if let Some(sites) = body_sites {
-        if sites.declares_in_nested_scopes && (sites.nested_names_escape || sites.has_delegates) {
-            return None;
-        }
-        if sites.has_delegates {
-            let completed = child_leaves?;
-            for &site in &sites.sites {
-                if let SiteKind::Delegate(d) = site.decode()
-                    && (!d.is_function(ast)
-                        || NodeUtil::is_function_declaration(ast, d)
-                        || !completed.contains_key(&d))
-                {
-                    return None;
-                }
-            }
-        }
-    }
-
-    let mut diags: Vec<VrcLeafDiag> = Vec::new();
-    let mut infer_consts_decisions: Vec<(NodeId, bool, bool)> = Vec::new();
-    // `(decl_node, decl_token, scope_id)` where `scope_id == 0` is `body_scope` and `> 0` are
-    // nested lexical scopes (`SiteKind::EnterScope`).
-    let mut body_locals: Vec<(NodeId, Token, u32)> = Vec::new();
-    let mut scope_roots: Vec<NodeId> = vec![body];
-    // `(ref_node, block_id, from_nested_fn)`
-    let mut body_local_refs: Vec<Vec<(NodeId, u32, bool)>> = Vec::new();
-    let mut fn_local_assign_count: Vec<u8> = vec![1; fn_locals.len()];
-    let mut fn_local_assign_in_loop: Vec<bool> = vec![false; fn_locals.len()];
-    let mut free_first_names: Vec<NodeId> = Vec::new();
-    let mut free_seen_read: Vec<bool> = Vec::new();
-    let mut free_refs: Vec<(NodeId, u32)> = Vec::new();
     let mut has_free_lvalues = false;
-    let mut blocks: Vec<LeafBlock> = vec![LeafBlock {
-        root: body,
-        parent: u32::MAX,
-        in_loop: false,
-        is_loop_self: false,
-        is_case_body: false,
-    }];
-    let mut blocks_with_decl: Vec<u32> = Vec::new();
 
     #[allow(clippy::too_many_arguments)]
     fn check_vrc_local(
@@ -2871,6 +3299,33 @@ fn compute_vrc_fn(
         infer_consts_decisions: &mut Vec<(NodeId, bool, bool)>,
     ) -> Option<()> {
         if refs.is_empty() {
+            return Some(());
+        }
+        // A unique direct hoisted `function h() {}` in `body_scope` has `has_seen_declaration =
+        // true` before all references and emits no VRC diagnostics; compute only handoff flags.
+        if decl_token == Token::FUNCTION {
+            if !want_handoff {
+                return Some(());
+            }
+            let mut assign_count: u8 = 0;
+            let mut assign_in_loop = false;
+            for &(ref_node, block_id, from_nested_fn) in refs {
+                let is_init_decl =
+                    !from_nested_fn && Reference::is_initializing_declaration_node(ast, ref_node);
+                if is_init_decl || Reference::is_lvalue_node(ast, ref_node) {
+                    assign_count = assign_count.saturating_add(1);
+                    if from_nested_fn || blocks[block_id as usize].in_loop {
+                        assign_in_loop = true;
+                    }
+                }
+            }
+            let declared = !decl_node.is_declared_constant_var(ast)
+                && NodeUtil::get_best_jsdoc_info(ast, decl_node).is_some_and(|d| d.is_constant());
+            let inferred =
+                !decl_node.is_inferred_constant_var(ast) && assign_count == 1 && !assign_in_loop;
+            if declared || inferred {
+                infer_consts_decisions.push((decl_node, declared, inferred));
+            }
             return Some(());
         }
         // Java reports each other reference in the head of a `for`-`in` or `for`-`of` too, which is
@@ -3050,19 +3505,86 @@ fn compute_vrc_fn(
     }
 
     if let Some(sites) = body_sites {
-        let mut slot_map: Vec<u32> = vec![SLOT_UNASSIGNED; sites.first_names.len()];
-        let mut scope_id_stack: Vec<u32> = vec![0];
+        let num_slots = sites.first_names.len();
+        s.body_slot_map.resize(num_slots, SLOT_UNASSIGNED);
+        s.slot_has_nested_decl.resize(num_slots, false);
+        s.scope_roots.push(body);
+        s.scope_decl_head.push(u32::MAX);
+        s.scope_decl_tail.push(u32::MAX);
+        s.scope_id_stack.push(0);
+
+        let spelling_to_slot: LookupMap<&JsString, u32> = if sites.has_delegates {
+            let mut map = LookupMap::with_capacity(num_slots);
+            for (slot, &first_name) in sites.first_names.iter().enumerate() {
+                map.insert(first_name.get_string_ref(ast), slot as u32);
+            }
+            map
+        } else {
+            LookupMap::default()
+        };
+
+        let mut delegate_cursor = 0usize;
         for &site in &sites.sites {
             match site.decode() {
                 SiteKind::EnterScope(root) => {
-                    let sid = scope_roots.len() as u32;
-                    scope_roots.push(root);
-                    scope_id_stack.push(sid);
-                    continue;
+                    let sid = s.scope_roots.len() as u32;
+                    s.scope_roots.push(root);
+                    s.scope_decl_head.push(u32::MAX);
+                    s.scope_decl_tail.push(u32::MAX);
+                    s.scope_id_stack.push(sid);
                 }
                 SiteKind::ExitScope => {
-                    scope_id_stack.pop();
-                    continue;
+                    s.scope_id_stack.pop();
+                }
+                SiteKind::Delegate(d) => {
+                    let del_idx = delegate_cursor;
+                    delegate_cursor += 1;
+                    if NodeUtil::is_function_declaration(ast, d) {
+                        if d.get_parent(ast) != Some(body)
+                            || !NodeUtil::is_hoisted_function_declaration(ast, d)
+                        {
+                            return None;
+                        }
+                        let h_name = d.get_first_child(ast)?;
+                        let spelling = h_name.string_payload(ast)?;
+                        if spelling.is_empty() || spelling == "arguments" {
+                            return None;
+                        }
+                        if s.fn_locals
+                            .iter()
+                            .any(|&(prev, _)| prev.get_string_ref(ast) == spelling)
+                            || s.hoisted_fns
+                                .iter()
+                                .any(|&(prev_name, _, _)| prev_name.get_string_ref(ast) == spelling)
+                        {
+                            return None;
+                        }
+                        let slot = spelling_to_slot.get(spelling).copied();
+                        if let Some(sl) = slot
+                            && s.body_slot_map[sl as usize] != SLOT_UNASSIGNED
+                        {
+                            return None;
+                        }
+                        let hoisted_idx = s.hoisted_fns.len() as u32;
+                        let local_idx = s.push_body_local(
+                            0,
+                            VrcLocal {
+                                decl_node: h_name,
+                                decl_token: Token::FUNCTION,
+                                slot: slot.unwrap_or(u32::MAX),
+                                hoisted_idx,
+                                next_in_scope: u32::MAX,
+                            },
+                        );
+                        s.hoisted_fns.push((h_name, local_idx, del_idx));
+                        s.hoisted_collected.push(false);
+                        s.delegate_to_hoisted.push(hoisted_idx);
+                        if let Some(sl) = slot {
+                            s.body_slot_map[sl as usize] = local_idx;
+                        }
+                    } else {
+                        s.delegate_to_hoisted.push(u32::MAX);
+                    }
                 }
                 SiteKind::Reference(node, slot) => {
                     if node.is_import_star(ast) {
@@ -3076,28 +3598,58 @@ fn compute_vrc_fn(
                             if spelling.is_empty() || spelling == "arguments" {
                                 return None;
                             }
-                            // Parameter shadowing (`check_shadow_param`) or shadowed fn expr name: fall back.
-                            if fn_locals
-                                .iter()
-                                .any(|&(prev, _)| prev.get_string_ref(ast) == spelling)
-                            {
-                                return None;
-                            }
                             let target_sid = if pt == Token::VAR {
                                 0
                             } else {
-                                *scope_id_stack.last().expect("scope id")
+                                *s.scope_id_stack.last().expect("scope id")
                             };
-                            if slot_map[slot as usize] != SLOT_UNASSIGNED {
-                                let existing_idx = slot_map[slot as usize] as usize;
-                                if body_locals[existing_idx].2 != target_sid {
+                            if target_sid == 0 {
+                                // Parameter shadowing (`check_shadow_param`) or shadowed fn expr
+                                // name in `body_scope`: fall back.
+                                if s.fn_locals
+                                    .iter()
+                                    .any(|&(prev, _)| prev.get_string_ref(ast) == spelling)
+                                {
                                     return None;
                                 }
-                                continue;
+                                if s.body_slot_map[slot as usize] != SLOT_UNASSIGNED {
+                                    let existing_idx = s.body_slot_map[slot as usize] as usize;
+                                    let existing_tok = s.body_locals[existing_idx].decl_token;
+                                    if existing_tok == Token::FUNCTION || existing_tok != pt {
+                                        return None;
+                                    }
+                                    continue;
+                                }
+                                let idx = s.push_body_local(
+                                    0,
+                                    VrcLocal {
+                                        decl_node: node,
+                                        decl_token: pt,
+                                        slot,
+                                        hoisted_idx: u32::MAX,
+                                        next_in_scope: u32::MAX,
+                                    },
+                                );
+                                s.body_slot_map[slot as usize] = idx;
+                            } else {
+                                s.slot_has_nested_decl[slot as usize] = true;
+                                if let Some(existing_idx) = s.find_slot_in_scope(target_sid, slot) {
+                                    if s.body_locals[existing_idx as usize].decl_token != pt {
+                                        return None;
+                                    }
+                                    continue;
+                                }
+                                s.push_body_local(
+                                    target_sid,
+                                    VrcLocal {
+                                        decl_node: node,
+                                        decl_token: pt,
+                                        slot,
+                                        hoisted_idx: u32::MAX,
+                                        next_in_scope: u32::MAX,
+                                    },
+                                );
                             }
-                            let idx = body_locals.len() as u32;
-                            body_locals.push((node, pt, target_sid));
-                            slot_map[slot as usize] = idx;
                         }
                         Token::ARRAY_PATTERN
                         | Token::OBJECT_PATTERN
@@ -3119,49 +3671,57 @@ fn compute_vrc_fn(
                         _ => {}
                     }
                 }
-                _ => continue,
+                _ => {}
             }
         }
 
         let is_arrow = fn_node.is_arrow_function(ast);
         for (slot, &first_name) in sites.first_names.iter().enumerate() {
-            if slot_map[slot] != SLOT_UNASSIGNED {
+            if s.body_slot_map[slot] != SLOT_UNASSIGNED {
                 continue;
             }
             let spelling = first_name.get_string_ref(ast);
             if spelling.is_empty() {
                 return None;
             }
-            if let Some(idx) = fn_locals
+            if let Some(idx) = s
+                .fn_locals
                 .iter()
                 .position(|&(prev, _)| prev.get_string_ref(ast) == spelling)
             {
-                slot_map[slot] = SLOT_FN_LOCAL_BIT | (idx as u32);
+                s.body_slot_map[slot] = SLOT_FN_LOCAL_BIT | (idx as u32);
                 continue;
             }
             if !is_arrow && spelling == "arguments" {
                 continue;
             }
-            let free_idx = free_first_names.len() as u32;
-            free_first_names.push(first_name);
-            free_seen_read.push(false);
-            slot_map[slot] = SLOT_FREE_BIT | free_idx;
+            if s.slot_has_nested_decl[slot] {
+                s.body_slot_map[slot] = SLOT_LAZY_FREE;
+                continue;
+            }
+            let free_idx = s.free_first_names.len() as u32;
+            s.free_first_names.push(first_name);
+            s.free_seen_read.push(false);
+            s.body_slot_map[slot] = SLOT_FREE_BIT | free_idx;
         }
 
-        let mut name_to_slot: LookupMap<&JsString, u32> = if sites.has_delegates {
+        let mut name_to_body_or_fn: LookupMap<&JsString, u32> = if sites.has_delegates {
             let mut map = LookupMap::with_capacity(
-                fn_locals.len() + body_locals.len() + free_first_names.len(),
+                s.fn_locals.len() + s.body_locals.len() + s.free_first_names.len(),
             );
-            for (idx, &(decl_node, _)) in fn_locals.iter().enumerate() {
+            for (idx, &(decl_node, _)) in s.fn_locals.iter().enumerate() {
                 map.insert(
                     decl_node.get_string_ref(ast),
                     SLOT_FN_LOCAL_BIT | (idx as u32),
                 );
             }
-            for (idx, &(decl_node, _, _)) in body_locals.iter().enumerate() {
-                map.insert(decl_node.get_string_ref(ast), idx as u32);
+            let mut cur = s.scope_decl_head[0];
+            while cur != u32::MAX {
+                let l = &s.body_locals[cur as usize];
+                map.insert(l.decl_node.get_string_ref(ast), cur);
+                cur = l.next_in_scope;
             }
-            for (free_idx, &first_name) in free_first_names.iter().enumerate() {
+            for (free_idx, &first_name) in s.free_first_names.iter().enumerate() {
                 map.insert(
                     first_name.get_string_ref(ast),
                     SLOT_FREE_BIT | (free_idx as u32),
@@ -3171,147 +3731,343 @@ fn compute_vrc_fn(
         } else {
             LookupMap::default()
         };
-        let mut child_slot_map: Vec<u32> = Vec::new();
 
-        body_local_refs.resize_with(body_locals.len(), Vec::new);
-        let mut block_stack: Vec<u32> = vec![0];
-        let mut pass2_scope_stack: Vec<u32> = vec![0];
-        let mut next_pass2_sid: u32 = 1;
+        /// Returns `Some(emitted_any_output)` or `None` if an inner hoisted jump broke output order.
+        #[allow(clippy::too_many_arguments)]
+        fn collect_hoisted_vrc_child<'a>(
+            ast: &'a Ast,
+            is_arrow: bool,
+            hoisted_idx: u32,
+            delegate_leaves: &[&PrecomputedVrcLeaf],
+            name_to_body_or_fn: &mut LookupMap<&'a JsString, u32>,
+            has_free_lvalues: &mut bool,
+            s: &mut VrcScratch,
+        ) -> Option<bool> {
+            let hi = hoisted_idx as usize;
+            if s.hoisted_collected[hi] {
+                return Some(false);
+            }
+            s.hoisted_collected[hi] = true;
+            let (h_name, local_idx, del_idx) = s.hoisted_fns[hi];
+            s.body_local_refs[local_idx as usize].push((h_name, 0, false));
+            let child = delegate_leaves[del_idx];
+            let nested_jump_output = process_vrc_child_refs(
+                ast,
+                is_arrow,
+                child,
+                0,
+                0,
+                delegate_leaves,
+                name_to_body_or_fn,
+                has_free_lvalues,
+                s,
+            )?;
+            if nested_jump_output && !child.all_outputs_at_exit {
+                return None;
+            }
+            let own_output = !child.diags.is_empty() || !child.infer_consts_decisions.is_empty();
+            s.diags.extend(child.diags.iter().cloned());
+            s.infer_consts_decisions
+                .extend_from_slice(&child.infer_consts_decisions);
+            Some(nested_jump_output || own_output)
+        }
+
+        /// Returns `Some(triggered_jump_with_output)` or `None` on output-order bailout.
+        #[allow(clippy::too_many_arguments)]
+        fn process_vrc_child_refs<'a>(
+            ast: &'a Ast,
+            is_arrow: bool,
+            child: &PrecomputedVrcLeaf,
+            cur_block: u32,
+            open_nested_len: usize,
+            delegate_leaves: &[&PrecomputedVrcLeaf],
+            name_to_body_or_fn: &mut LookupMap<&'a JsString, u32>,
+            has_free_lvalues: &mut bool,
+            s: &mut VrcScratch,
+        ) -> Option<bool> {
+            let slot_base = s.child_slot_stack.len();
+            s.child_slot_stack.reserve(child.free_first_names.len());
+            for &first_name in &child.free_first_names {
+                let spelling = first_name.get_string_ref(ast);
+                let mut found = None;
+                for &sid in s.pass2_scope_stack[1..1 + open_nested_len].iter().rev() {
+                    if let Some(idx) = s.find_spelling_in_scope(ast, sid, spelling) {
+                        found = Some(idx);
+                        break;
+                    }
+                }
+                let mapped = if let Some(idx) = found {
+                    idx
+                } else if let Some(&m) = name_to_body_or_fn.get(spelling) {
+                    m
+                } else if !is_arrow && spelling == "arguments" {
+                    SLOT_UNASSIGNED
+                } else {
+                    let free_idx = s.free_first_names.len() as u32;
+                    s.free_first_names.push(first_name);
+                    s.free_seen_read.push(false);
+                    let m = SLOT_FREE_BIT | free_idx;
+                    name_to_body_or_fn.insert(spelling, m);
+                    m
+                };
+                s.child_slot_stack.push(mapped);
+            }
+            let mut triggered_jump_with_output = false;
+            for &(ref_node, raw_child_free_idx) in &child.free_refs {
+                let child_free_idx = (raw_child_free_idx & !FREE_REF_LVALUE_BIT) as usize;
+                let is_lvalue = (raw_child_free_idx & FREE_REF_LVALUE_BIT) != 0;
+                let mapped = s.child_slot_stack[slot_base + child_free_idx];
+                if mapped == SLOT_UNASSIGNED {
+                    continue;
+                }
+                if mapped & SLOT_FREE_BIT != 0 {
+                    let free_idx = mapped & !SLOT_FREE_BIT;
+                    if is_lvalue || !s.free_seen_read[free_idx as usize] {
+                        let packed = if is_lvalue {
+                            *has_free_lvalues = true;
+                            free_idx | FREE_REF_LVALUE_BIT
+                        } else {
+                            s.free_seen_read[free_idx as usize] = true;
+                            free_idx
+                        };
+                        s.free_refs.push((ref_node, packed));
+                    }
+                } else if mapped & SLOT_FN_LOCAL_BIT != 0 {
+                    let idx = (mapped & !SLOT_FN_LOCAL_BIT) as usize;
+                    if is_lvalue {
+                        s.fn_local_assign_count[idx] =
+                            s.fn_local_assign_count[idx].saturating_add(1);
+                        s.fn_local_assign_in_loop[idx] = true;
+                    }
+                } else {
+                    s.body_local_refs[mapped as usize].push((ref_node, cur_block, true));
+                    let hoisted_idx = s.body_locals[mapped as usize].hoisted_idx;
+                    if hoisted_idx != u32::MAX && !s.hoisted_collected[hoisted_idx as usize] {
+                        let jumped_out = collect_hoisted_vrc_child(
+                            ast,
+                            is_arrow,
+                            hoisted_idx,
+                            delegate_leaves,
+                            name_to_body_or_fn,
+                            has_free_lvalues,
+                            s,
+                        )?;
+                        triggered_jump_with_output |= jumped_out;
+                    }
+                }
+            }
+            s.child_slot_stack.truncate(slot_base);
+            Some(triggered_jump_with_output)
+        }
+
+        s.blocks.push(LeafBlock {
+            root: body,
+            parent: u32::MAX,
+            in_loop: false,
+            is_loop_self: false,
+            is_case_body: false,
+        });
+        s.block_stack.push(0);
+        s.pass2_scope_stack.push(0);
+        let mut next_pass2_sid = 1u32;
+        let mut delegate_cursor = 0usize;
+
         for &site in &sites.sites {
             match site.decode() {
                 SiteKind::Reference(node, slot) => {
-                    let mapped = slot_map[slot as usize];
+                    let slot_u = slot as usize;
+                    let mapped = if s.slot_has_nested_decl[slot_u] {
+                        if s.pass2_scope_stack.len() > 1
+                            && node.get_parent(ast).is_some_and(|p| p.is_var(ast))
+                            && s.pass2_scope_stack[1..]
+                                .iter()
+                                .any(|&sid| s.find_slot_in_scope(sid, slot).is_some())
+                        {
+                            return None;
+                        }
+                        let mut found = None;
+                        for &sid in s.pass2_scope_stack[1..].iter().rev() {
+                            if let Some(idx) = s.find_slot_in_scope(sid, slot) {
+                                found = Some(idx);
+                                break;
+                            }
+                        }
+                        match found {
+                            Some(idx) => idx,
+                            None => {
+                                let m = s.body_slot_map[slot_u];
+                                if m == SLOT_LAZY_FREE {
+                                    let sp = node.get_string_ref(ast);
+                                    let resolved = if sites.has_delegates
+                                        && let Some(&existing) = name_to_body_or_fn.get(sp)
+                                    {
+                                        existing
+                                    } else {
+                                        let free_idx = s.free_first_names.len() as u32;
+                                        s.free_first_names.push(node);
+                                        s.free_seen_read.push(false);
+                                        let m = SLOT_FREE_BIT | free_idx;
+                                        if sites.has_delegates {
+                                            name_to_body_or_fn.insert(sp, m);
+                                        }
+                                        m
+                                    };
+                                    s.body_slot_map[slot_u] = resolved;
+                                    resolved
+                                } else {
+                                    m
+                                }
+                            }
+                        }
+                    } else {
+                        s.body_slot_map[slot_u]
+                    };
                     if mapped == SLOT_UNASSIGNED {
                         continue;
                     }
-                    let cur_block = *block_stack.last().expect("block");
+                    let cur_block = *s.block_stack.last().expect("block");
                     if mapped & SLOT_FREE_BIT != 0 {
                         let free_idx = mapped & !SLOT_FREE_BIT;
                         let is_lvalue = Reference::is_lvalue_node(ast, node);
-                        if is_lvalue || !free_seen_read[free_idx as usize] {
+                        if is_lvalue || !s.free_seen_read[free_idx as usize] {
                             let packed = if is_lvalue {
                                 has_free_lvalues = true;
                                 free_idx | FREE_REF_LVALUE_BIT
                             } else {
-                                free_seen_read[free_idx as usize] = true;
+                                s.free_seen_read[free_idx as usize] = true;
                                 free_idx
                             };
-                            free_refs.push((node, packed));
+                            s.free_refs.push((node, packed));
                         }
                     } else if mapped & SLOT_FN_LOCAL_BIT != 0 {
                         let idx = (mapped & !SLOT_FN_LOCAL_BIT) as usize;
                         if Reference::is_lvalue_node(ast, node)
                             || Reference::is_initializing_declaration_node(ast, node)
                         {
-                            fn_local_assign_count[idx] =
-                                fn_local_assign_count[idx].saturating_add(1);
-                            if blocks[cur_block as usize].in_loop {
-                                fn_local_assign_in_loop[idx] = true;
+                            s.fn_local_assign_count[idx] =
+                                s.fn_local_assign_count[idx].saturating_add(1);
+                            if s.blocks[cur_block as usize].in_loop {
+                                s.fn_local_assign_in_loop[idx] = true;
                             }
                         }
                     } else {
-                        body_local_refs[mapped as usize].push((node, cur_block, false));
+                        s.body_local_refs[mapped as usize].push((node, cur_block, false));
+                        let hoisted_idx = s.body_locals[mapped as usize].hoisted_idx;
+                        if hoisted_idx != u32::MAX && !s.hoisted_collected[hoisted_idx as usize] {
+                            collect_hoisted_vrc_child(
+                                ast,
+                                is_arrow,
+                                hoisted_idx,
+                                delegate_leaves,
+                                &mut name_to_body_or_fn,
+                                &mut has_free_lvalues,
+                                s,
+                            )?;
+                        }
                     }
                 }
                 SiteKind::Delegate(child_fn) => {
-                    let child = child_leaves?.get(&child_fn)?;
-                    diags.extend(child.diags.iter().cloned());
-                    infer_consts_decisions.extend_from_slice(&child.infer_consts_decisions);
-                    child_slot_map.clear();
-                    child_slot_map.reserve(child.free_first_names.len());
-                    for &first_name in &child.free_first_names {
-                        let spelling = first_name.get_string_ref(ast);
-                        let mapped = if let Some(&m) = name_to_slot.get(spelling) {
-                            m
-                        } else if !is_arrow && spelling == "arguments" {
-                            SLOT_UNASSIGNED
+                    let del_idx = delegate_cursor;
+                    delegate_cursor += 1;
+                    let hoisted_idx = s.delegate_to_hoisted[del_idx];
+                    if hoisted_idx != u32::MAX {
+                        collect_hoisted_vrc_child(
+                            ast,
+                            is_arrow,
+                            hoisted_idx,
+                            delegate_leaves,
+                            &mut name_to_body_or_fn,
+                            &mut has_free_lvalues,
+                            s,
+                        )?;
+                    } else {
+                        let cur_block = *s.block_stack.last().expect("block");
+                        let del_block = if BasicBlock::is_block_boundary(
+                            ast,
+                            child_fn,
+                            child_fn.get_parent(ast),
+                        ) {
+                            let id = s.blocks.len() as u32;
+                            s.blocks.push(LeafBlock {
+                                root: child_fn,
+                                parent: cur_block,
+                                in_loop: s.blocks[cur_block as usize].in_loop,
+                                is_loop_self: false,
+                                is_case_body: false,
+                            });
+                            id
                         } else {
-                            let free_idx = free_first_names.len() as u32;
-                            free_first_names.push(first_name);
-                            free_seen_read.push(false);
-                            let m = SLOT_FREE_BIT | free_idx;
-                            name_to_slot.insert(spelling, m);
-                            m
+                            cur_block
                         };
-                        child_slot_map.push(mapped);
-                    }
-                    let cur_block = *block_stack.last().expect("block");
-                    for &(ref_node, raw_child_free_idx) in &child.free_refs {
-                        let child_free_idx = raw_child_free_idx & !FREE_REF_LVALUE_BIT;
-                        let is_lvalue = (raw_child_free_idx & FREE_REF_LVALUE_BIT) != 0;
-                        let mapped = child_slot_map[child_free_idx as usize];
-                        if mapped == SLOT_UNASSIGNED {
-                            continue;
+                        let child = delegate_leaves[del_idx];
+                        let open_nested_len = s.pass2_scope_stack.len() - 1;
+                        let jumped_out = process_vrc_child_refs(
+                            ast,
+                            is_arrow,
+                            child,
+                            del_block,
+                            open_nested_len,
+                            delegate_leaves,
+                            &mut name_to_body_or_fn,
+                            &mut has_free_lvalues,
+                            s,
+                        )?;
+                        if jumped_out && !child.all_outputs_at_exit {
+                            return None;
                         }
-                        if mapped & SLOT_FREE_BIT != 0 {
-                            let free_idx = mapped & !SLOT_FREE_BIT;
-                            if is_lvalue || !free_seen_read[free_idx as usize] {
-                                let packed = if is_lvalue {
-                                    has_free_lvalues = true;
-                                    free_idx | FREE_REF_LVALUE_BIT
-                                } else {
-                                    free_seen_read[free_idx as usize] = true;
-                                    free_idx
-                                };
-                                free_refs.push((ref_node, packed));
-                            }
-                        } else if mapped & SLOT_FN_LOCAL_BIT != 0 {
-                            let idx = (mapped & !SLOT_FN_LOCAL_BIT) as usize;
-                            if is_lvalue {
-                                fn_local_assign_count[idx] =
-                                    fn_local_assign_count[idx].saturating_add(1);
-                                fn_local_assign_in_loop[idx] = true;
-                            }
-                        } else {
-                            body_local_refs[mapped as usize].push((ref_node, cur_block, true));
-                        }
+                        s.diags.extend(child.diags.iter().cloned());
+                        s.infer_consts_decisions
+                            .extend_from_slice(&child.infer_consts_decisions);
                     }
                 }
                 SiteKind::EnterBlock(n) => {
-                    let parent_id = *block_stack.last().expect("block");
+                    let parent_id = *s.block_stack.last().expect("block");
                     let is_loop = BasicBlock::is_loop_root(ast, n);
                     let is_case_body = n
                         .get_parent(ast)
                         .is_some_and(|p| p.is_case(ast) && n.is_block(ast));
-                    let id = blocks.len() as u32;
-                    blocks.push(LeafBlock {
+                    let id = s.blocks.len() as u32;
+                    s.blocks.push(LeafBlock {
                         root: n,
                         parent: parent_id,
-                        in_loop: blocks[parent_id as usize].in_loop || is_loop,
+                        in_loop: s.blocks[parent_id as usize].in_loop || is_loop,
                         is_loop_self: is_loop,
                         is_case_body,
                     });
-                    block_stack.push(id);
+                    s.block_stack.push(id);
                 }
                 SiteKind::ExitBlock(_) => {
-                    block_stack.pop();
+                    s.block_stack.pop();
                 }
                 SiteKind::EnterEmptyScope(_, _) | SiteKind::ExitEmptyScope => {}
                 SiteKind::EnterScope(_) => {
                     let sid = next_pass2_sid;
                     next_pass2_sid += 1;
-                    pass2_scope_stack.push(sid);
+                    s.pass2_scope_stack.push(sid);
                 }
                 SiteKind::ExitScope => {
-                    let exiting_sid = pass2_scope_stack.pop().expect("scope");
-                    let exiting_root = scope_roots[exiting_sid as usize];
-                    for (local_idx, &(decl_node, decl_token, sid)) in body_locals.iter().enumerate()
-                    {
-                        if sid == exiting_sid {
-                            check_vrc_local(
-                                ast,
-                                body,
-                                decl_node,
-                                decl_token,
-                                exiting_root,
-                                &body_local_refs[local_idx],
-                                &blocks,
-                                &mut blocks_with_decl,
-                                want_handoff,
-                                &mut diags,
-                                &mut infer_consts_decisions,
-                            )?;
-                        }
+                    let exiting_sid = s.pass2_scope_stack.pop().expect("scope");
+                    let exiting_root = s.scope_roots[exiting_sid as usize];
+                    let mut cur = s.scope_decl_head[exiting_sid as usize];
+                    while cur != u32::MAX {
+                        let local = &s.body_locals[cur as usize];
+                        let decl_node = local.decl_node;
+                        let decl_token = local.decl_token;
+                        let next = local.next_in_scope;
+                        check_vrc_local(
+                            ast,
+                            body,
+                            decl_node,
+                            decl_token,
+                            exiting_root,
+                            &s.body_local_refs[cur as usize],
+                            &s.blocks,
+                            &mut s.blocks_with_decl,
+                            want_handoff,
+                            &mut s.diags,
+                            &mut s.infer_consts_decisions,
+                        )?;
+                        cur = next;
                     }
                 }
             }
@@ -3319,48 +4075,56 @@ fn compute_vrc_fn(
     }
 
     // 1. Check `body_scope` locals in exact declaration order (`after_exit_scope(body_scope)`).
-    for (local_idx, &(decl_node, decl_token, sid)) in body_locals.iter().enumerate() {
-        if sid != 0 {
-            continue;
+    if !s.scope_decl_head.is_empty() {
+        let mut cur = s.scope_decl_head[0];
+        while cur != u32::MAX {
+            let local = &s.body_locals[cur as usize];
+            let decl_node = local.decl_node;
+            let decl_token = local.decl_token;
+            let next = local.next_in_scope;
+            check_vrc_local(
+                ast,
+                body,
+                decl_node,
+                decl_token,
+                body,
+                &s.body_local_refs[cur as usize],
+                &s.blocks,
+                &mut s.blocks_with_decl,
+                want_handoff,
+                &mut s.diags,
+                &mut s.infer_consts_decisions,
+            )?;
+            cur = next;
         }
-        check_vrc_local(
-            ast,
-            body,
-            decl_node,
-            decl_token,
-            body,
-            &body_local_refs[local_idx],
-            &blocks,
-            &mut blocks_with_decl,
-            want_handoff,
-            &mut diags,
-            &mut infer_consts_decisions,
-        )?;
     }
 
     // 2. `fn_scope` locals (params + bleeding fn expr name) emit no VRC diagnostics (eligibility
     // excluded duplicates and shadowing); record their `InferConstsHandoff` decisions in order.
     if want_handoff {
-        for (idx, &(decl_node, _decl_token)) in fn_locals.iter().enumerate() {
+        for (idx, &(decl_node, _decl_token)) in s.fn_locals.iter().enumerate() {
             let declared = !decl_node.is_declared_constant_var(ast)
                 && NodeUtil::get_best_jsdoc_info(ast, decl_node).is_some_and(|d| d.is_constant());
             let inferred = !decl_node.is_inferred_constant_var(ast)
-                && fn_local_assign_count[idx] == 1
-                && !fn_local_assign_in_loop[idx];
+                && s.fn_local_assign_count[idx] == 1
+                && !s.fn_local_assign_in_loop[idx];
             if declared || inferred {
-                infer_consts_decisions.push((decl_node, declared, inferred));
+                s.infer_consts_decisions
+                    .push((decl_node, declared, inferred));
             }
         }
     }
 
+    let all_outputs_at_exit = (s.diags.is_empty() && s.infer_consts_decisions.is_empty())
+        || body_sites.is_none_or(|sites| !sites.has_delegates && !sites.declares_in_nested_scopes);
+
     Some(PrecomputedVrcLeaf {
-        body_stamp,
-        deep_stamp,
-        diags: diags.into_boxed_slice(),
-        infer_consts_decisions: infer_consts_decisions.into_boxed_slice(),
-        free_first_names: free_first_names.into_boxed_slice(),
-        free_refs: free_refs.into_boxed_slice(),
+        diags: s.diags.as_slice().into(),
+        infer_consts_decisions: s.infer_consts_decisions.as_slice().into(),
+        free_first_names: s.free_first_names.as_slice().into(),
+        free_refs: s.free_refs.as_slice().into(),
         has_free_lvalues,
+        all_outputs_at_exit,
     })
 }
 

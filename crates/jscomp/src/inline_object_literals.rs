@@ -271,7 +271,13 @@ struct CandidateNames {
     /// script is a global variable, which the pass never splits). So the traversal of any other
     /// statement makes no scope exit split anything (`isInlinableObject` needs an object literal
     /// assigned to the variable), and splits in other statements change only their own scopes.
-    candidate_statements: LookupSet<NodeId>,
+    candidate_statements: IndexSet<NodeId>,
+    /// Rust-only (performance divergence): whether `collect_global_hoisted_names` has populated
+    /// `global_hoisted_names` (deferred lazily when `order_free` can be used).
+    global_hoisted_collected: bool,
+    /// Rust-only (performance divergence): `SCRIPT` nodes containing at least one statement in
+    /// `candidate_statements`, so `order_free` traversals skip non-candidate scripts in O(1).
+    candidate_scripts: LookupSet<NodeId>,
     /// Rust-only: under `CLOSURE_RS_IOL_NESTED_CLEAN=verify`, the functions whose `OBJECTLIT`s
     /// would have been skipped via `clean_local_fns`, verified during traversal to split nothing
     /// and assign no `OBJECTLIT` to an outer variable.
@@ -420,11 +426,49 @@ impl CandidateNames {
         }
     }
 
+    fn rebuild_candidate_scripts(&mut self, ast: &Ast) {
+        self.candidate_scripts.clear();
+        for &stmt in &self.candidate_statements {
+            if let Some(parent) = stmt.get_parent(ast)
+                && parent.is_script(ast)
+            {
+                self.candidate_scripts.insert(parent);
+            }
+        }
+    }
+
+    fn ensure_global_hoisted_names(
+        &mut self,
+        compiler: &AbstractCompiler,
+        externs: NodeId,
+        root: NodeId,
+    ) {
+        if self.global_hoisted_collected {
+            return;
+        }
+        let Some(scope_root) = externs.get_parent(compiler) else {
+            return;
+        };
+        if root.get_parent(compiler) != Some(scope_root) {
+            return;
+        }
+        let excluded = ExternsReferenceSummary::can_skip(compiler, externs).then_some(externs);
+        Self::collect_global_hoisted_names(
+            &compiler.ast,
+            scope_root,
+            excluded,
+            &mut self.global_hoisted_names,
+            &mut self.to_resolve,
+        );
+        self.global_hoisted_collected = true;
+    }
+
     fn collect(
         compiler: &mut AbstractCompiler,
         externs: NodeId,
         root: NodeId,
         use_nested_clean: bool,
+        collect_global_hoisted: bool,
     ) -> Option<Self> {
         // The global scope scans this common parent. A reference can jump to a hoisted
         // function in a sibling of either traversal root. Leave invalid roots to NodeTraversal.
@@ -579,9 +623,9 @@ impl CandidateNames {
                     .copied();
                 match entry {
                     Some(LocalFnCacheEntry::Clean(stamp)) => {
-                        if SyntacticScopeCache::deep_function_stamp_is_current(
-                            compiler, fn_node, stamp,
-                        ) {
+                        if SyntacticScopeCache::deep_function_stamp(compiler, fn_node)
+                            .structural_eq(stamp)
+                        {
                             clean_status.insert(fn_node, true);
                             Some(true)
                         } else {
@@ -621,9 +665,9 @@ impl CandidateNames {
                     .copied()
                 {
                     Some(stamp) => {
-                        if SyntacticScopeCache::deep_function_stamp_is_current(
-                            compiler, fn_node, stamp,
-                        ) {
+                        if SyntacticScopeCache::deep_function_stamp(compiler, fn_node)
+                            .structural_eq(stamp)
+                        {
                             true
                         } else {
                             compiler
@@ -937,13 +981,17 @@ impl CandidateNames {
             return Some(names);
         }
 
-        Self::collect_global_hoisted_names(
-            &compiler.ast,
-            scope_root,
-            excluded,
-            &mut names.global_hoisted_names,
-            &mut names.to_resolve,
-        );
+        names.rebuild_candidate_scripts(&compiler.ast);
+        if collect_global_hoisted {
+            Self::collect_global_hoisted_names(
+                &compiler.ast,
+                scope_root,
+                excluded,
+                &mut names.global_hoisted_names,
+                &mut names.to_resolve,
+            );
+            names.global_hoisted_collected = true;
+        }
 
         Some(names)
     }
@@ -1145,17 +1193,49 @@ fn compute_non_deferrable_global_hoisted(
     // Scan each non-splitting global hoisted function for references to any global hoisted name.
     let sites_cache = &compiler.function_reference_sites;
     let scope_cache = &compiler.syntactic_scope_cache;
+    let clean_subtrees = &compiler.inline_vars_clean_cache.clean_subtrees;
+    let mut ghoist_bloom = [0u64; 8];
+    for (_, _, name) in &global_hoisted {
+        let h = (name.hash_code() as u32).wrapping_mul(0x9e37_79b1);
+        ghoist_bloom[((h >> 29) & 7) as usize] |= 1u64 << ((h >> 23) & 63);
+    }
+    let lookup_global_targets = |s: &JsString| -> Option<&[usize]> {
+        let h = (s.hash_code() as u32).wrapping_mul(0x9e37_79b1);
+        if (ghoist_bloom[((h >> 29) & 7) as usize] & (1u64 << ((h >> 23) & 63))) == 0 {
+            return None;
+        }
+        name_to_global_fns.get(s).map(Vec::as_slice)
+    };
     let to_scan: Vec<usize> = (0..global_hoisted.len())
         .filter(|&i| !reachable[i])
         .collect();
     let scan_fn_targets = |i: usize| -> Vec<usize> {
         let fn_node = global_hoisted[i].1;
         let mut targets: Vec<usize> = Vec::new();
+        if let Some((first_names, absent_names)) =
+            clean_subtrees.free_names_if_structurally_current(ast, scope_cache, fn_node)
+        {
+            if let Some(fn_name) = fn_node.get_first_child(ast)
+                && fn_name.is_name(ast)
+                && let Some(s) = fn_name.string_payload(ast)
+                && let Some(idxs) = lookup_global_targets(s)
+            {
+                targets.extend_from_slice(idxs);
+            }
+            for &name in first_names.iter().chain(absent_names.iter()) {
+                if let Some(s) = name.string_payload(ast)
+                    && let Some(idxs) = lookup_global_targets(s)
+                {
+                    targets.extend_from_slice(idxs);
+                }
+            }
+            return targets;
+        }
         let mut stack: Vec<NodeId> = Vec::with_capacity(32);
         if let Some(fn_name) = fn_node.get_first_child(ast) {
             if fn_name.is_name(ast)
                 && let Some(s) = fn_name.string_payload(ast)
-                && let Some(idxs) = name_to_global_fns.get(s)
+                && let Some(idxs) = lookup_global_targets(s)
             {
                 targets.extend_from_slice(idxs);
             }
@@ -1168,7 +1248,7 @@ fn compute_non_deferrable_global_hoisted(
                     {
                         for &name in first_names {
                             if let Some(s) = name.string_payload(ast)
-                                && let Some(idxs) = name_to_global_fns.get(s)
+                                && let Some(idxs) = lookup_global_targets(s)
                             {
                                 targets.extend_from_slice(idxs);
                             }
@@ -1180,11 +1260,63 @@ fn compute_non_deferrable_global_hoisted(
             }
         }
         while let Some(n) = stack.pop() {
-            if n.is_name(ast)
-                && let Some(s) = n.string_payload(ast)
-                && let Some(idxs) = name_to_global_fns.get(s)
-            {
-                targets.extend_from_slice(idxs);
+            let tok = n.get_token(ast);
+            if tok == Token::NAME {
+                if let Some(s) = n.string_payload(ast)
+                    && let Some(idxs) = lookup_global_targets(s)
+                {
+                    targets.extend_from_slice(idxs);
+                }
+                if let Some(c) = n.get_first_child(ast) {
+                    stack.push(c);
+                }
+                continue;
+            }
+            if tok == Token::FUNCTION {
+                if let Some((first_names, absent_names)) =
+                    clean_subtrees.free_names_if_structurally_current(ast, scope_cache, n)
+                {
+                    if let Some(fn_name) = n.get_first_child(ast)
+                        && let Some(s) = fn_name.string_payload(ast)
+                        && !s.is_empty()
+                        && let Some(idxs) = lookup_global_targets(s)
+                    {
+                        targets.extend_from_slice(idxs);
+                    }
+                    for &name in first_names.iter().chain(absent_names.iter()) {
+                        if let Some(s) = name.string_payload(ast)
+                            && let Some(idxs) = lookup_global_targets(s)
+                        {
+                            targets.extend_from_slice(idxs);
+                        }
+                    }
+                    continue;
+                }
+                if let Some(fn_name) = n.get_first_child(ast)
+                    && let Some(args) = fn_name.get_next(ast)
+                    && let Some(body) = args.get_next(ast)
+                    && body.is_block(ast)
+                    && let Some(first_names) = sites_cache
+                        .cached_leaf_first_names(body, scope_cache.recorded_subtree_stamp(body))
+                {
+                    if let Some(s) = fn_name.string_payload(ast)
+                        && !s.is_empty()
+                        && let Some(idxs) = lookup_global_targets(s)
+                    {
+                        targets.extend_from_slice(idxs);
+                    }
+                    for &name in first_names {
+                        if let Some(s) = name.string_payload(ast)
+                            && let Some(idxs) = lookup_global_targets(s)
+                        {
+                            targets.extend_from_slice(idxs);
+                        }
+                    }
+                    if args.has_children(ast) {
+                        stack.push(args);
+                    }
+                    continue;
+                }
             }
             let mut ch = n.get_first_child(ast);
             while let Some(c) = ch {
@@ -1320,31 +1452,51 @@ fn compute_non_deferrable_global_hoisted(
                 }
                 continue;
             }
-            if tok == Token::FUNCTION
-                && let Some(fn_name) = n.get_first_child(ast)
-                && let Some(args) = fn_name.get_next(ast)
-                && let Some(body) = args.get_next(ast)
-                && body.is_block(ast)
-                && let Some(first_names) = sites_cache
-                    .cached_leaf_first_names(body, scope_cache.recorded_subtree_stamp(body))
-            {
-                if let Some(s) = fn_name.string_payload(ast)
-                    && !s.is_empty()
-                    && matches_forward_name(order_idx, s)
+            if tok == Token::FUNCTION {
+                if let Some((first_names, absent_names)) =
+                    clean_subtrees.free_names_if_structurally_current(ast, scope_cache, n)
                 {
-                    return true;
-                }
-                for &name in first_names {
-                    if let Some(s) = name.string_payload(ast)
+                    if let Some(fn_name) = n.get_first_child(ast)
+                        && let Some(s) = fn_name.string_payload(ast)
+                        && !s.is_empty()
                         && matches_forward_name(order_idx, s)
                     {
                         return true;
                     }
+                    for &name in first_names.iter().chain(absent_names.iter()) {
+                        if let Some(s) = name.string_payload(ast)
+                            && matches_forward_name(order_idx, s)
+                        {
+                            return true;
+                        }
+                    }
+                    continue;
                 }
-                if args.has_children(ast) {
-                    stack.push(args);
+                if let Some(fn_name) = n.get_first_child(ast)
+                    && let Some(args) = fn_name.get_next(ast)
+                    && let Some(body) = args.get_next(ast)
+                    && body.is_block(ast)
+                    && let Some(first_names) = sites_cache
+                        .cached_leaf_first_names(body, scope_cache.recorded_subtree_stamp(body))
+                {
+                    if let Some(s) = fn_name.string_payload(ast)
+                        && !s.is_empty()
+                        && matches_forward_name(order_idx, s)
+                    {
+                        return true;
+                    }
+                    for &name in first_names {
+                        if let Some(s) = name.string_payload(ast)
+                            && matches_forward_name(order_idx, s)
+                        {
+                            return true;
+                        }
+                    }
+                    if args.has_children(ast) {
+                        stack.push(args);
+                    }
+                    continue;
                 }
-                continue;
             }
             let mut ch = n.get_first_child(ast);
             while let Some(c) = ch {
@@ -1556,7 +1708,8 @@ fn screen_fn_clean(
         ambiguous: bool,
         has_objlit: bool,
     }
-    let mut decls: IndexMap<JsString, DeclInfo> = IndexMap::default();
+    let mut decls: IndexMap<&JsString, DeclInfo> = IndexMap::default();
+    let is_arrow = fn_node.is_arrow_function(ast);
 
     // Named function expression's inner name is scoped inside the function; mark ambiguous so we
     // never assume a same-named var is unambiguous.
@@ -1565,13 +1718,7 @@ fn screen_fn_clean(
         && !NodeUtil::is_function_declaration(ast, fn_node)
     {
         decls
-            .entry(fn_name_node.get_string(ast))
-            .or_default()
-            .ambiguous = true;
-    }
-    if !fn_node.is_arrow_function(ast) {
-        decls
-            .entry(JsString::from("arguments"))
+            .entry(fn_name_node.get_string_ref(ast))
             .or_default()
             .ambiguous = true;
     }
@@ -1585,7 +1732,7 @@ fn screen_fn_clean(
         if CandidateNames::generated(s) {
             return false;
         }
-        let info = decls.entry(s.clone()).or_default();
+        let info = decls.entry(s).or_default();
         if info.is_param {
             info.ambiguous = true;
         }
@@ -1613,7 +1760,10 @@ fn screen_fn_clean(
                     && fn_name.is_name(ast)
                     && !fn_name.get_string_ref(ast).is_empty()
                 {
-                    decls.entry(fn_name.get_string(ast)).or_default().ambiguous = true;
+                    decls
+                        .entry(fn_name.get_string_ref(ast))
+                        .or_default()
+                        .ambiguous = true;
                 }
                 continue;
             }
@@ -1624,7 +1774,7 @@ fn screen_fn_clean(
                     }
                     if catch_param.is_name(ast) {
                         decls
-                            .entry(catch_param.get_string(ast))
+                            .entry(catch_param.get_string_ref(ast))
                             .or_default()
                             .ambiguous = true;
                     }
@@ -1642,7 +1792,7 @@ fn screen_fn_clean(
                     if CandidateNames::generated(s) {
                         return false;
                     }
-                    let info = decls.entry(s.clone()).or_default();
+                    let info = decls.entry(s).or_default();
                     if is_var {
                         info.has_var = true;
                     } else if in_top_block {
@@ -1669,7 +1819,7 @@ fn screen_fn_clean(
                             if CandidateNames::generated(s) {
                                 return false;
                             }
-                            decls.entry(s.clone()).or_default().has_objlit = true;
+                            decls.entry(s).or_default().has_objlit = true;
                             objlit_count += 1;
                         }
                     }
@@ -1695,15 +1845,18 @@ fn screen_fn_clean(
     }
 
     // Verify every variable receiving an OBJECTLIT is declared unambiguously inside `fn_node`.
-    struct VarScreen {
+    struct VarScreen<'a> {
         disqualified: bool,
-        written_props: LookupSet<JsString>,
-        read_props: Vec<JsString>,
+        written_props: LookupSet<&'a JsString>,
+        read_props: Vec<&'a JsString>,
     }
-    let mut vars: IndexMap<JsString, VarScreen> = IndexMap::default();
+    let mut vars: IndexMap<&JsString, VarScreen<'_>> = IndexMap::default();
     for (name, info) in decls {
         if !info.has_objlit {
             continue;
+        }
+        if !is_arrow && *name == "arguments" {
+            return false;
         }
         let declared_locally = info.is_param || info.has_var || info.top_block_decls == 1;
         let shadowed = info.ambiguous
@@ -1712,7 +1865,7 @@ fn screen_fn_clean(
         if !declared_locally || shadowed {
             return false;
         }
-        let disqualified = info.is_param || coding_convention.is_exported(&name, true);
+        let disqualified = info.is_param || coding_convention.is_exported(name, true);
         vars.insert(
             name,
             VarScreen {
@@ -1746,9 +1899,9 @@ fn screen_fn_clean(
                 vs.disqualified = true;
             } else if !has_inner_fn {
                 if gp.is_some_and(|g| NodeUtil::is_name_decl_or_simple_assign_lhs(ast, p, g)) {
-                    vs.written_props.insert(p.get_string(ast));
+                    vs.written_props.insert(p.get_string_ref(ast));
                 } else {
-                    vs.read_props.push(p.get_string(ast));
+                    vs.read_props.push(p.get_string_ref(ast));
                 }
             }
             continue;
@@ -1785,7 +1938,7 @@ fn screen_fn_clean(
                     }
                     Token::MEMBER_FUNCTION_DEF | Token::STRING_KEY => {
                         if !has_inner_fn {
-                            vs.written_props.insert(k.get_string(ast));
+                            vs.written_props.insert(k.get_string_ref(ast));
                         }
                     }
                     _ => return false,
@@ -1824,7 +1977,7 @@ impl CompilerPass for InlineObjectLiterals {
                 .inline_object_literals_clean_cache
                 .has_completed_run = false;
         }
-        let candidates = CandidateNames::collect(compiler, externs, root, use_cache);
+        let candidates = CandidateNames::collect(compiler, externs, root, use_cache, false);
         if candidates
             .as_ref()
             .is_some_and(|names| names.assigned_objects.is_empty())
@@ -1860,7 +2013,8 @@ impl CompilerPass for InlineObjectLiterals {
                         .get(&f)
                         .copied()
                         .is_none_or(|stamp| {
-                            !SyntacticScopeCache::deep_function_stamp_is_current(compiler, f, stamp)
+                            !SyntacticScopeCache::deep_function_stamp(compiler, f)
+                                .structural_eq(stamp)
                         })
                 })
                 .collect(),
@@ -1887,17 +2041,22 @@ impl CompilerPass for InlineObjectLiterals {
                 full_order_free = true;
             } else {
                 // Targeted dry run over ONLY the uncached-clean hoisted global functions.
-                let mut targeted_stmts = LookupSet::with_capacity(unclean_global_hoisted.len());
+                let mut targeted_stmts = IndexSet::with_capacity_and_hasher(
+                    unclean_global_hoisted.len(),
+                    Default::default(),
+                );
                 for &f in &unclean_global_hoisted {
                     targeted_stmts.insert(f);
                 }
-                let (orig_stmts, orig_script_level) = {
+                let (orig_stmts, orig_scripts, orig_script_level) = {
                     let names = candidates.as_mut().unwrap();
                     let orig_stmts =
                         std::mem::replace(&mut names.candidate_statements, targeted_stmts);
+                    let orig_scripts = std::mem::take(&mut names.candidate_scripts);
+                    names.rebuild_candidate_scripts(&compiler.ast);
                     let orig_script_level = names.has_script_level_object_lit;
                     names.has_script_level_object_lit = false;
-                    (orig_stmts, orig_script_level)
+                    (orig_stmts, orig_scripts, orig_script_level)
                 };
                 let behavior = self.behavior(candidates, use_cache, true, true, false);
                 let mut scope_creator = SyntacticScopeCreator::new();
@@ -1913,18 +2072,24 @@ impl CompilerPass for InlineObjectLiterals {
 
                 if let Some(names) = candidates.as_mut() {
                     names.candidate_statements = orig_stmts;
+                    names.candidate_scripts = orig_scripts;
                     names.has_script_level_object_lit = orig_script_level;
                     // Every `f` in `unclean_global_hoisted` that did not split is now proven clean
                     // (and cached in `clean_fns`); drop it from `candidate_statements` and
                     // `candidate_fns` so `full` skips it immediately.
                     let mut splitting_hoisted: Vec<NodeId> = Vec::new();
+                    let mut removed_any = false;
                     for &f in &unclean_global_hoisted {
                         if behavior.split_fns.contains(&f) {
                             splitting_hoisted.push(f);
                         } else {
-                            names.candidate_statements.remove(&f);
+                            names.candidate_statements.swap_remove(&f);
                             names.candidate_fns.remove(&f);
+                            removed_any = true;
                         }
+                    }
+                    if removed_any {
+                        names.rebuild_candidate_scripts(&compiler.ast);
                     }
                     if !behavior.found_split {
                         if names.candidate_statements.is_empty()
@@ -1947,8 +2112,9 @@ impl CompilerPass for InlineObjectLiterals {
                             // splits: if none does, we narrow `full` to only that single hoisted
                             // function with `order_free_global_functions()`!
                             let sole_hoisted = splitting_hoisted[0];
-                            names.candidate_statements.remove(&sole_hoisted);
+                            names.candidate_statements.swap_remove(&sole_hoisted);
                             names.candidate_fns.remove(&sole_hoisted);
+                            names.rebuild_candidate_scripts(&compiler.ast);
                             let other_behavior =
                                 self.behavior(candidates, use_cache, true, true, true);
                             let mut other_scope_creator = SyntacticScopeCreator::new();
@@ -1975,6 +2141,7 @@ impl CompilerPass for InlineObjectLiterals {
                                 } else {
                                     names.candidate_statements.insert(sole_hoisted);
                                 }
+                                names.rebuild_candidate_scripts(&compiler.ast);
                             }
                         }
                     } else if *DEFER_HOISTED == DeferMode::On
@@ -2033,6 +2200,12 @@ impl CompilerPass for InlineObjectLiterals {
             compiler.start_scope_handout_round();
         }
 
+        if !full_order_free
+            && narrowed_global_hoisted.is_none()
+            && let Some(names) = candidates.as_mut()
+        {
+            names.ensure_global_hoisted_names(compiler, externs, root);
+        }
         let behavior = self.behavior(candidates, use_cache, false, full_order_free, false);
         let mut scope_creator = SyntacticScopeCreator::new();
         let mut callback = ReferenceCollector::new(compiler, behavior, &mut scope_creator);
@@ -2283,6 +2456,62 @@ impl Behavior for InliningBehavior {
         false
     }
 
+    fn can_skip_entire_function_subtree_with_compiler(
+        &self,
+        compiler: &mut AbstractCompiler,
+        fn_node: NodeId,
+    ) -> bool {
+        if self.can_skip_entire_function_subtree(fn_node) {
+            return true;
+        }
+        if !self.use_cache
+            || *SCOPED_SKIP_MODE == ScopedSkipMode::Off
+            || *CLASS_MEMBERS_MODE == ClassMembersMode::Verify
+            || *STATEMENTS_MODE == StatementsMode::Verify
+            || *DEFER_HOISTED == DeferMode::Verify
+            || *NESTED_CLEAN_MODE == NestedCleanMode::Verify
+            || !self
+                .candidates
+                .as_ref()
+                .is_some_and(|names| !names.candidate_fns.contains(&fn_node))
+        {
+            return false;
+        }
+        SyntacticScopeCache::drain_changes(compiler);
+        let ast = &compiler.ast;
+        let Some((first_names, absent_names)) = compiler
+            .inline_vars_clean_cache
+            .clean_subtrees
+            .free_names_if_structurally_current(ast, &compiler.syntactic_scope_cache, fn_node)
+        else {
+            return false;
+        };
+        if NodeUtil::is_function_declaration(ast, fn_node)
+            && let Some(fn_name) = fn_node.get_first_child(ast).filter(|n| n.is_name(ast))
+        {
+            let s = fn_name.get_string_ref(ast);
+            if self.active_var_counts.contains_key(s)
+                || (s.as_units().first() == Some(&(b'J' as u16)) && CandidateNames::generated(s))
+            {
+                return false;
+            }
+        }
+        !first_names.iter().any(|&n| self.needs_name(ast, n))
+            && !absent_names.iter().any(|&n| self.needs_name(ast, n))
+    }
+
+    fn can_skip_script(&self, _compiler: &mut AbstractCompiler, script: NodeId) -> bool {
+        if self.early_stop_on_split && self.found_split {
+            return true;
+        }
+        if *STATEMENTS_MODE != StatementsMode::On || self.is_verifying_skip() {
+            return false;
+        }
+        self.candidates.as_ref().is_some_and(|names| {
+            !names.has_non_script_objlit && !names.candidate_scripts.contains(&script)
+        })
+    }
+
     fn can_skip_function_with_no_needed_names(&self, _ast: &Ast, fn_node: NodeId) -> bool {
         if self.early_stop_on_split && self.found_split {
             return true;
@@ -2317,7 +2546,8 @@ impl Behavior for InliningBehavior {
         else {
             return false;
         };
-        let current = SyntacticScopeCache::deep_function_stamp_is_current(compiler, fn_node, stamp);
+        let current =
+            SyntacticScopeCache::deep_function_stamp(compiler, fn_node).structural_eq(stamp);
         if !current {
             compiler
                 .inline_object_literals_clean_cache
@@ -3024,7 +3254,7 @@ impl InliningBehavior {
         let refs = &reference_info.references;
         let ast = compiler;
         let mut ret = false;
-        let mut valid_properties: LookupSet<JsString> = LookupSet::default();
+        let mut valid_properties: LookupSet<&JsString> = LookupSet::default();
         let mut is_well_defined = Tri::UNKNOWN;
         for r in refs {
             let name = r.get_node();
@@ -3067,8 +3297,8 @@ impl InliningBehavior {
                 // We short-circuit this problem by bailing out if we see a reference
                 // to a property that isn't defined on the object literal. This
                 // isn't a perfect algorithm, but it should catch most cases.
-                let prop_name = parent.get_string(ast);
-                if !valid_properties.contains(&prop_name) {
+                let prop_name = parent.get_string_ref(ast);
+                if !valid_properties.contains(prop_name) {
                     if NodeUtil::is_name_decl_or_simple_assign_lhs(ast, parent, grandparent) {
                         valid_properties.insert(prop_name);
                     } else {
@@ -3129,7 +3359,7 @@ impl InliningBehavior {
                     _ => panic!("Unexpected child of OBJECTLIT: {}", c.to_string_tree(ast)),
                 }
 
-                valid_properties.insert(c.get_string(ast));
+                valid_properties.insert(c.get_string_ref(ast));
 
                 let child_val = c.get_first_child(ast);
                 // Check if childVal is the parent of any of the passed in
@@ -3486,8 +3716,9 @@ mod candidate_tests {
         let detached_value = ast.new_node_with_child(Token::OBJECTLIT, detached_name);
         detached_name.add_child_to_back(ast, detached_value);
 
-        let collect =
-            |c: &mut AbstractCompiler| CandidateNames::collect(c, externs, root, false).unwrap();
+        let collect = |c: &mut AbstractCompiler| {
+            CandidateNames::collect(c, externs, root, false, true).unwrap()
+        };
         assert!(collect(&mut compiler).assigned_objects.is_empty());
         compiler
             .ast
