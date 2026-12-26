@@ -22,6 +22,7 @@ use crate::{
     ast_factory::AstFactory,
     compiler_pass::CompilerPass,
     es6_template_literals::Es6TemplateLiterals,
+    focused_traversal::{Focused, FocusedCallback, PathMarks},
     js_error::JSError,
     node_traversal::{Callback, NodeTraversal},
     node_util::NodeUtil,
@@ -35,7 +36,7 @@ use closure_rhino::{
     ir::IR,
     js_string::JsString,
     jscomp_colors::standard_colors,
-    node::{Ast, NodeId, Prop},
+    node::{Ast, NodeId, Prop, TokenSet},
     qualified_name::QualifiedName,
     token::Token,
 };
@@ -330,12 +331,75 @@ impl CompilerPass for LateEs6ToEs3Converter {
     // port: LateEs6ToEs3Converter#process
     fn process(&mut self, compiler: &mut AbstractCompiler, _externs: NodeId, root: NodeId) {
         check_state!(compiler.get_life_cycle_stage().is_normalized());
-        TranspilationPasses::process_transpile(compiler, root, transpiled_features(), &mut [self]);
+        // Rust-only (performance divergence): only traverse paths to computed properties,
+        // object-literal member functions, template literals, and the runtime tag-arg initializer.
+        TranspilationPasses::process_transpile(
+            compiler,
+            root,
+            transpiled_features(),
+            &mut [&mut Focused::new(self)],
+        );
         TranspilationPasses::maybe_mark_features_as_transpiled_away(
             compiler,
             root,
             transpiled_features(),
         );
+    }
+}
+
+impl FocusedCallback for LateEs6ToEs3Converter {
+    fn mark_script(&mut self, ast: &Ast, script: NodeId, marks: &mut PathMarks) {
+        static TARGETS: TokenSet = TokenSet::of(&[
+            Token::COMPUTED_PROP,
+            Token::MEMBER_FUNCTION_DEF,
+            Token::TAGGED_TEMPLATELIT,
+            Token::TEMPLATELIT,
+            Token::ASSIGN,
+        ]);
+        script.skim_subtree(ast, &TARGETS, |n, token| {
+            match token {
+                Token::COMPUTED_PROP => {
+                    if let Some(p) = n.get_parent(ast)
+                        && p.is_object_lit(ast)
+                    {
+                        marks.mark_path(ast, p);
+                    }
+                }
+                Token::MEMBER_FUNCTION_DEF => {
+                    if n.get_parent(ast).is_some_and(|p| p.is_object_lit(ast)) {
+                        marks.mark_path(ast, n);
+                    }
+                }
+                Token::TAGGED_TEMPLATELIT => marks.mark_path(ast, n),
+                Token::TEMPLATELIT => {
+                    if !n
+                        .get_parent(ast)
+                        .is_some_and(|p| p.is_tagged_template_lit(ast))
+                    {
+                        marks.mark_path(ast, n);
+                    }
+                }
+                Token::ASSIGN => {
+                    if let (Some(lhs), Some(rhs)) =
+                        (n.get_first_child(ast), n.get_second_child(ast))
+                        && lhs.is_get_prop(ast)
+                        && rhs.is_function(ast)
+                        && lhs.get_first_child(ast).is_some_and(|c| c.is_name(ast))
+                        && QualifiedName::of("$jscomp.createTemplateTagFirstArgWithRaw")
+                            .matches(ast, lhs)
+                    {
+                        marks.mark_path(ast, n);
+                    }
+                }
+                _ => {}
+            }
+            true
+        });
+    }
+
+    fn results(&self, _t: &mut NodeTraversal<'_>) -> usize {
+        self.template_lit_insertion_point
+            .map_or(0, |n| n.arena_index() + 1)
     }
 }
 

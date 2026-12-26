@@ -30,6 +30,7 @@ use crate::{
     node_traversal::{Callback, NodeTraversal},
     node_util::NodeUtil,
     parallel_parse::root_source_chars,
+    syntactic_scope_cache::{DeepFunctionStamp, SyntacticScopeCache},
 };
 use closure_rhino::fast_hash::{IndexMap, IndexSet, LookupMap, LookupSet};
 use closure_rhino::{
@@ -68,6 +69,101 @@ fn ip_bloom64k_contains(bloom: &[u64; IP_BLOOM64K_WORDS], s: &JsString) -> bool 
     (bloom[w1] & b1) != 0 && (bloom[w2] & b2) != 0
 }
 
+#[inline]
+fn ip_name_bloom_bit(name: &JsString) -> u16 {
+    (name.hash_code() as usize & 4095) as u16
+}
+
+/// Rust-only (performance divergence): compact 4096-bit Bloom summary of property names inside a
+/// cached `GatherLog` unit (for skipping non-matching units during invalidation merge and
+/// replacement).
+#[derive(Default, PartialEq, Debug)]
+enum IpBloom {
+    #[default]
+    Empty,
+    Small(Vec<u16>),
+    Full(Box<[u64; 64]>),
+}
+
+impl IpBloom {
+    #[inline]
+    fn insert(&mut self, bit: u16) {
+        match self {
+            Self::Empty => *self = Self::Small(vec![bit]),
+            Self::Small(v) => {
+                if v.contains(&bit) {
+                    return;
+                }
+                if v.len() < 16 {
+                    v.push(bit);
+                } else {
+                    let mut arr = Box::new([0u64; 64]);
+                    for &b in v.iter() {
+                        arr[(b >> 6) as usize] |= 1u64 << (b & 63);
+                    }
+                    arr[(bit >> 6) as usize] |= 1u64 << (bit & 63);
+                    *self = Self::Full(arr);
+                }
+            }
+            Self::Full(arr) => {
+                arr[(bit >> 6) as usize] |= 1u64 << (bit & 63);
+            }
+        }
+    }
+
+    #[inline]
+    fn intersects(&self, mask: &[u64; 64]) -> bool {
+        match self {
+            Self::Empty => false,
+            Self::Small(v) => v
+                .iter()
+                .any(|&b| (mask[(b >> 6) as usize] & (1u64 << (b & 63))) != 0),
+            Self::Full(arr) => (0..64).any(|i| (arr[i] & mask[i]) != 0),
+        }
+    }
+}
+
+/// Rust-only (performance divergence): exact dense bitset indexed by `JsString::interned_pool_id`
+/// with non-interned escape hatch for O(1) extern-property and candidate-property filtering.
+#[derive(Default)]
+struct IpPoolBitSet {
+    bits: Vec<u64>,
+    has_non_interned: bool,
+}
+
+impl IpPoolBitSet {
+    #[inline]
+    fn insert(&mut self, s: &JsString) {
+        if let Some(pid) = s.interned_pool_id() {
+            let word = (pid >> 6) as usize;
+            if word >= self.bits.len() {
+                self.bits.resize(word + 1, 0);
+            }
+            self.bits[word] |= 1u64 << (pid & 63);
+        } else {
+            self.has_non_interned = true;
+        }
+    }
+
+    /// Returns `Some(true)` if definitely present, `Some(false)` if definitely absent, or `None`
+    /// if a fallback lookup is needed.
+    #[inline]
+    fn contains_interned(&self, s: &JsString) -> Option<bool> {
+        let pid = s.interned_pool_id()?;
+        let word = (pid >> 6) as usize;
+        if let Some(&w) = self.bits.get(word)
+            && (w & (1u64 << (pid & 63))) != 0
+        {
+            return Some(true);
+        }
+        if !self.has_non_interned {
+            Some(false)
+        } else {
+            None
+        }
+    }
+}
+
 /// InlineProperties attempts to find references to properties that are known to be constants and
 /// inline the known value.
 ///
@@ -82,11 +178,16 @@ pub struct InlineProperties {
     /// Rust-only (performance divergence): shared interned extern property set probed directly
     /// instead of cloning ~10K `String -> JsString` entries into `props` on every run.
     extern_props: Arc<IndexSet<JsString>>,
-    /// Rust-only (performance divergence): cached 64K-bit 2-hash Bloom filter for `extern_props`.
+    /// Rust-only (performance divergence): cached 64K-bit 2-hash Bloom filter + exact pool bitset
+    /// for `extern_props`.
     extern_props_bloom: Option<Arc<[u64; IP_BLOOM64K_WORDS]>>,
+    extern_props_pool: Option<Arc<IpPoolBitSet>>,
     // Java: Map<String, PropertyInfo> with the shared INVALIDATED instance; `None` here is
     // INVALIDATED (the only PropertyInfo whose color and value are null).
     props: LookupMap<JsString, Option<PropertyInfo>>,
+    /// Keys ever inserted into `props` with `Some(PropertyInfo)` so we can build candidate Bloom /
+    /// `IpPoolBitSet` masks without iterating `LookupMap`.
+    candidate_keys: Vec<JsString>,
     /// Number of entries in `props` that currently hold `Some(PropertyInfo)`.
     candidate_count: usize,
 }
@@ -105,7 +206,9 @@ impl InlineProperties {
             registry: compiler.get_color_registry().clone(),
             extern_props,
             extern_props_bloom: None,
+            extern_props_pool: None,
             props: LookupMap::default(),
+            candidate_keys: Vec::new(),
             candidate_count: 0,
         };
         if quick_pass_fast_mode() == QuickPassFastMode::Off {
@@ -200,6 +303,7 @@ pub(crate) struct InlinePropertiesCache {
     units: LookupMap<NodeId, Arc<GatherLog>>,
     extern_props: Option<Arc<IndexSet<JsString>>>,
     extern_props_bloom: Option<Arc<[u64; IP_BLOOM64K_WORDS]>>,
+    extern_props_pool: Option<Arc<IpPoolBitSet>>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -209,24 +313,33 @@ struct GatherLog {
     in_global_hoist: bool,
     /// Enclosing non-constructor function for units inside a split giant IIFE.
     enclosing_non_ctor: Option<NodeId>,
-    /// The statement and every function in it with `cached_subtree_stamp_with_flags`.
-    stamps: Vec<(NodeId, (u32, u32))>,
+    /// O(1) deep change stamp (structural + in-place flags/JSDoc) of the unit root, covering all
+    /// descendants including nested functions.
+    stamp: DeepFunctionStamp,
     /// Every color the traversal read, by node.
     colors: Vec<(NodeId, Option<Color>)>,
     /// Every static-member flag the traversal read, by node.
     statics: Vec<(NodeId, bool)>,
-    updates: Vec<(JsString, Option<(Color, NodeId)>)>,
-    get_props: Vec<NodeId>,
+    /// Pre-reduced non-extern surviving candidate definitions in this unit.
+    definitions: Box<[(JsString, Color, NodeId)]>,
+    /// Pre-reduced non-extern invalidated property names in this unit with their 12-bit Bloom bit.
+    invalidated: Box<[(JsString, u16)]>,
+    /// Bloom mask over `invalidated` so Pass 2 skips units disjoint from surviving candidates.
+    invalidated_bloom: IpBloom,
+    /// All `GETPROP` nodes visited in this unit in exact post-order.
+    get_props: Box<[NodeId]>,
+    /// Bloom mask over `get_props` names so `ReplaceCandidates` skips non-matching units in O(1).
+    get_props_bloom: IpBloom,
 }
 
 impl GatherLog {
     fn is_current(
         &self,
         compiler: &AbstractCompiler,
+        unit: NodeId,
         in_global_hoist: bool,
         enclosing_fn: Option<NodeId>,
     ) -> bool {
-        use crate::syntactic_scope_cache::SyntacticScopeCache;
         if self.in_global_hoist != in_global_hoist || self.enclosing_non_ctor != enclosing_fn {
             return false;
         }
@@ -235,12 +348,11 @@ impl GatherLog {
         {
             return false;
         }
-        self.stamps.iter().all(|&(n, stamp)| {
-            SyntacticScopeCache::cached_subtree_stamp_with_flags(compiler, n) == stamp
-        }) && self
-            .colors
-            .iter()
-            .all(|(n, color)| n.get_color(compiler) == *color)
+        compiler.syntactic_scope_cache.recorded_deep_stamp(unit) == self.stamp
+            && self
+                .colors
+                .iter()
+                .all(|(n, color)| n.get_color(compiler) == *color)
             && self
                 .statics
                 .iter()
@@ -253,12 +365,17 @@ struct GatherRecording {
     unit: NodeId,
     in_global_hoist: bool,
     enclosing_non_ctor: Option<NodeId>,
-    functions: Vec<NodeId>,
     colors: Vec<(NodeId, Option<Color>)>,
     statics: Vec<(NodeId, bool)>,
     updates: Vec<(JsString, Option<(Color, NodeId)>)>,
-    /// Where the statement's GETPROPs start in `GatherCandidates::get_props`.
-    get_props_start: usize,
+    get_props: Vec<NodeId>,
+}
+
+/// Rust-only (performance divergence): ordered segment stream of visited `GETPROP`s so cached
+/// units are referenced by `Arc<GatherLog>` with zero copying of ~36K `NodeId`s per run.
+enum GetPropsSegment {
+    Unit(Arc<GatherLog>),
+    Inline(NodeId),
 }
 
 /// Rust-only (performance divergence): identifies giant IIFE/UMD wrapper statements under `root`
@@ -401,34 +518,47 @@ impl CompilerPass for InlineProperties {
         let mode = *DIRECT_REPLACE_MODE;
         let cache_mode = *GATHER_CACHE_MODE;
         let fast_mode = quick_pass_fast_mode();
-        let bloom = {
+        let (bloom, ext_pool) = {
             let same_externs = compiler
                 .inline_properties_cache
                 .extern_props
                 .as_ref()
                 .is_some_and(|prev| Arc::ptr_eq(prev, &self.extern_props));
-            if same_externs && let Some(b) = &compiler.inline_properties_cache.extern_props_bloom {
-                Arc::clone(b)
+            if same_externs
+                && let (Some(b), Some(p)) = (
+                    &compiler.inline_properties_cache.extern_props_bloom,
+                    &compiler.inline_properties_cache.extern_props_pool,
+                )
+            {
+                (Arc::clone(b), Arc::clone(p))
             } else {
+                if !same_externs {
+                    compiler.inline_properties_cache.units.clear();
+                }
                 let mut words = [0u64; IP_BLOOM64K_WORDS];
+                let mut pool = IpPoolBitSet::default();
                 for p in self.extern_props.iter() {
                     ip_bloom64k_insert(&mut words, p);
+                    pool.insert(p);
                 }
-                let arc = Arc::new(words);
+                let arc_b = Arc::new(words);
+                let arc_p = Arc::new(pool);
                 compiler.inline_properties_cache.extern_props =
                     Some(Arc::clone(&self.extern_props));
-                compiler.inline_properties_cache.extern_props_bloom = Some(Arc::clone(&arc));
-                arc
+                compiler.inline_properties_cache.extern_props_bloom = Some(Arc::clone(&arc_b));
+                compiler.inline_properties_cache.extern_props_pool = Some(Arc::clone(&arc_p));
+                (arc_b, arc_p)
             }
         };
         self.extern_props_bloom = Some(Arc::clone(&bloom));
+        self.extern_props_pool = Some(Arc::clone(&ext_pool));
         // The log keeps no JSType reads: with a registry, `inConstructor` reads them.
         let cache = (mode != DirectReplaceMode::Off
             && cache_mode != GatherCacheMode::Off
             && compiler.get_type_registry_field_and_ast().0.is_none())
         .then(|| {
             // Brings the change stamps up to date; the gathering traversal changes nothing.
-            crate::syntactic_scope_cache::SyntacticScopeCache::subtree_stamp(compiler, root);
+            SyntacticScopeCache::drain_changes(compiler);
             std::mem::take(&mut compiler.inline_properties_cache)
         });
         let (split_stmts, split_bodies) = if cache.is_some() && fast_mode != QuickPassFastMode::Off
@@ -437,10 +567,15 @@ impl CompilerPass for InlineProperties {
         } else {
             (LookupSet::default(), LookupSet::default())
         };
+        let use_segments = mode == DirectReplaceMode::On && cache.is_some();
+        let defer_unit_updates = cache.is_some();
         // Find and replace the properties in non-extern AST.
         let mut gather = GatherCandidates {
             outer: self,
-            get_props: (mode != DirectReplaceMode::Off).then(Vec::new),
+            get_props: (mode != DirectReplaceMode::Off && !use_segments).then(Vec::new),
+            segments: use_segments.then(Vec::new),
+            replay_units: Vec::new(),
+            defer_unit_updates,
             cache,
             fresh: LookupMap::default(),
             recording: None,
@@ -450,16 +585,69 @@ impl CompilerPass for InlineProperties {
         };
         NodeTraversal::traverse(compiler, root, &mut gather);
         let get_props = gather.get_props.take();
+        let segments = gather.segments.take();
+        let replay_units = std::mem::take(&mut gather.replay_units);
         let fresh_units = gather
             .cache
             .take()
             .map(|_| std::mem::take(&mut gather.fresh));
         drop(gather);
+        if defer_unit_updates && !replay_units.is_empty() {
+            // Pass 1: apply only surviving candidate definitions across all units (typically ~90
+            // entries) and build a sparse Bloom mask over all defined candidate names (including
+            // any defined outside cached units).
+            let mut cand_bloom = [0u64; 64];
+            if self.candidate_count > 0 {
+                for name in &self.candidate_keys {
+                    if matches!(self.props.get(name), Some(Some(_))) {
+                        let bit = ip_name_bloom_bit(name);
+                        cand_bloom[(bit >> 6) as usize] |= 1u64 << (bit & 63);
+                    }
+                }
+            }
+            for log in &replay_units {
+                for (name, color, value) in &log.definitions {
+                    let prev_count = self.candidate_count;
+                    self.apply_update_ref(name, Some(&(color.clone(), *value)));
+                    if self.candidate_count > prev_count {
+                        let bit = ip_name_bloom_bit(name);
+                        cand_bloom[(bit >> 6) as usize] |= 1u64 << (bit & 63);
+                    }
+                }
+            }
+            // Pass 2: evict any candidate invalidated in any unit, skipping units whose
+            // `invalidated_bloom` does not intersect `cand_bloom` and never inserting `None` for
+            // non-candidate property names.
+            if self.candidate_count > 0 {
+                for log in &replay_units {
+                    if !log.invalidated_bloom.intersects(&cand_bloom) {
+                        continue;
+                    }
+                    for (name, bit) in &log.invalidated {
+                        let bit = *bit;
+                        if (cand_bloom[(bit >> 6) as usize] & (1u64 << (bit & 63))) != 0
+                            && let Some(slot) = self.props.get_mut(name)
+                            && slot.is_some()
+                        {
+                            *slot = None;
+                            self.candidate_count -= 1;
+                            if self.candidate_count == 0 {
+                                break;
+                            }
+                        }
+                    }
+                    if self.candidate_count == 0 {
+                        break;
+                    }
+                }
+            }
+        }
         if let Some(units) = fresh_units {
             compiler.inline_properties_cache = InlinePropertiesCache {
                 units,
                 extern_props: Some(Arc::clone(&self.extern_props)),
                 extern_props_bloom: Some(bloom),
+                extern_props_pool: Some(ext_pool),
             };
         }
         if fast_mode == QuickPassFastMode::Verify {
@@ -481,11 +669,14 @@ impl CompilerPass for InlineProperties {
             has_in_supertypes_list_seen_set: IndexSet::<_>::default(),
             expected_get_props: None,
         };
-        match (mode, get_props) {
-            (DirectReplaceMode::On, Some(get_props)) => {
+        match (mode, segments, get_props) {
+            (DirectReplaceMode::On, Some(segments), _) => {
+                replace.replace_in_segments(compiler, &segments);
+            }
+            (DirectReplaceMode::On, None, Some(get_props)) => {
                 replace.replace_in_traversal_order(compiler, &get_props);
             }
-            (_, get_props) => {
+            (_, _, get_props) => {
                 replace.expected_get_props = get_props.map(|nodes| (nodes, 0));
                 NodeTraversal::traverse(compiler, root, &mut replace);
                 if let Some((nodes, next)) = &replace.expected_get_props {
@@ -505,8 +696,15 @@ impl CompilerPass for InlineProperties {
 struct GatherCandidates<'a> {
     outer: &'a mut InlineProperties,
     /// Rust-only (performance divergence): every GETPROP the traversal visits, in order
-    /// (`ReplaceCandidates::replace_in_traversal_order`).
+    /// (used when `DirectReplaceMode::Verify` or uncached).
     get_props: Option<Vec<NodeId>>,
+    /// Rust-only (performance divergence): zero-copy unit/inline segment stream of visited
+    /// GETPROPs when `DirectReplaceMode::On && cache.is_some()`.
+    segments: Option<Vec<GetPropsSegment>>,
+    /// Rust-only (performance divergence): unit logs collected in this run for two-pass
+    /// definition + Bloom-filtered invalidation merge.
+    replay_units: Vec<Arc<GatherLog>>,
+    defer_unit_updates: bool,
     /// Rust-only (performance divergence): the logs of the last run (`InlinePropertiesCache`),
     /// the logs of this run, and the log of the statement being traversed.
     cache: Option<InlinePropertiesCache>,
@@ -733,6 +931,12 @@ impl GatherCandidates<'_> {
     /// the name (`invalidateProperty`). It is recorded for the log.
     fn update(&mut self, prop_name: JsString, definition: Definition) {
         if let Some(recording) = &mut self.recording {
+            if self.defer_unit_updates {
+                if !self.outer.is_extern_prop(&prop_name) {
+                    recording.updates.push((prop_name, definition));
+                }
+                return;
+            }
             recording
                 .updates
                 .push((prop_name.clone(), definition.clone()));
@@ -755,29 +959,37 @@ impl GatherCandidates<'_> {
 
     /// Rust-only: ends the log of the statement just visited and keeps it.
     fn finish_recording(&mut self, compiler: &AbstractCompiler) {
-        use crate::syntactic_scope_cache::SyntacticScopeCache;
         let recording = self.recording.take().unwrap();
-        let stamps = std::iter::once(recording.unit)
-            .chain(recording.functions)
-            .map(|n| {
-                (
-                    n,
-                    SyntacticScopeCache::cached_subtree_stamp_with_flags(compiler, n),
-                )
-            })
-            .collect();
+        let stamp = compiler
+            .syntactic_scope_cache
+            .recorded_deep_stamp(recording.unit);
         // Pre-reduce per-unit updates: because `apply_update` is a commutative/associative
         // single-definition monoid (any duplicate write or invalidation permanently invalidates
-        // the property name), collapsing duplicate entries per unit produces an identical
-        // `InlineProperties::props` state with far fewer probes and clones on cache replay.
-        let updates = if recording.updates.len() <= 1 {
-            recording.updates
-        } else {
+        // the property name), collapsing duplicate entries per unit and separating definitions
+        // from Bloom-indexed invalidations keeps `self.props` compact on replay.
+        let mut definitions: Vec<(JsString, Color, NodeId)> = Vec::new();
+        let mut invalidated: Vec<(JsString, u16)> = Vec::new();
+        let mut invalidated_bloom = IpBloom::Empty;
+        if recording.updates.len() == 1 {
+            let (name, def) = recording.updates.into_iter().next().unwrap();
+            if !self.outer.is_extern_prop(&name) {
+                if let Some((color, value)) = def {
+                    definitions.push((name, color, value));
+                } else {
+                    let bit = ip_name_bloom_bit(&name);
+                    invalidated_bloom.insert(bit);
+                    invalidated.push((name, bit));
+                }
+            }
+        } else if !recording.updates.is_empty() {
             let mut reduced: IndexMap<JsString, Definition> = IndexMap::with_capacity_and_hasher(
                 recording.updates.len().min(64),
                 Default::default(),
             );
             for (name, def) in recording.updates {
+                if self.outer.is_extern_prop(&name) {
+                    continue;
+                }
                 match reduced.get_mut(&name) {
                     Some(slot) => *slot = None,
                     None => {
@@ -785,34 +997,66 @@ impl GatherCandidates<'_> {
                     }
                 }
             }
-            reduced.into_iter().collect()
-        };
+            for (name, def) in reduced {
+                if let Some((color, value)) = def {
+                    definitions.push((name, color, value));
+                } else {
+                    let bit = ip_name_bloom_bit(&name);
+                    invalidated_bloom.insert(bit);
+                    invalidated.push((name, bit));
+                }
+            }
+        }
+        let mut get_props_bloom = IpBloom::Empty;
+        for &gp in &recording.get_props {
+            get_props_bloom.insert(ip_name_bloom_bit(gp.get_string_ref(compiler)));
+        }
         let log = GatherLog {
             in_global_hoist: recording.in_global_hoist,
             enclosing_non_ctor: recording.enclosing_non_ctor,
-            stamps,
+            stamp,
             colors: recording.colors,
             statics: recording.statics,
-            updates,
-            get_props: self.get_props.as_ref().unwrap()[recording.get_props_start..].to_vec(),
+            definitions: definitions.into_boxed_slice(),
+            invalidated: invalidated.into_boxed_slice(),
+            invalidated_bloom,
+            get_props: recording.get_props.into_boxed_slice(),
+            get_props_bloom,
         };
         if self.verify
             && let Some(cached) = self.cache.as_ref().unwrap().units.get(&recording.unit)
-            && cached.is_current(compiler, log.in_global_hoist, log.enclosing_non_ctor)
+            && cached.is_current(
+                compiler,
+                recording.unit,
+                log.in_global_hoist,
+                log.enclosing_non_ctor,
+            )
         {
             assert!(
-                cached.updates == log.updates && cached.get_props == log.get_props,
+                cached.definitions == log.definitions
+                    && cached.invalidated == log.invalidated
+                    && cached.get_props == log.get_props,
                 "CLOSURE_RS_INLINE_PROPERTIES_CACHE=verify: the kept log of {} differs from a \
-                 traversal;\nkept updates: {:?}\nkept GETPROPs: {:?}\nnew updates: {:?}\nnew \
-                 GETPROPs: {:?}",
+                 traversal;\nkept defs: {:?}\nkept inv: {:?}\nkept GETPROPs: {:?}\nnew defs: {:?}\nnew inv: {:?}\nnew GETPROPs: {:?}",
                 recording.unit.to_string(compiler),
-                cached.updates,
+                cached.definitions,
+                cached.invalidated,
                 cached.get_props,
-                log.updates,
+                log.definitions,
+                log.invalidated,
                 log.get_props
             );
         }
-        self.fresh.insert(recording.unit, Arc::new(log));
+        let log = Arc::new(log);
+        if let Some(segments) = &mut self.segments {
+            segments.push(GetPropsSegment::Unit(Arc::clone(&log)));
+        } else if let Some(get_props) = &mut self.get_props {
+            get_props.extend_from_slice(&log.get_props);
+        }
+        if self.defer_unit_updates {
+            self.replay_units.push(Arc::clone(&log));
+        }
+        self.fresh.insert(recording.unit, log);
     }
 
     /// Returns whether the traversal is directly in an ES6 class constructor or an @constructor
@@ -844,16 +1088,13 @@ impl GatherCandidates<'_> {
             Token::MEMBER_FUNCTION_DEF,
             Token::MEMBER_FIELD_DEF,
             Token::CALL,
-            Token::FUNCTION,
         ]);
         let compiler = place.compiler;
-        place.unit.skim_visits(compiler, &VISITED, &mut |n, token| {
-            if token == Token::FUNCTION {
-                self.recording.as_mut().unwrap().functions.push(n);
-            } else {
+        place
+            .unit
+            .skim_visits(compiler, &VISITED, &mut |n, _token| {
                 self.visit_node(&mut place, n, n.get_parent(compiler));
-            }
-        });
+            });
         self.finish_recording(compiler);
     }
 
@@ -862,7 +1103,9 @@ impl GatherCandidates<'_> {
         let log = self.fresh.get(&unit).unwrap().clone();
         let props = std::mem::take(&mut self.outer.props);
         let candidate_count = std::mem::take(&mut self.outer.candidate_count);
-        let get_props_len = self.get_props.as_ref().unwrap().len();
+        let get_props_len = self.get_props.as_ref().map_or(0, Vec::len);
+        let segments_len = self.segments.as_ref().map_or(0, Vec::len);
+        let replay_len = self.replay_units.len();
         self.begin_recording(unit, log.in_global_hoist, log.enclosing_non_ctor);
         self.walk_unit(UnitPlace {
             compiler,
@@ -870,21 +1113,23 @@ impl GatherCandidates<'_> {
             in_global_hoist: log.in_global_hoist,
             enclosing_function: log.enclosing_non_ctor,
         });
-        self.get_props.as_mut().unwrap().truncate(get_props_len);
+        if let Some(gp) = &mut self.get_props {
+            gp.truncate(get_props_len);
+        }
+        if let Some(segs) = &mut self.segments {
+            segs.truncate(segments_len);
+        }
+        self.replay_units.truncate(replay_len);
         self.outer.props = props;
         self.outer.candidate_count = candidate_count;
         let walked = self.fresh.insert(unit, log.clone()).unwrap();
-        let sorted = |log: &GatherLog| {
-            let mut stamps = log.stamps.clone();
-            stamps.sort_unstable_by_key(|(n, _)| n.arena_index());
-            stamps
-        };
         assert!(
-            walked.updates == log.updates
+            walked.definitions == log.definitions
+                && walked.invalidated == log.invalidated
                 && walked.get_props == log.get_props
                 && walked.colors == log.colors
                 && walked.statics == log.statics
-                && sorted(&walked) == sorted(&log),
+                && walked.stamp == log.stamp,
             "CLOSURE_RS_INLINE_PROPERTIES_CACHE=verify: the walk of {} differs from a \
              traversal;\nwalk: {walked:?}\ntraversal: {log:?}",
             unit.to_string(compiler),
@@ -901,11 +1146,10 @@ impl GatherCandidates<'_> {
             unit,
             in_global_hoist,
             enclosing_non_ctor,
-            functions: Vec::new(),
             colors: Vec::new(),
             statics: Vec::new(),
             updates: Vec::new(),
-            get_props_start: self.get_props.as_ref().unwrap().len(),
+            get_props: Vec::new(),
         });
     }
 }
@@ -935,16 +1179,19 @@ impl Callback for GatherCandidates<'_> {
                 cache
                     .units
                     .get(&n)
-                    .filter(|log| log.is_current(t.get_compiler(), in_global_hoist, enclosing_fn))
+                    .filter(|log| {
+                        log.is_current(t.get_compiler(), n, in_global_hoist, enclosing_fn)
+                    })
                     .cloned()
             };
             if let Some(log) = hit {
-                self.get_props
-                    .as_mut()
-                    .unwrap()
-                    .extend_from_slice(&log.get_props);
-                for (prop_name, definition) in &log.updates {
-                    self.outer.apply_update_ref(prop_name, definition.as_ref());
+                if let Some(segments) = &mut self.segments {
+                    segments.push(GetPropsSegment::Unit(Arc::clone(&log)));
+                } else if let Some(get_props) = &mut self.get_props {
+                    get_props.extend_from_slice(&log.get_props);
+                }
+                if self.defer_unit_updates {
+                    self.replay_units.push(Arc::clone(&log));
                 }
                 self.fresh.insert(n, log);
                 return false;
@@ -960,11 +1207,6 @@ impl Callback for GatherCandidates<'_> {
                 });
                 return false;
             }
-        }
-        if n.is_function(t)
-            && let Some(recording) = &mut self.recording
-        {
-            recording.functions.push(n);
         }
         true
     }
@@ -996,7 +1238,11 @@ impl GatherCandidates<'_> {
         let prop_name: JsString;
         match n.get_token(compiler) {
             Token::GETPROP => {
-                if let Some(get_props) = &mut self.get_props {
+                if let Some(recording) = &mut self.recording {
+                    recording.get_props.push(n);
+                } else if let Some(segments) = &mut self.segments {
+                    segments.push(GetPropsSegment::Inline(n));
+                } else if let Some(get_props) = &mut self.get_props {
                     get_props.push(n);
                 }
                 let parent = parent.unwrap();
@@ -1105,6 +1351,11 @@ impl GatherCandidates<'_> {
 impl InlineProperties {
     #[inline]
     fn is_extern_prop(&self, prop_name: &JsString) -> bool {
+        if let Some(pool) = &self.extern_props_pool
+            && let Some(ans) = pool.contains_interned(prop_name)
+        {
+            return ans;
+        }
         let may_hit = match &self.extern_props_bloom {
             Some(b) => ip_bloom64k_contains(b, prop_name),
             None => true,
@@ -1127,6 +1378,7 @@ impl InlineProperties {
             return;
         }
         if let Some((color, value)) = definition {
+            self.candidate_keys.push(prop_name.clone());
             self.props
                 .insert(prop_name, Some(PropertyInfo { color, value }));
             self.candidate_count += 1;
@@ -1148,8 +1400,10 @@ impl InlineProperties {
             return;
         }
         if let Some((color, value)) = definition {
+            let owned = prop_name.clone();
+            self.candidate_keys.push(owned.clone());
             self.props.insert(
-                prop_name.clone(),
+                owned,
                 Some(PropertyInfo {
                     color: color.clone(),
                     value: *value,
@@ -1181,6 +1435,62 @@ impl ReplaceCandidates<'_> {
     /// replacements before it left it, as this loop does; `visit` reads nothing of the traversal
     /// but the tree. A GETPROP whose name has no candidate is passed over without the rest of
     /// `visit`, which would do nothing for it.
+    /// Rust-only (performance divergence): zero-copy segment replacement loop using per-unit
+    /// Bloom masks and an exact `IpPoolBitSet` over the surviving candidate property names to
+    /// skip non-matching units and `GETPROP`s in O(1) with zero `LookupMap` hashing.
+    fn replace_in_segments(
+        &mut self,
+        compiler: &mut AbstractCompiler,
+        segments: &[GetPropsSegment],
+    ) {
+        if self.outer.candidate_count == 0 {
+            return;
+        }
+        let mut cand_bloom = [0u64; 64];
+        let mut cand_pool = IpPoolBitSet::default();
+        for name in &self.outer.candidate_keys {
+            if matches!(self.outer.props.get(name), Some(Some(_))) {
+                let bit = ip_name_bloom_bit(name);
+                cand_bloom[(bit >> 6) as usize] |= 1u64 << (bit & 63);
+                cand_pool.insert(name);
+            }
+        }
+        for seg in segments {
+            match seg {
+                GetPropsSegment::Unit(log) => {
+                    if !log.get_props_bloom.intersects(&cand_bloom) {
+                        continue;
+                    }
+                    for &n in &log.get_props {
+                        let name = n.get_string_ref(compiler);
+                        match cand_pool.contains_interned(name) {
+                            Some(false) => continue,
+                            Some(true) => self.replace_if_candidate(compiler, n),
+                            None => {
+                                if matches!(self.outer.props.get(name), Some(Some(_))) {
+                                    self.replace_if_candidate(compiler, n);
+                                }
+                            }
+                        }
+                    }
+                }
+                GetPropsSegment::Inline(n) => {
+                    let n = *n;
+                    let name = n.get_string_ref(compiler);
+                    match cand_pool.contains_interned(name) {
+                        Some(false) => continue,
+                        Some(true) => self.replace_if_candidate(compiler, n),
+                        None => {
+                            if matches!(self.outer.props.get(name), Some(Some(_))) {
+                                self.replace_if_candidate(compiler, n);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     fn replace_in_traversal_order(
         &mut self,
         compiler: &mut AbstractCompiler,

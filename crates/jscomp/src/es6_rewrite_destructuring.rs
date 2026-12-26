@@ -26,6 +26,7 @@ use crate::{
     AbstractCompiler,
     ast_factory::{AstFactory, Type},
     compiler_pass::CompilerPass,
+    focused_traversal::{Focused, FocusedCallback, PathMarks},
     node_traversal::{Callback, NodeTraversal},
     node_util::NodeUtil,
     transpilation_namespace::TranspilationNamespace,
@@ -41,7 +42,7 @@ use closure_rhino::{
     ir::IR,
     jscomp_colors::standard_colors,
     jsdoc_info::JSDocInfo,
-    node::{NodeId, Prop},
+    node::{Ast, NodeId, Prop, TokenSet},
     token::Token,
 };
 use std::collections::VecDeque;
@@ -1361,13 +1362,90 @@ impl CompilerPass for Es6RewriteDestructuring {
     fn process(&mut self, compiler: &mut AbstractCompiler, _externs: NodeId, root: NodeId) {
         check_state!(compiler.get_life_cycle_stage().is_normalized());
         check_state!(self.pattern_nesting_stack.is_empty());
-        NodeTraversal::traverse(compiler, root, self);
+        // Rust-only (performance divergence): only traverse paths to destructuring patterns,
+        // default/pattern parameter lists, and blocks into which patterns are moved.
+        NodeTraversal::traverse(compiler, root, &mut Focused::new(self));
         TranspilationPasses::maybe_mark_features_as_transpiled_away(
             compiler,
             root,
             self.features_to_mark_as_removed,
         );
         check_state!(self.pattern_nesting_stack.is_empty());
+    }
+}
+
+impl FocusedCallback for Es6RewriteDestructuring {
+    fn mark_script(&mut self, ast: &Ast, script: NodeId, marks: &mut PathMarks) {
+        static TARGETS: TokenSet = TokenSet::of(&[
+            Token::PARAM_LIST,
+            Token::ARRAY_PATTERN,
+            Token::OBJECT_PATTERN,
+        ]);
+        script.skim_subtree(ast, &TARGETS, |n, token| {
+            match token {
+                Token::PARAM_LIST => {
+                    let mut needs_pull = false;
+                    let mut p = n.get_first_child(ast);
+                    while let Some(param) = p {
+                        if param.is_default_value(ast)
+                            || param.is_destructuring_pattern(ast)
+                            || (param.is_rest(ast)
+                                && param
+                                    .get_first_child(ast)
+                                    .is_some_and(|c| c.is_destructuring_pattern(ast)))
+                        {
+                            needs_pull = true;
+                            break;
+                        }
+                        p = param.get_next(ast);
+                    }
+                    if needs_pull {
+                        marks.mark_path(ast, n);
+                        if let Some(func) = n.get_parent(ast)
+                            && let Some(body) = func.get_last_child(ast)
+                        {
+                            marks.mark_path(ast, body);
+                        }
+                    }
+                }
+                Token::ARRAY_PATTERN | Token::OBJECT_PATTERN => {
+                    marks.mark_path(ast, n);
+                    if let Some(parent) = n.get_parent(ast) {
+                        match parent.get_token(ast) {
+                            Token::FOR_OF | Token::FOR_IN | Token::FOR_AWAIT_OF => {
+                                if let Some(body) = parent.get_last_child(ast) {
+                                    marks.mark_path(ast, body);
+                                }
+                            }
+                            Token::DESTRUCTURING_LHS => {
+                                if let Some(for_node) = parent.get_grandparent(ast)
+                                    && matches!(
+                                        for_node.get_token(ast),
+                                        Token::FOR_OF | Token::FOR_IN | Token::FOR_AWAIT_OF
+                                    )
+                                    && let Some(body) = for_node.get_last_child(ast)
+                                {
+                                    marks.mark_path(ast, body);
+                                }
+                            }
+                            Token::CATCH => {
+                                if let Some(catch_block) = n.get_next(ast) {
+                                    marks.mark_path(ast, catch_block);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+            true
+        });
+    }
+
+    fn results(&self, _t: &mut NodeTraversal<'_>) -> usize {
+        (self.destructuring_var_counter as usize)
+            .wrapping_add(self.pattern_nesting_stack.len().wrapping_mul(1_000_000))
     }
 }
 

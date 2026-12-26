@@ -25,6 +25,7 @@ use crate::{
     AbstractCompiler,
     ast_factory::{AstFactory, Type},
     compiler_pass::CompilerPass,
+    focused_traversal::{Focused, FocusedCallback, PathMarks},
     node_traversal::{Callback, NodeTraversal},
     node_util::NodeUtil,
     transpilation_namespace::TranspilationNamespace,
@@ -36,7 +37,7 @@ use closure_rhino::{
     check_argument, check_state,
     ir::IR,
     jscomp_colors::standard_colors,
-    node::{NodeId, Prop},
+    node::{Ast, NodeId, Prop, TokenSet},
     token::Token,
 };
 use std::sync::LazyLock;
@@ -468,12 +469,35 @@ impl CompilerPass for Es6RewriteSpreadExpressions {
     // port: Es6RewriteSpreadExpressions#process
     fn process(&mut self, compiler: &mut AbstractCompiler, _externs: NodeId, root: NodeId) {
         check_state!(compiler.get_life_cycle_stage().is_normalized());
-        TranspilationPasses::process_transpile(compiler, root, *TRANSPILED_FEATURES, &mut [self]);
+        // Rust-only (performance divergence): only traverse paths to ARRAYLIT/NEW/CALL with spread.
+        TranspilationPasses::process_transpile(
+            compiler,
+            root,
+            *TRANSPILED_FEATURES,
+            &mut [&mut Focused::new(self)],
+        );
         TranspilationPasses::maybe_mark_features_as_transpiled_away(
             compiler,
             root,
             *TRANSPILED_FEATURES,
         );
+    }
+}
+
+impl FocusedCallback for Es6RewriteSpreadExpressions {
+    fn mark_script(&mut self, ast: &Ast, script: NodeId, marks: &mut PathMarks) {
+        static TARGETS: TokenSet = TokenSet::of(&[Token::ITER_SPREAD, Token::OBJECT_SPREAD]);
+        script.skim_subtree(ast, &TARGETS, |n, _| {
+            if let Some(parent) = n.get_parent(ast)
+                && matches!(
+                    parent.get_token(ast),
+                    Token::ARRAYLIT | Token::NEW | Token::CALL
+                )
+            {
+                marks.mark_path(ast, parent);
+            }
+            true
+        });
     }
 }
 

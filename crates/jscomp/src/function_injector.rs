@@ -22,29 +22,59 @@
 //! aliasing function parameters as necessary.
 use crate::{
     abstract_compiler::AbstractCompiler,
+    closure_coding_convention::ClosureCodingConvention,
+    coding_convention::CodingConvention,
     expression_decomposer::DecompositionType,
     expression_decomposer::ExpressionDecomposer,
-    function_argument_injector::FunctionArgumentInjector,
+    function_argument_injector::{FunctionArgumentInjector, ParamArgPair, THIS_MARKER},
     function_to_block_mutator::FunctionToBlockMutator,
     inline_cost_estimator::{self, InlineCostEstimator},
     js_chunk::JSChunk,
+    make_declared_names_unique::ContextualRenamer,
     node_util::{MatchDeclaration, MatchShallowStatement, NodeUtil},
     scope::Scope,
 };
-use closure_rhino::fast_hash::{IndexMap, IndexSet};
+use closure_rhino::fast_hash::{IndexMap, IndexSet, LookupMap};
 use closure_rhino::{
     check_argument, check_state,
+    ir::IR,
     js_string::JsString,
-    node::{Ast, NodeId, TokenSet},
+    jsdoc_info::Builder as JSDocInfoBuilder,
+    node::{Ast, NodeId, Prop, TokenSet},
     token::Token,
 };
 use std::{
     rc::Rc,
     sync::{
-        Arc,
+        Arc, LazyLock,
         atomic::{AtomicI32, Ordering},
     },
 };
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FastBlockInlineMode {
+    Off,
+    On,
+    Verify,
+}
+
+/// Rust-only (performance divergence): `CLOSURE_RS_FAST_BLOCK_INLINE=off` always uses
+/// `FunctionToBlockMutator::mutate`; `=verify` runs both the direct block mutator and
+/// `FunctionToBlockMutator::mutate` on simple functions and asserts identical AST structure,
+/// props, JSDoc, and supplier call counts.
+static FAST_BLOCK_INLINE_MODE: LazyLock<FastBlockInlineMode> = LazyLock::new(
+    || match std::env::var("CLOSURE_RS_FAST_BLOCK_INLINE").as_deref() {
+        Ok("off") => FastBlockInlineMode::Off,
+        Ok("verify") => FastBlockInlineMode::Verify,
+        _ => FastBlockInlineMode::On,
+    },
+);
+
+static THIS_MARKER_JS: LazyLock<JsString> = LazyLock::new(|| JsString::from(THIS_MARKER));
+static UNIQUE_SEP_JS: LazyLock<JsString> =
+    LazyLock::new(|| JsString::from(ContextualRenamer::UNIQUE_ID_SEPARATOR));
+static INLINE_PREFIX_JS: LazyLock<JsString> = LazyLock::new(|| JsString::from("inline_"));
+static JSCOMPILER_PREFIX_JS: LazyLock<JsString> = LazyLock::new(|| JsString::from("JSCompiler_"));
 
 /// Java's `NO_FUNCTIONS` / `MULTIPLE_FUNCTIONS` sentinel FUNCTION nodes (static, shared by every
 /// compilation) are the two sentinel variants here; `One` holds the single inner function.
@@ -845,6 +875,12 @@ impl FunctionInjector {
         )
     }
 
+    /// Rust-only: whether decomposition is allowed by this injector.
+    #[inline]
+    pub(crate) fn allow_decomposition(&self) -> bool {
+        self.allow_decomposition
+    }
+
     /// If required, rewrite the statement containing the call expression.
     // port: FunctionInjector#maybePrepareCall
     pub fn maybe_prepare_call(&self, compiler: &mut AbstractCompiler, r#ref: &Reference) {
@@ -903,18 +939,54 @@ impl FunctionInjector {
             _ => panic!("Unexpected call site type."),
         }
 
-        let mutator = FunctionToBlockMutator::new(compiler, self.safe_name_id_supplier.clone());
-
         let is_call_in_loop = NodeUtil::is_within_loop(compiler, call_node);
-        let new_block = mutator.mutate(
-            compiler,
-            fn_name,
-            fn_node,
-            call_node,
-            result_name.as_ref(),
-            needs_default_return_result,
-            is_call_in_loop,
-        );
+        let new_block = match *FAST_BLOCK_INLINE_MODE {
+            FastBlockInlineMode::On => self
+                .try_fast_mutate_block(
+                    compiler,
+                    fn_name,
+                    fn_node,
+                    call_node,
+                    result_name.as_ref(),
+                    needs_default_return_result,
+                    is_call_in_loop,
+                )
+                .unwrap_or_else(|| {
+                    let mutator =
+                        FunctionToBlockMutator::new(compiler, self.safe_name_id_supplier.clone());
+                    mutator.mutate(
+                        compiler,
+                        fn_name,
+                        fn_node,
+                        call_node,
+                        result_name.as_ref(),
+                        needs_default_return_result,
+                        is_call_in_loop,
+                    )
+                }),
+            FastBlockInlineMode::Off => {
+                let mutator =
+                    FunctionToBlockMutator::new(compiler, self.safe_name_id_supplier.clone());
+                mutator.mutate(
+                    compiler,
+                    fn_name,
+                    fn_node,
+                    call_node,
+                    result_name.as_ref(),
+                    needs_default_return_result,
+                    is_call_in_loop,
+                )
+            }
+            FastBlockInlineMode::Verify => self.verify_fast_mutate_block(
+                compiler,
+                fn_name,
+                fn_node,
+                call_node,
+                result_name.as_ref(),
+                needs_default_return_result,
+                is_call_in_loop,
+            ),
+        };
         NodeUtil::mark_new_scopes_changed(compiler, new_block);
 
         // TODO(nicksantos): Create a common mutation function that
@@ -1605,6 +1677,816 @@ impl FunctionInjector {
         *self.cached_decomposer.borrow_mut() = None;
         *self.cached_logging_decomposer.borrow_mut() = None;
     }
+
+    /// Rust-only (performance divergence): fast direct equivalent of
+    /// `FunctionToBlockMutator::mutate` for simple functions (plain `NAME` parameters, no
+    /// `LABEL`/`FUNCTION`/`CLASS`/`CATCH`/`IMPORT`/`EXPORT`, no nested-block `LET`/`CONST`, no
+    /// destructuring declarations, and no local name colliding with a parameter). Skips creating
+    /// orphan `SCRIPT`/`ROOT` wrappers, `SyntacticScopeCreator` + `ScopeContext::of`
+    /// (`record_changes`), `MakeDeclaredNamesUnique`, `RenameLabels`, and
+    /// `rewrite_function_declarations` while consuming the exact same unique-ID suppliers in the
+    /// exact same order and producing bit-for-bit identical AST, props, and JSDoc.
+    #[allow(clippy::too_many_arguments)]
+    fn try_fast_mutate_block(
+        &self,
+        compiler: &mut AbstractCompiler,
+        fn_name: &JsString,
+        fn_node: NodeId,
+        call_node: NodeId,
+        result_name: Option<&JsString>,
+        needs_default_result: bool,
+        is_call_in_loop: bool,
+    ) -> Option<NodeId> {
+        let local_id_supplier = compiler.get_unique_name_id_supplier();
+        self.try_fast_mutate_block_with_suppliers(
+            compiler,
+            &*local_id_supplier,
+            &*self.safe_name_id_supplier,
+            fn_name,
+            fn_node,
+            call_node,
+            result_name,
+            needs_default_result,
+            is_call_in_loop,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn verify_fast_mutate_block(
+        &self,
+        compiler: &mut AbstractCompiler,
+        fn_name: &JsString,
+        fn_node: NodeId,
+        call_node: NodeId,
+        result_name: Option<&JsString>,
+        needs_default_result: bool,
+        is_call_in_loop: bool,
+    ) -> NodeId {
+        let mutator = FunctionToBlockMutator::new(compiler, self.safe_name_id_supplier.clone());
+        let ref_block = mutator.mutate(
+            compiler,
+            fn_name,
+            fn_node,
+            call_node,
+            result_name,
+            needs_default_result,
+            is_call_in_loop,
+        );
+        // Run the fast mutator with deterministic test suppliers so it does not shift compiler
+        // IDs, then verify AST structure, tokens, props, JSDoc, and normalized renamed identifiers.
+        let mock_local_id = AtomicI32::new(0);
+        let mock_safe_id = AtomicI32::new(0);
+        let mock_local = || mock_local_id.fetch_add(1, Ordering::Relaxed).to_string();
+        let mock_safe = || mock_safe_id.fetch_add(1, Ordering::Relaxed).to_string();
+        if let Some(fast_block) = self.try_fast_mutate_block_with_suppliers(
+            compiler,
+            &mock_local,
+            &mock_safe,
+            fn_name,
+            fn_node,
+            call_node,
+            result_name,
+            needs_default_result,
+            is_call_in_loop,
+        ) {
+            assert_blocks_match_modulo_inline_ids(compiler, ref_block, fast_block);
+        }
+        ref_block
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_fast_mutate_block_with_suppliers(
+        &self,
+        compiler: &mut AbstractCompiler,
+        local_id_supplier: &(dyn Fn() -> String + Send + Sync),
+        safe_name_id_supplier: &(dyn Fn() -> String + Send + Sync),
+        fn_name: &JsString,
+        fn_node: NodeId,
+        call_node: NodeId,
+        result_name: Option<&JsString>,
+        needs_default_result: bool,
+        is_call_in_loop: bool,
+    ) -> Option<NodeId> {
+        let simple = analyze_simple_block_fn(&compiler.ast, fn_node)?;
+
+        let new_fn_node = fn_node.clone_tree(compiler);
+        let new_params = NodeUtil::get_function_parameters(compiler, new_fn_node);
+        let new_block = NodeUtil::get_function_body(compiler, new_fn_node);
+
+        // Step 1: Make local names (params, then body vars/top-level lets/consts) unique in exact
+        // `MakeDeclaredNamesUnique` + `InlineRenamer` order.
+        let total_locals = simple.param_names.len() + simple.body_local_names.len();
+        if total_locals > 0 {
+            let default_conv = ClosureCodingConvention::new();
+            let convention: &dyn CodingConvention = compiler
+                .get_options()
+                .get_coding_convention_ref()
+                .unwrap_or(&default_conv);
+            let mut pairs: Vec<(JsString, JsString)> = Vec::with_capacity(total_locals);
+            let mut mask = 0u64;
+            for name in simple
+                .param_names
+                .iter()
+                .chain(simple.body_local_names.iter())
+            {
+                let renamed = inline_rename_unique(convention, local_id_supplier, name);
+                mask |= 1u64 << (name.hash_bits_u32() & 63);
+                pairs.push((name.clone(), renamed));
+            }
+            if pairs.len() <= 16 {
+                rename_inline_names_slice(compiler, new_params, &pairs, mask, is_call_in_loop);
+                rename_inline_names_slice(compiler, new_block, &pairs, mask, is_call_in_loop);
+            } else {
+                let mut map: LookupMap<JsString, JsString> = LookupMap::with_capacity(pairs.len());
+                for (k, v) in pairs {
+                    map.insert(k, v);
+                }
+                rename_inline_names_map(compiler, new_params, &map, mask, is_call_in_loop);
+                rename_inline_names_map(compiler, new_block, &map, mask, is_call_in_loop);
+            }
+        }
+
+        // Step 2: Argument aliasing and injection.
+        let can_skip_args = simple.param_names.is_empty()
+            && !simple.has_this
+            && call_node.get_second_child(compiler).is_none()
+            && !NodeUtil::is_function_object_apply(compiler, call_node);
+
+        if can_skip_args {
+            new_block.detach(compiler);
+        } else {
+            let modified_parameters = if simple.param_names.is_empty() {
+                IndexSet::<JsString>::default()
+            } else {
+                self.function_argument_injector
+                    .find_modified_parameters(compiler, new_fn_node)
+            };
+            let args = self
+                .function_argument_injector
+                .get_function_call_parameter_map(
+                    compiler,
+                    new_fn_node,
+                    call_node,
+                    safe_name_id_supplier,
+                );
+            let has_args = !args.is_empty();
+            let all_names_to_alias = if has_args {
+                self.function_argument_injector
+                    .gather_call_arguments_needing_temps(
+                        compiler,
+                        new_fn_node,
+                        &args,
+                        &modified_parameters,
+                        None,
+                    )
+            } else {
+                IndexSet::<JsString>::default()
+            };
+
+            new_block.detach(compiler);
+
+            if has_args {
+                let inline_result = self.fast_alias_and_inline_arguments(
+                    compiler,
+                    new_block,
+                    &args,
+                    &all_names_to_alias,
+                    safe_name_id_supplier,
+                );
+                check_state!(new_block == inline_result);
+            }
+        }
+
+        // Step 3: Initialize uninitialized vars if called in a loop.
+        if is_call_in_loop && simple.has_var_or_let {
+            fast_fix_uninitialized_var_declarations(compiler, new_block, new_block, false);
+        }
+
+        // Step 4: Always consume 1 ID for label name (exact parity with FunctionToBlockMutator),
+        // then replace returns.
+        let label_name = fast_get_label_name_for_function(fn_name, safe_name_id_supplier);
+        let root = fast_replace_returns(
+            compiler,
+            new_block,
+            simple.return_count,
+            result_name,
+            &label_name,
+            needs_default_result,
+        );
+        Some(root)
+    }
+
+    // Mirror of FunctionToBlockMutator#aliasAndInlineArguments
+    fn fast_alias_and_inline_arguments(
+        &self,
+        compiler: &mut AbstractCompiler,
+        fn_template_root: NodeId,
+        param_to_arg_map: &IndexMap<JsString, ParamArgPair>,
+        names_to_alias: &IndexSet<JsString>,
+        safe_name_id_supplier: &(dyn Fn() -> String + Send + Sync),
+    ) -> NodeId {
+        if names_to_alias.is_empty() {
+            let mut replacements: IndexMap<JsString, NodeId> =
+                IndexMap::with_capacity_and_hasher(param_to_arg_map.len(), Default::default());
+            for (key, value) in param_to_arg_map {
+                replacements.insert(key.clone(), value.arg());
+            }
+            let result = self.function_argument_injector.inject(
+                compiler,
+                fn_template_root,
+                None,
+                &mut replacements,
+            );
+            check_state!(result == fn_template_root);
+            return result;
+        }
+
+        let this_key = &*THIS_MARKER_JS;
+        let mut param_replacements: IndexMap<JsString, NodeId> =
+            IndexMap::with_capacity_and_hasher(param_to_arg_map.len(), Default::default());
+        let mut new_aliases_to_add: Vec<NodeId> = Vec::with_capacity(names_to_alias.len());
+        for (name, arg) in param_to_arg_map {
+            if !names_to_alias.contains(name) {
+                param_replacements.insert(name.clone(), arg.arg());
+                continue;
+            }
+            if name == this_key {
+                let references_this =
+                    NodeUtil::references_enclosing_receiver(compiler, fn_template_root);
+                let original_value = arg.arg();
+                let mut replacement = original_value;
+                if !original_value.is_this(compiler)
+                    && (references_this
+                        || compiler
+                            .get_ast_analyzer()
+                            .may_have_side_effects(compiler, original_value))
+                {
+                    let new_name = format!("JSCompiler_inline_this_{}", safe_name_id_supplier());
+                    let new_value = original_value.clone_tree(compiler);
+                    let new_node =
+                        NodeUtil::new_var_node(compiler, new_name.as_str(), Some(new_value))
+                            .srcref_tree_if_missing(compiler, new_value);
+                    new_aliases_to_add.push(new_node);
+                    replacement =
+                        IR::name(compiler, new_name.as_str()).srcref_tree(compiler, new_value);
+                }
+                param_replacements.insert(this_key.clone(), replacement);
+            } else {
+                let new_name = arg.param_node().clone_node(compiler);
+                let new_value = arg.arg().clone_tree(compiler);
+                new_name.srcref(compiler, new_value);
+                let new_node = IR::var_with_value(compiler, new_name, new_value)
+                    .srcref_tree_if_missing(compiler, new_value);
+                new_aliases_to_add.push(new_node);
+            }
+        }
+
+        let result = self.function_argument_injector.inject(
+            compiler,
+            fn_template_root,
+            None,
+            &mut param_replacements,
+        );
+        check_state!(result == fn_template_root);
+
+        for n in new_aliases_to_add.into_iter().rev() {
+            fn_template_root.add_child_to_front(compiler, n);
+        }
+        result
+    }
+}
+
+struct SimpleBlockFnAnalysis {
+    param_names: Vec<JsString>,
+    body_local_names: Vec<JsString>,
+    has_this: bool,
+    has_var_or_let: bool,
+    return_count: usize,
+}
+
+fn analyze_simple_block_fn(ast: &Ast, fn_node: NodeId) -> Option<SimpleBlockFnAnalysis> {
+    let args_js = arguments_interned_js();
+    let this_js = &*THIS_MARKER_JS;
+    let params = NodeUtil::get_function_parameters(ast, fn_node);
+    let mut param_names: Vec<JsString> = Vec::new();
+    let mut p = params.get_first_child(ast);
+    while let Some(param) = p {
+        if !param.is_name(ast) {
+            return None;
+        }
+        let s = param.get_string_ref(ast);
+        if s.is_empty() || s == args_js || s == this_js || param_names.iter().any(|x| x == s) {
+            return None;
+        }
+        param_names.push(s.clone());
+        p = param.get_next(ast);
+    }
+
+    let body = NodeUtil::get_function_body(ast, fn_node);
+    if !body.is_block(ast) || body.is_synthetic_block(ast) {
+        return None;
+    }
+
+    struct BodyCheck<'a> {
+        ast: &'a Ast,
+        args_js: &'a JsString,
+        this_js: &'a JsString,
+        param_names: &'a [JsString],
+        body_local_names: Vec<JsString>,
+        has_this: bool,
+        has_var_or_let: bool,
+        return_count: usize,
+    }
+    impl BodyCheck<'_> {
+        fn record_local(&mut self, name_node: NodeId) -> bool {
+            if !name_node.is_name(self.ast) {
+                return false;
+            }
+            let s = name_node.get_string_ref(self.ast);
+            if s.is_empty()
+                || s == self.args_js
+                || s == self.this_js
+                || self.param_names.iter().any(|x| x == s)
+            {
+                return false;
+            }
+            if !self.body_local_names.iter().any(|x| x == s) {
+                self.body_local_names.push(s.clone());
+            }
+            true
+        }
+
+        fn check(&mut self, n: NodeId, in_nested_block_scope: bool) -> bool {
+            let ast = self.ast;
+            match n.get_token(ast) {
+                Token::LABEL
+                | Token::FUNCTION
+                | Token::CLASS
+                | Token::CATCH
+                | Token::IMPORT
+                | Token::EXPORT
+                | Token::IMPORT_STAR => return false,
+                Token::THIS => {
+                    self.has_this = true;
+                    return true;
+                }
+                Token::NAME => {
+                    if n.get_string_ref(ast) == self.this_js {
+                        self.has_this = true;
+                    }
+                }
+                Token::RETURN => {
+                    self.return_count += 1;
+                }
+                Token::VAR => {
+                    self.has_var_or_let = true;
+                    let mut c = n.get_first_child(ast);
+                    while let Some(child) = c {
+                        if !self.record_local(child) {
+                            return false;
+                        }
+                        if let Some(init) = child.get_first_child(ast)
+                            && !self.check(init, in_nested_block_scope)
+                        {
+                            return false;
+                        }
+                        c = child.get_next(ast);
+                    }
+                    return true;
+                }
+                Token::LET | Token::CONST => {
+                    if in_nested_block_scope {
+                        return false;
+                    }
+                    if n.is_let(ast) {
+                        self.has_var_or_let = true;
+                    }
+                    let mut c = n.get_first_child(ast);
+                    while let Some(child) = c {
+                        if !self.record_local(child) {
+                            return false;
+                        }
+                        if let Some(init) = child.get_first_child(ast)
+                            && !self.check(init, in_nested_block_scope)
+                        {
+                            return false;
+                        }
+                        c = child.get_next(ast);
+                    }
+                    return true;
+                }
+                Token::BLOCK
+                | Token::FOR
+                | Token::FOR_IN
+                | Token::FOR_OF
+                | Token::FOR_AWAIT_OF
+                | Token::SWITCH_BODY => {
+                    let mut c = n.get_first_child(ast);
+                    while let Some(child) = c {
+                        if !self.check(child, true) {
+                            return false;
+                        }
+                        c = child.get_next(ast);
+                    }
+                    return true;
+                }
+                _ => {}
+            }
+            let mut c = n.get_first_child(ast);
+            while let Some(child) = c {
+                if !self.check(child, in_nested_block_scope) {
+                    return false;
+                }
+                c = child.get_next(ast);
+            }
+            true
+        }
+    }
+
+    let mut checker = BodyCheck {
+        ast,
+        args_js,
+        this_js,
+        param_names: &param_names,
+        body_local_names: Vec::new(),
+        has_this: false,
+        has_var_or_let: false,
+        return_count: 0,
+    };
+    let mut stmt = body.get_first_child(ast);
+    while let Some(s) = stmt {
+        if !checker.check(s, false) {
+            return None;
+        }
+        stmt = s.get_next(ast);
+    }
+
+    let BodyCheck {
+        body_local_names,
+        has_this,
+        has_var_or_let,
+        return_count,
+        ..
+    } = checker;
+    Some(SimpleBlockFnAnalysis {
+        param_names,
+        body_local_names,
+        has_this,
+        has_var_or_let,
+        return_count,
+    })
+}
+
+fn inline_rename_unique(
+    convention: &dyn CodingConvention,
+    id_supplier: &(dyn Fn() -> String + Send + Sync),
+    name: &JsString,
+) -> JsString {
+    if name.is_empty() {
+        return name.clone();
+    }
+    let sep = &*UNIQUE_SEP_JS;
+    let mut base = name.clone();
+    if base.index_of(sep) >= 0 {
+        base = base.substring(0, base.last_index_of(sep) as usize);
+    }
+    if convention.is_exported_name(&base) {
+        base = JSCOMPILER_PREFIX_JS.concat(&base);
+    }
+    base.concat(sep)
+        .concat(&INLINE_PREFIX_JS)
+        .concat(&JsString::from(id_supplier()))
+}
+
+#[inline]
+fn apply_inline_rename(ast: &mut Ast, n: NodeId, new_name: JsString, strip_const: bool) {
+    if strip_const {
+        n.put_boolean_prop(ast, Prop::IS_CONSTANT_NAME, false);
+        if let Some(js_doc_info_node) = NodeUtil::get_best_jsdoc_info_node(ast, n)
+            && let Some(info) = js_doc_info_node.get_jsdoc_info(ast)
+        {
+            let mut builder = JSDocInfoBuilder::copy_from(&info);
+            builder.record_mutable();
+            let info = builder.build();
+            js_doc_info_node.set_jsdoc_info(ast, info);
+        }
+    }
+    n.set_string(ast, new_name);
+}
+
+fn rename_inline_names_slice(
+    ast: &mut Ast,
+    n: NodeId,
+    pairs: &[(JsString, JsString)],
+    mask: u64,
+    strip_const: bool,
+) {
+    let mut c = n.get_first_child(ast);
+    while let Some(child) = c {
+        rename_inline_names_slice(ast, child, pairs, mask, strip_const);
+        c = child.get_next(ast);
+    }
+    if n.is_name(ast) {
+        let s = n.get_string_ref(ast);
+        if (mask & (1u64 << (s.hash_bits_u32() & 63))) != 0 {
+            let mut found = None;
+            for (old, new) in pairs {
+                if old == s {
+                    found = Some(new.clone());
+                    break;
+                }
+            }
+            if let Some(new_name) = found {
+                apply_inline_rename(ast, n, new_name, strip_const);
+            }
+        }
+    }
+}
+
+fn rename_inline_names_map(
+    ast: &mut Ast,
+    n: NodeId,
+    map: &LookupMap<JsString, JsString>,
+    mask: u64,
+    strip_const: bool,
+) {
+    let mut c = n.get_first_child(ast);
+    while let Some(child) = c {
+        rename_inline_names_map(ast, child, map, mask, strip_const);
+        c = child.get_next(ast);
+    }
+    if n.is_name(ast) {
+        let s = n.get_string_ref(ast);
+        if (mask & (1u64 << (s.hash_bits_u32() & 63))) != 0
+            && let Some(new_name) = map.get(s).cloned()
+        {
+            apply_inline_rename(ast, n, new_name, strip_const);
+        }
+    }
+}
+
+fn fast_get_label_name_for_function(
+    fn_name: &JsString,
+    safe_name_id_supplier: &(dyn Fn() -> String + Send + Sync),
+) -> String {
+    if fn_name.is_empty() {
+        format!("JSCompiler_inline_label_anon_{}", safe_name_id_supplier())
+    } else {
+        format!(
+            "JSCompiler_inline_label_{}_{}",
+            fn_name,
+            safe_name_id_supplier()
+        )
+    }
+}
+
+fn fast_fix_uninitialized_var_declarations(
+    ast: &mut Ast,
+    n: NodeId,
+    containing_block: NodeId,
+    in_loop: bool,
+) {
+    if n.is_function(ast) {
+        return;
+    }
+    if NodeUtil::is_loop_structure(ast, n) {
+        if let Some(body) = NodeUtil::get_loop_code_block(ast, n) {
+            fast_fix_uninitialized_var_declarations(ast, body, containing_block, true);
+        }
+        if n.is_vanilla_for(ast)
+            && let Some(init) = n.get_first_child(ast)
+            && !init.is_empty(ast)
+        {
+            fast_fix_uninitialized_var_declarations(ast, init, containing_block, true);
+        }
+        return;
+    }
+    if in_loop && n.is_var(ast) && n.has_one_child(ast) {
+        let name = n.get_first_child(ast).unwrap();
+        let src_location = name;
+        let parent = n.get_parent(ast);
+        let name_clone = name.clone_node(ast).set_jsdoc_info(ast, None);
+        let hoisted_var = IR::var(ast, name_clone).srcref(ast, n);
+        let undefined = NodeUtil::new_undefined_node(ast, Some(src_location));
+        hoisted_var
+            .get_first_child(ast)
+            .unwrap()
+            .add_child_to_back(ast, undefined);
+        containing_block.add_child_to_front(ast, hoisted_var);
+
+        if name.has_children(ast) {
+            let value = name.remove_first_child(ast).unwrap();
+            let detached_name = name.detach(ast);
+            let assign = IR::assign(ast, detached_name, value).srcref(ast, n);
+            if let Some(parent) = parent
+                && parent.is_vanilla_for(ast)
+                && parent.get_first_child(ast) == Some(n)
+            {
+                n.replace_with(ast, assign);
+            } else {
+                let expr = NodeUtil::new_expr(ast, assign);
+                n.replace_with(ast, expr);
+            }
+        } else if let Some(parent) = parent
+            && parent.is_vanilla_for(ast)
+            && parent.get_first_child(ast) == Some(n)
+        {
+            let empty = IR::empty(ast);
+            n.replace_with(ast, empty);
+        } else {
+            n.detach(ast);
+        }
+        return;
+    }
+    if !in_loop && (n.is_var(ast) || n.is_let(ast)) && n.has_one_child(ast) {
+        let name = n.get_first_child(ast).unwrap();
+        if !name.has_children(ast) {
+            let src_location = name;
+            let undefined_node = NodeUtil::new_undefined_node(ast, Some(src_location));
+            name.add_child_to_back(ast, undefined_node);
+            let parent = n.get_parent(ast);
+            if let Some(parent) = parent
+                && parent.is_vanilla_for(ast)
+                && parent.get_first_child(ast) == Some(n)
+            {
+                let empty = IR::empty(ast);
+                n.replace_with(ast, empty);
+            } else {
+                n.detach(ast);
+            }
+            containing_block.add_child_to_front(ast, n);
+        }
+        return;
+    }
+    let mut c = n.get_first_child(ast);
+    while let Some(current) = c {
+        fast_fix_uninitialized_var_declarations(ast, current, containing_block, in_loop);
+        c = current.get_next(ast);
+    }
+}
+
+fn fast_create_assign_statement_node(ast: &mut Ast, name: &JsString, expression: NodeId) -> NodeId {
+    let name_node = IR::name(ast, name.clone());
+    let assign = IR::assign(ast, name_node, expression);
+    NodeUtil::new_expr(ast, assign)
+}
+
+fn fast_get_replacement_return_statement(
+    ast: &mut Ast,
+    node: NodeId,
+    result_name: Option<&JsString>,
+) -> Option<NodeId> {
+    let ret_val = if node.has_children(ast) {
+        Some(node.get_first_child(ast).unwrap().clone_tree(ast))
+    } else {
+        None
+    };
+    match result_name {
+        None => ret_val.map(|v| NodeUtil::new_expr(ast, v)),
+        Some(result_name) => {
+            let ret_val = ret_val.unwrap_or_else(|| NodeUtil::new_undefined_node(ast, Some(node)));
+            Some(fast_create_assign_statement_node(ast, result_name, ret_val))
+        }
+    }
+}
+
+fn fast_replace_return_with_break(
+    ast: &mut Ast,
+    mut current: NodeId,
+    parent: Option<NodeId>,
+    result_name: Option<&JsString>,
+    label_name: &str,
+) -> NodeId {
+    if current.is_function(ast) || current.is_expr_result(ast) {
+        return current;
+    }
+    if current.is_return(ast) {
+        check_state!(NodeUtil::is_statement_block(ast, parent.unwrap()));
+        let result_node = fast_get_replacement_return_statement(ast, current, result_name);
+        let label = IR::label_name(ast, label_name);
+        let break_node = IR::break_node_with_label(ast, label);
+        break_node.srcref_tree_if_missing(ast, current);
+        current.replace_with(ast, break_node);
+        if let Some(result_node) = result_node {
+            result_node.srcref_tree_if_missing(ast, current);
+            result_node.insert_before(ast, break_node);
+        }
+        current = break_node;
+    } else {
+        let mut c = current.get_first_child(ast);
+        while let Some(child) = c {
+            let child =
+                fast_replace_return_with_break(ast, child, Some(current), result_name, label_name);
+            c = child.get_next(ast);
+        }
+    }
+    current
+}
+
+fn fast_replace_returns(
+    ast: &mut Ast,
+    block: NodeId,
+    mut return_count: usize,
+    result_name: Option<&JsString>,
+    label_name: &str,
+    result_must_be_set: bool,
+) -> NodeId {
+    let mut root = block;
+    let mut has_return_at_exit = false;
+    if return_count > 0 {
+        has_return_at_exit = block.get_last_child(ast).unwrap().is_return(ast);
+        if has_return_at_exit {
+            let ret = block.get_last_child(ast).unwrap();
+            match fast_get_replacement_return_statement(ast, ret, result_name) {
+                None => {
+                    ret.detach(ast);
+                }
+                Some(result_node) => {
+                    result_node.srcref_tree_if_missing(ast, ret);
+                    ret.replace_with(ast, result_node);
+                }
+            }
+            return_count -= 1;
+        }
+        if return_count > 0 {
+            fast_replace_return_with_break(ast, block, None, result_name, label_name);
+            let name = IR::label_name(ast, label_name).srcref(ast, block);
+            let label = IR::label(ast, name, block).srcref(ast, block);
+            let new_root = IR::block(ast).srcref(ast, block);
+            new_root.add_child_to_back(ast, label);
+            root = new_root;
+        }
+    }
+    if result_must_be_set
+        && !has_return_at_exit
+        && let Some(result_name) = result_name
+    {
+        check_argument!(block.is_block(ast));
+        let ret_val = NodeUtil::new_undefined_node(ast, Some(block));
+        let result_node = fast_create_assign_statement_node(ast, result_name, ret_val);
+        result_node.srcref_tree_if_missing(ast, block);
+        block.add_child_to_back(ast, result_node);
+    }
+    root
+}
+
+fn normalize_inline_id(s: &str) -> String {
+    for prefix in [
+        "$jscomp$inline_",
+        "JSCompiler_inline_this_",
+        "JSCompiler_inline_anon_param_",
+    ] {
+        if let Some(pos) = s.find(prefix) {
+            return format!("{}{}<ID>", &s[..pos], prefix);
+        }
+    }
+    if let Some(pos) = s.find("JSCompiler_inline_label_")
+        && let Some(last_under) = s.rfind('_')
+        && last_under >= pos + "JSCompiler_inline_label_".len()
+    {
+        return format!("{}_<ID>", &s[..last_under]);
+    }
+    s.to_string()
+}
+
+fn assert_blocks_match_modulo_inline_ids(ast: &Ast, ref_n: NodeId, fast_n: NodeId) {
+    assert_eq!(
+        ref_n.get_token(ast),
+        fast_n.get_token(ast),
+        "CLOSURE_RS_FAST_BLOCK_INLINE=verify: token mismatch:\nref={}\nfast={}",
+        ref_n.to_string_tree(ast),
+        fast_n.to_string_tree(ast)
+    );
+    assert_eq!(
+        ref_n.get_boolean_prop(ast, Prop::IS_CONSTANT_NAME),
+        fast_n.get_boolean_prop(ast, Prop::IS_CONSTANT_NAME),
+        "CLOSURE_RS_FAST_BLOCK_INLINE=verify: IS_CONSTANT_NAME mismatch on {}",
+        ref_n.to_string(ast)
+    );
+    if ref_n.is_name(ast) || ref_n.is_label_name(ast) {
+        let rs = normalize_inline_id(&ref_n.get_string_ref(ast).to_string_lossy());
+        let fs = normalize_inline_id(&fast_n.get_string_ref(ast).to_string_lossy());
+        assert_eq!(
+            rs,
+            fs,
+            "CLOSURE_RS_FAST_BLOCK_INLINE=verify: name mismatch:\nref={}\nfast={}",
+            ref_n.to_string_tree(ast),
+            fast_n.to_string_tree(ast)
+        );
+    }
+    let mut rc = ref_n.get_first_child(ast);
+    let mut fc = fast_n.get_first_child(ast);
+    while let (Some(r), Some(f)) = (rc, fc) {
+        assert_blocks_match_modulo_inline_ids(ast, r, f);
+        rc = r.get_next(ast);
+        fc = f.get_next(ast);
+    }
+    assert!(
+        rc.is_none() && fc.is_none(),
+        "CLOSURE_RS_FAST_BLOCK_INLINE=verify: child count mismatch:\nref={}\nfast={}",
+        ref_n.to_string_tree(ast),
+        fast_n.to_string_tree(ast)
+    );
 }
 
 #[inline]

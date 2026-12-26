@@ -48,7 +48,7 @@ use closure_rhino::{
     js_string::JsString,
     jscomp_colors::standard_colors,
     jstype::TypeId,
-    node::{NodeId, Prop},
+    node::{Ast, NodeId, Prop},
     qualified_name::QualifiedName,
     token::Token,
 };
@@ -1234,23 +1234,23 @@ impl ExpressionDecomposer {
     /// If `subExpression` is not contained by a statement where inlining is known to be possible,
     /// `null` is returned. For example, the condition expression of a WHILE loop.
     // port: ExpressionDecomposer#findExpressionRoot
-    fn find_expression_root(compiler: &AbstractCompiler, sub_expression: NodeId) -> Option<NodeId> {
+    pub(crate) fn find_expression_root(ast: &Ast, sub_expression: NodeId) -> Option<NodeId> {
         let mut child = sub_expression;
-        for current in child.get_ancestors(compiler) {
-            let parent = current.get_parent(compiler);
-            match current.get_token(compiler) {
+        for current in child.get_ancestors(ast) {
+            let parent = current.get_parent(ast);
+            match current.get_token(ast) {
                 // Supported expression roots:
                 // SWITCH and IF can have multiple children, but the CASE, DEFAULT,
                 // or BLOCK will be encountered first for any of the children other
                 // than the condition.
                 Token::EXPR_RESULT | Token::IF | Token::SWITCH | Token::RETURN | Token::THROW => {
-                    check_state!(child.is_first_child_of(compiler, Some(current)));
+                    check_state!(child.is_first_child_of(ast, Some(current)));
                     return Some(current);
                 }
 
                 // Normalization will remove LABELs from VARs.
                 Token::VAR | Token::LET | Token::CONST => {
-                    if parent.is_some_and(|p| NodeUtil::is_any_for(compiler, p)) {
+                    if parent.is_some_and(|p| NodeUtil::is_any_for(ast, p)) {
                         // Name declarations may not be roots if they're for-loop initializers.
                     } else {
                         return Some(current);
@@ -1258,7 +1258,7 @@ impl ExpressionDecomposer {
                 }
 
                 // Any of these indicate an unsupported expression:
-                Token::FOR if child.is_first_child_of(compiler, Some(current)) => {
+                Token::FOR if child.is_first_child_of(ast, Some(current)) => {
                     // Only the initializer of a for-loop could possibly be decomposed since the
                     // other statements need to execute each iteration.
                     return Some(current);
@@ -1292,6 +1292,64 @@ impl ExpressionDecomposer {
         }
 
         panic!("Unexpected AST structure.");
+    }
+
+    /// Rust-only (performance divergence): `&Ast`-only check of whether `can_expose_expression`
+    /// returns `MOVABLE`/`DECOMPOSABLE` (`Some(true)`) or `UNDECOMPOSABLE` (`Some(false)`) without
+    /// consulting `Scope`, `known_constant_functions`, or `is_expression_tree_unsafe`.
+    ///
+    /// In `is_subexpression_movable`, `is_expression_tree_unsafe` can only distinguish `MOVABLE`
+    /// from `DECOMPOSABLE`, NEVER `UNDECOMPOSABLE`, EXCEPT via the early `return DECOMPOSABLE` at
+    /// a `parent.is_call && is_normal_get(first)` that could bypass an `UNDECOMPOSABLE` ancestor
+    /// higher up. Thus:
+    /// - If `find_expression_root` is `None`: guaranteed `UNDECOMPOSABLE` (`Some(false)`).
+    /// - If no ancestor up to `expression_root` triggers any of the 4 `UNDECOMPOSABLE` checks:
+    ///   guaranteed `MOVABLE` or `DECOMPOSABLE` (`Some(true)`).
+    /// - If an ancestor triggers an `UNDECOMPOSABLE` check with no method-call parent below it:
+    ///   guaranteed `UNDECOMPOSABLE` (`Some(false)`).
+    /// - Otherwise (`None`): fall back to full `ExpressionDecomposer::can_expose_expression`.
+    pub(crate) fn can_expose_expression_for_inlining_readonly(
+        ast: &Ast,
+        sub_expression: NodeId,
+    ) -> Option<bool> {
+        let Some(expression_root) = Self::find_expression_root(ast, sub_expression) else {
+            return Some(false);
+        };
+        let mut saw_method_call_below = false;
+        let mut child = sub_expression;
+        let mut ancestors = child.ancestors_cursor(ast);
+        while let Some(parent) = ancestors.next(ast) {
+            if NodeUtil::is_name_declaration(ast, Some(parent))
+                && !child.is_first_child_of(ast, Some(parent))
+            {
+                return (!saw_method_call_below).then_some(false);
+            }
+            if parent.is_tagged_template_lit(ast) && !parent.get_boolean_prop(ast, Prop::FREE_CALL)
+            {
+                return (!saw_method_call_below).then_some(false);
+            }
+            if parent == expression_root {
+                return Some(true);
+            }
+            if parent.is_destructuring_pattern(ast)
+                && !Self::can_expose_within_pattern(ast, parent, child)
+            {
+                return (!saw_method_call_below).then_some(false);
+            }
+            if EvaluationOrder::is_conditional_child(ast, child) {
+                if NodeUtil::is_logical_assignment_op(ast, parent) {
+                    return (!saw_method_call_below).then_some(false);
+                }
+            } else if parent.is_call(ast)
+                && parent
+                    .get_first_child(ast)
+                    .is_some_and(|f| NodeUtil::is_normal_get(ast, f))
+            {
+                saw_method_call_below = true;
+            }
+            child = parent;
+        }
+        None
     }
 
     /// Determines if `subExpression` can be moved before `expressionRoot` without changing the
@@ -1461,17 +1519,12 @@ impl ExpressionDecomposer {
     ///   `subExpression`.
     /// - `({y: {[subExpression]: x}} = rhs);` reads `rhs.y` before evaluating `subExpression`.
     // port: ExpressionDecomposer#canExposeWithinPattern
-    fn can_expose_within_pattern(
-        compiler: &AbstractCompiler,
-        pattern: NodeId,
-        child: NodeId,
-    ) -> bool {
-        if !pattern.is_object_pattern(compiler) || !child.is_first_child_of(compiler, Some(pattern))
-        {
+    fn can_expose_within_pattern(ast: &Ast, pattern: NodeId, child: NodeId) -> bool {
+        if !pattern.is_object_pattern(ast) || !child.is_first_child_of(ast, Some(pattern)) {
             return false;
         }
-        let pattern_parent = pattern.get_parent(compiler).expect("NullPointerException");
-        pattern_parent.is_assign(compiler) || pattern_parent.is_destructuring_lhs(compiler)
+        let pattern_parent = pattern.get_parent(ast).expect("NullPointerException");
+        pattern_parent.is_assign(ast) || pattern_parent.is_destructuring_lhs(ast)
     }
 
     /// It is always safe to inline "foo()" for expressions such as "a = b = c = foo();" As the
