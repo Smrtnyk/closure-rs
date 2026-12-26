@@ -351,18 +351,21 @@ impl PropertyTable {
         len: usize,
         mut next_entry: impl FnMut() -> (JsString, PropertyId),
     ) -> Self {
+        // Rust-only (performance divergence): snapshot entries are serialized from unique map
+        // keys, so populate slots directly without per-entry duplicate scans.
         if len <= SMALL_PROP_CAP {
             let mut small = SmallPropertyTable::empty();
-            for _ in 0..len {
-                let (name, prop) = next_entry();
-                let _ = small.insert(name, prop);
+            for slot in &mut small.entries[..len] {
+                *slot = Some(next_entry());
             }
+            small.len = len as u8;
             Self::Small(Arc::new(small))
         } else {
             let mut large = LargePropertyTable::with_capacity(len);
             for _ in 0..len {
                 let (name, prop) = next_entry();
-                large.insert(name, prop);
+                large.map.insert(name.clone(), prop);
+                large.keys.push(name);
             }
             Self::Large(Arc::new(large))
         }

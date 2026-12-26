@@ -24,22 +24,27 @@ use crate::black_hole_error_manager::BlackHoleErrorManager;
 use crate::check_level::CheckLevel;
 use crate::collect_file_overview_visibility::{CollectFileOverviewVisibility, FileVisibilityMap};
 use crate::compiler_pass::CompilerPass;
+use crate::diagnostic_group_path_suppressing_warnings_guard::DiagnosticGroupPathSuppressingWarningsGuard;
+use crate::diagnostic_group_warnings_guard::DiagnosticGroupWarningsGuard;
 use crate::diagnostic_type::DiagnosticType;
 use crate::error_handler::ErrorHandler;
 use crate::error_manager::ErrorManager;
+use crate::j2cl_suppress_warnings_guard::J2clSuppressWarningsGuard;
 use crate::js_error::JSError;
-use crate::node_traversal::{Callback, NodeTraversal};
+use crate::node_traversal::{Callback, NodeTraversal, is_plain_token};
 use crate::node_util::NodeUtil;
 use crate::scope::Scope;
 use crate::source_file::declarations;
+use crate::strict_warnings_guard::StrictWarningsGuard;
 use crate::thread_safe_delegating_error_manager::ThreadSafeDelegatingErrorManager;
 use crate::typed_scope_creator::extern_checks::{self, ConstantInit};
 use crate::var::Var;
+use crate::warnings_guard::WarningsGuard;
 use closure_jstype::prelude::*;
 use closure_rhino::fast_hash::LookupMap;
 use closure_rhino::js_string::JsString;
 use closure_rhino::jsdoc_info::{JSDocInfo, Visibility};
-use closure_rhino::node::{Ast, NodeId, SnapshotUse};
+use closure_rhino::node::{Ast, NodeId, SnapshotUse, TokenSet};
 use closure_rhino::static_source_file::StaticSourceFile;
 use closure_rhino::token::Token;
 use closure_rhino::{check_argument, check_state};
@@ -380,7 +385,81 @@ pub struct CheckAccessControls {
     /// Rust-only: the last bundled script, and the entries of `const_property_inits` after it,
     /// while `extern_checks` watches the pass.
     watched_externs: Option<(NodeId, Vec<(ConstantInit, JsString)>)>,
+    /// Rust-only (performance divergence): dense per-`VarId` cache for `check_non_constructor_name`
+    /// (`0` = uncached, `1` = not deprecated & `Visibility::INHERITED`, `2` = needs full check).
+    var_info_cache: Vec<u8>,
+    /// Rust-only (performance divergence): upper-bound flags computed from the active
+    /// `WarningsGuard` indicating whether deprecation warnings or warning-only property visibility
+    /// checks can ever be emitted (the 4 `ERROR` diagnostics always run unconditionally).
+    deprecation_warnings_enabled: bool,
+    prop_visibility_warnings_enabled: bool,
 }
+
+/// Rust-only (performance divergence): plain tokens skipped by `CheckAccessControls::passes_over`
+/// when `fast_active` and `parent != Token::CLASS` — none can be a constructor identifier,
+/// property access/definition, function/class, or access-control scope root.
+static ACCESS_CONTROLS_PASS_OVER_TOKENS: TokenSet = TokenSet::of(&[
+    Token::NUMBER,
+    Token::STRINGLIT,
+    Token::BIGINT,
+    Token::TRUE,
+    Token::FALSE,
+    Token::NULL,
+    Token::VOID,
+    Token::TYPEOF,
+    Token::NOT,
+    Token::BITNOT,
+    Token::POS,
+    Token::NEG,
+    Token::INC,
+    Token::DEC,
+    Token::EQ,
+    Token::NE,
+    Token::SHEQ,
+    Token::SHNE,
+    Token::LT,
+    Token::LE,
+    Token::GT,
+    Token::GE,
+    Token::IN,
+    Token::INSTANCEOF,
+    Token::ADD,
+    Token::SUB,
+    Token::MUL,
+    Token::DIV,
+    Token::MOD,
+    Token::EXPONENT,
+    Token::BITOR,
+    Token::BITXOR,
+    Token::BITAND,
+    Token::LSH,
+    Token::RSH,
+    Token::URSH,
+    Token::DELPROP,
+    Token::TEMPLATELIT,
+    Token::TEMPLATELIT_STRING,
+    Token::REGEXP,
+    Token::ARRAYLIT,
+    Token::OBJECTLIT,
+    Token::EXPR_RESULT,
+    Token::IF,
+    Token::WHILE,
+    Token::DO,
+    Token::RETURN,
+    Token::BREAK,
+    Token::CONTINUE,
+    Token::EMPTY,
+    Token::VAR,
+    Token::LET,
+    Token::CONST,
+    Token::PARAM_LIST,
+    Token::SWITCH_BODY,
+    Token::CASE,
+    Token::DEFAULT_CASE,
+    Token::TRY,
+    Token::THROW,
+    Token::CLASS_MEMBERS,
+]);
 
 /// The registry and the arena it reads, split-borrowed from the compiler.
 fn types(compiler: &mut AbstractCompiler) -> (&mut JSTypeRegistry, &Ast) {
@@ -412,7 +491,48 @@ impl CheckAccessControls {
             hoist_scope_deprecated_cache: None,
             recorded_externs: Vec::new(),
             watched_externs: None,
+            var_info_cache: Vec::new(),
+            deprecation_warnings_enabled: true,
+            prop_visibility_warnings_enabled: true,
         }
+    }
+
+    /// Rust-only (performance divergence): computes conservative upper-bound booleans for
+    /// `(deprecation_warnings_enabled, prop_visibility_warnings_enabled)` from the compiler's
+    /// `WarningsGuard`. Always returns `(true, true)` if any unknown/path-enabling guard is
+    /// installed or `fast_active` is false. The 4 `CheckLevel::ERROR` diagnostics always run.
+    fn compute_warning_flags(compiler: &AbstractCompiler, fast_active: bool) -> (bool, bool) {
+        if !fast_active {
+            return (true, true);
+        }
+        let guard = compiler.get_options().get_warnings_guard();
+        let all_safe = guard.get_guards().iter().all(|g| {
+            let a = g.as_any();
+            a.is::<DiagnosticGroupWarningsGuard>()
+                || a.is::<StrictWarningsGuard>()
+                || a.is::<J2clSuppressWarningsGuard>()
+                || a.is::<DiagnosticGroupPathSuppressingWarningsGuard>()
+        });
+        if !all_safe {
+            return (true, true);
+        }
+        let can_report = |dt: &'static DiagnosticType| -> bool {
+            let dummy = JSError::make_without_location(dt, &[]);
+            guard.level(&dummy).unwrap_or(dt.level).is_on()
+        };
+        let deprecation = can_report(&DEPRECATED_NAME)
+            || can_report(&DEPRECATED_NAME_REASON)
+            || can_report(&DEPRECATED_PROP)
+            || can_report(&DEPRECATED_PROP_REASON)
+            || can_report(&DEPRECATED_CLASS)
+            || can_report(&DEPRECATED_CLASS_REASON);
+        let prop_vis = can_report(&BAD_PRIVATE_PROPERTY_ACCESS)
+            || can_report(&BAD_PROTECTED_PROPERTY_ACCESS)
+            || can_report(&PRIVATE_OVERRIDE)
+            || can_report(&VISIBILITY_MISMATCH)
+            || can_report(&BAD_PACKAGE_PROPERTY_ACCESS)
+            || can_report(&BAD_PROPERTY_OVERRIDE_IN_FILE_WITH_FILEOVERVIEW_VISIBILITY);
+        (deprecation, prop_vis)
     }
 
     /// Rust-only (performance divergence): notes the constant properties of the bundled externs.
@@ -447,6 +567,7 @@ impl CheckAccessControls {
         self.safe_global_names.clear();
         self.cached_extern_global_scope = None;
         self.hoist_scope_deprecated_cache = None;
+        self.var_info_cache.clear();
     }
 
     /// Rust-only (performance divergence): `AccessControlUtils::finish_prototype_walk` memoized
@@ -1172,43 +1293,103 @@ impl CheckAccessControls {
 
     /// Rust-only (performance divergence): fused `check_name_deprecation` + `check_name_visibility`
     /// for `Token::NAME` with `IdentifierBehaviour::NON_CONSTRUCTOR`, performing one `get_scope()`,
-    /// one `scope.get_var()`, and one borrowed JSDoc check instead of two.
+    /// one zero-clone `scope.get_var_of_node()`, and a dense per-`VarId` cache for clean variables.
     fn check_non_constructor_name(&mut self, t: &mut NodeTraversal<'_>, node: NodeId) {
         let scope = t.get_scope();
-        let name = node.get_string(t);
         let compiler = t.get_compiler();
-        let Some(var) = scope.get_var(compiler, &name) else {
+        let Some(var) = scope.get_var_of_node(compiler, node) else {
             return;
         };
-        let doc_node = var
-            .get_node(compiler)
-            .and_then(|dn| NodeUtil::get_best_jsdoc_info_node(compiler, dn));
-        let (is_deprecated, raw_visibility) =
-            match doc_node.and_then(|dn| dn.get_jsdoc_info_ref(compiler)) {
-                Some(doc) => (doc.is_deprecated(), doc.get_visibility()),
-                None => (false, Visibility::INHERITED),
-            };
-        if is_deprecated && self.should_emit_deprecation_warning(t, node) {
-            let compiler = t.get_compiler();
-            let doc = doc_node.unwrap().get_jsdoc_info_ref(compiler).unwrap();
-            if let Some(reason) = doc.get_deprecation_reason() {
-                compiler.report(JSError::make(
-                    compiler,
-                    node,
-                    &DEPRECATED_NAME_REASON,
-                    &[&js_str(&name), &js_str(&reason)],
-                ));
-            } else {
-                compiler.report(JSError::make(
-                    compiler,
-                    node,
-                    &DEPRECATED_NAME,
-                    &[&js_str(&name)],
-                ));
+        let var_idx = var.index();
+        let cached = self.var_info_cache.get(var_idx).copied().unwrap_or(0);
+        if cached == 1 {
+            if !self.has_non_inherited_file_visibility {
+                return;
             }
-        }
-        if raw_visibility == Visibility::INHERITED && !self.has_non_inherited_file_visibility {
-            return;
+        } else if cached == 0 {
+            let doc_node = var
+                .get_node(compiler)
+                .and_then(|dn| NodeUtil::get_best_jsdoc_info_node(compiler, dn));
+            let (is_deprecated, raw_visibility) =
+                match doc_node.and_then(|dn| dn.get_jsdoc_info_ref(compiler)) {
+                    Some(doc) => (doc.is_deprecated(), doc.get_visibility()),
+                    None => (false, Visibility::INHERITED),
+                };
+            let is_clean = !is_deprecated && raw_visibility == Visibility::INHERITED;
+            if var_idx >= self.var_info_cache.len() {
+                self.var_info_cache.resize(var_idx + 1, 0);
+            }
+            self.var_info_cache[var_idx] = if is_clean { 1 } else { 2 };
+            if is_clean {
+                if !self.has_non_inherited_file_visibility {
+                    return;
+                }
+            } else {
+                if is_deprecated
+                    && self.deprecation_warnings_enabled
+                    && self.should_emit_deprecation_warning(t, node)
+                {
+                    let name = node.get_string(t);
+                    let compiler = t.get_compiler();
+                    let doc = doc_node.unwrap().get_jsdoc_info_ref(compiler).unwrap();
+                    if let Some(reason) = doc.get_deprecation_reason() {
+                        compiler.report(JSError::make(
+                            compiler,
+                            node,
+                            &DEPRECATED_NAME_REASON,
+                            &[&js_str(&name), &js_str(&reason)],
+                        ));
+                    } else {
+                        compiler.report(JSError::make(
+                            compiler,
+                            node,
+                            &DEPRECATED_NAME,
+                            &[&js_str(&name)],
+                        ));
+                    }
+                }
+                if raw_visibility == Visibility::INHERITED
+                    && !self.has_non_inherited_file_visibility
+                {
+                    return;
+                }
+            }
+        } else {
+            // cached == 2: deprecated or explicit visibility on declaration
+            let doc_node = var
+                .get_node(compiler)
+                .and_then(|dn| NodeUtil::get_best_jsdoc_info_node(compiler, dn));
+            let (is_deprecated, raw_visibility) =
+                match doc_node.and_then(|dn| dn.get_jsdoc_info_ref(compiler)) {
+                    Some(doc) => (doc.is_deprecated(), doc.get_visibility()),
+                    None => (false, Visibility::INHERITED),
+                };
+            if is_deprecated
+                && self.deprecation_warnings_enabled
+                && self.should_emit_deprecation_warning(t, node)
+            {
+                let name = node.get_string(t);
+                let compiler = t.get_compiler();
+                let doc = doc_node.unwrap().get_jsdoc_info_ref(compiler).unwrap();
+                if let Some(reason) = doc.get_deprecation_reason() {
+                    compiler.report(JSError::make(
+                        compiler,
+                        node,
+                        &DEPRECATED_NAME_REASON,
+                        &[&js_str(&name), &js_str(&reason)],
+                    ));
+                } else {
+                    compiler.report(JSError::make(
+                        compiler,
+                        node,
+                        &DEPRECATED_NAME,
+                        &[&js_str(&name)],
+                    ));
+                }
+            }
+            if raw_visibility == Visibility::INHERITED && !self.has_non_inherited_file_visibility {
+                return;
+            }
         }
         let compiler = t.get_compiler();
         let v = AccessControlUtils::get_effective_name_visibility(
@@ -1219,6 +1400,7 @@ impl CheckAccessControls {
         );
         match v {
             Visibility::PACKAGE if !Self::is_package_access_allowed(compiler, var, node) => {
+                let name = node.get_string(compiler);
                 let file = var
                     .get_source_file(compiler)
                     .expect("NullPointerException")
@@ -1232,6 +1414,7 @@ impl CheckAccessControls {
                 ));
             }
             Visibility::PRIVATE if !Self::is_private_access_allowed(compiler, var, node) => {
+                let name = node.get_string(compiler);
                 let file = var
                     .get_source_file(compiler)
                     .expect("NullPointerException")
@@ -2473,6 +2656,9 @@ impl CompilerPass for CheckAccessControls {
         if *FAST_ACCESS_CONTROLS_MODE == FastAccessControlsMode::Verify {
             let orig_error_manager = compiler.get_error_manager_handle();
             compiler.set_error_manager(Box::new(BlackHoleErrorManager::new()));
+            let (dep_on, vis_on) = Self::compute_warning_flags(compiler, true);
+            self.deprecation_warnings_enabled = dep_on;
+            self.prop_visibility_warnings_enabled = vis_on;
             self.reset_traversal_state(true);
             self.const_property_inits.enable_verify_log();
             NodeTraversal::traverse(compiler, externs, self);
@@ -2487,6 +2673,8 @@ impl CompilerPass for CheckAccessControls {
                 real: Arc::clone(&orig_error_manager),
                 captured: Arc::clone(&full_captured),
             }));
+            self.deprecation_warnings_enabled = true;
+            self.prop_visibility_warnings_enabled = true;
             self.reset_traversal_state(false);
             self.const_property_inits.enable_verify_log();
             NodeTraversal::traverse(compiler, externs, self);
@@ -2512,6 +2700,9 @@ impl CompilerPass for CheckAccessControls {
         }
 
         let fast_active = *FAST_ACCESS_CONTROLS_MODE != FastAccessControlsMode::Off;
+        let (dep_on, vis_on) = Self::compute_warning_flags(compiler, fast_active);
+        self.deprecation_warnings_enabled = dep_on;
+        self.prop_visibility_warnings_enabled = vis_on;
         self.reset_traversal_state(fast_active);
         if compiler.typed_externs.checked_state.is_some() {
             self.const_property_inits.enable_verify_log();
@@ -2587,6 +2778,17 @@ impl Callback for CheckAccessControls {
             return false;
         }
         self.should_traverse(t, script, parent)
+    }
+
+    /// Rust-only (performance divergence): skip plain structural/literal/operator tokens that
+    /// have neither `shouldTraverse` scope-entry work nor `visit` access-control checks.
+    #[inline(always)]
+    fn passes_over(&self, token: Token, parent: Token) -> bool {
+        self.fast_active
+            && self.watched_externs.is_none()
+            && parent != Token::CLASS
+            && ACCESS_CONTROLS_PASS_OVER_TOKENS.contains(token)
+            && is_plain_token(token)
     }
 
     // port: CheckAccessControls#shouldTraverse
@@ -2770,8 +2972,15 @@ impl Callback for CheckAccessControls {
             } else {
                 None
             };
-            self.check_deprecation(node, prop_ref.as_ref(), identifier_behaviour, traversal);
-            self.check_visibility(traversal, node, prop_ref.as_ref(), identifier_behaviour);
+            if self.deprecation_warnings_enabled {
+                self.check_deprecation(node, prop_ref.as_ref(), identifier_behaviour, traversal);
+            }
+            if self.prop_visibility_warnings_enabled
+                || token == Token::NAME
+                || identifier_behaviour == IdentifierBehaviour::ES6_CLASS_INVOCATION
+            {
+                self.check_visibility(traversal, node, prop_ref.as_ref(), identifier_behaviour);
+            }
             if prop_ref.is_some() {
                 self.check_constant_property(
                     traversal.get_compiler(),

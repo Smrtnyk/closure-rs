@@ -2180,10 +2180,13 @@ impl JSType for TypeId {
         let name = name.into();
         let property_type =
             self.find_property_type_without_considering_template_types(reg, ast, name)?;
-        let map = self.get_template_type_map(reg);
-        if map.is_empty() || !property_type.has_any_template_types(reg, ast) {
+        // Rust-only (performance divergence): check emptiness by reference before cloning `Arc`.
+        if template_type_map_ref(self, reg).is_empty()
+            || !property_type.has_any_template_types(reg, ast)
+        {
             return Some(property_type);
         }
+        let map = self.get_template_type_map(reg);
         let mut replacer =
             crate::template_type_replacer::TemplateTypeReplacer::for_partial_replacement(map);
         Some(property_type.visit(reg, ast, &mut replacer))
@@ -3009,7 +3012,7 @@ impl JSType for TypeId {
 // port: JSType#getTemplateTypeMap
 /// Rust-only: `getTemplateTypeMap` by reference, for reads that need no copy of the map (no
 /// reference-count traffic).
-pub(crate) fn template_type_map_ref(t: TypeId, reg: &JSTypeRegistry) -> &TemplateTypeMap {
+pub fn template_type_map_ref(t: TypeId, reg: &JSTypeRegistry) -> &TemplateTypeMap {
     use crate::proxy_object_type::ProxyObjectType;
     let mut t = t;
     loop {

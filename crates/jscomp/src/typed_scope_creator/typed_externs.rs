@@ -1428,6 +1428,7 @@ fn write_creator(
         provided_names_from_call: _,
         stage,
         omit_empty_extern_stub_scopes: _,
+        last_script_input: _,
     } = creator;
     w.label(|| "creator".into());
     w.u(memoized.len() as u64);
@@ -1484,10 +1485,13 @@ fn write_builder(
         current_scope,
         current_hoist_scope,
         has_source_name,
+        script_has_source_name: _,
         input_id,
         cached_input: _,
         deferred_actions,
+        deferred_live_count,
         deferred_statements,
+        deferred_statement_indices: _,
         bundled_declarations: _,
         typed_externs: _,
     } = builder;
@@ -1501,8 +1505,8 @@ fn write_builder(
     w.u(current_hoist_scope.0.get() as u64);
     w.b(*has_source_name);
     env.write_input_id(w, input_id.as_ref());
-    w.u(deferred_actions.len() as u64);
-    for (key, action) in deferred_actions {
+    w.u(*deferred_live_count as u64);
+    for (key, action) in deferred_actions.iter().flatten() {
         env.write_node(w, *key)?;
         match action {
             DeferredAction::DefineObjectLiteral(n) => {
@@ -1536,10 +1540,14 @@ fn read_builder(r: &mut Reader<'_>, env: &mut Env<'_>, builder: &mut AbstractSco
     builder.input_id = env.read_input_id(r);
     let len = r.u() as usize;
     let mut actions = Vec::with_capacity(len);
-    for _ in 0..len {
+    let mut statement_indices: closure_rhino::fast_hash::LookupMap<NodeId, Vec<usize>> =
+        closure_rhino::fast_hash::LookupMap::default();
+    for idx in 0..len {
         let key = env.read_node(r);
         let action = if r.u() == 0 {
-            DeferredAction::DefineObjectLiteral(env.read_node(r))
+            let act = DeferredAction::DefineObjectLiteral(env.read_node(r));
+            statement_indices.entry(key).or_default().push(idx);
+            act
         } else {
             let n = env.read_node(r);
             let is_extern = r.b();
@@ -1549,8 +1557,9 @@ fn read_builder(r: &mut Reader<'_>, env: &mut Env<'_>, builder: &mut AbstractSco
                 owner_name: r.js(),
             }
         };
-        actions.push((key, action));
+        actions.push(Some((key, action)));
     }
+    builder.deferred_live_count = actions.len();
     builder.deferred_actions = actions;
     let len = r.u() as usize;
     let mut statements = IndexSet::with_capacity_and_hasher(len, Default::default());
@@ -1558,6 +1567,7 @@ fn read_builder(r: &mut Reader<'_>, env: &mut Env<'_>, builder: &mut AbstractSco
         statements.insert(env.read_node(r));
     }
     builder.deferred_statements = statements;
+    builder.deferred_statement_indices = statement_indices;
     builder.bundled_declarations = None;
 }
 
@@ -1861,7 +1871,7 @@ fn watch_resolution(
     if resolution_mode(compiler) == Mode::Off && compiler.typed_externs.capture.is_none() {
         return;
     }
-    builder.typed_externs.deferred = builder.deferred_actions.len();
+    builder.typed_externs.deferred = builder.deferred_live_count;
     compiler
         .get_type_registry()
         .resolution_watch_start(synthetic.entries.properties());
@@ -2481,6 +2491,7 @@ fn verify_creator(
         provided_names_from_call: _,
         stage,
         omit_empty_extern_stub_scopes: _,
+        last_script_input: _,
     } = creator;
     if !v.check_u(memoized.len() as u64) {
         return false;
@@ -2515,10 +2526,13 @@ fn verify_builder(
         current_scope,
         current_hoist_scope,
         has_source_name,
+        script_has_source_name: _,
         input_id,
         cached_input: _,
         deferred_actions,
+        deferred_live_count,
         deferred_statements,
+        deferred_statement_indices: _,
         bundled_declarations: _,
         typed_externs: _,
     } = builder;
@@ -2532,11 +2546,11 @@ fn verify_builder(
         || !v.check_u(current_hoist_scope.0.get() as u64)
         || !v.check_b(*has_source_name)
         || !env.check_input_id(v, input_id.as_ref())
-        || !v.check_u(deferred_actions.len() as u64)
+        || !v.check_u(*deferred_live_count as u64)
     {
         return false;
     }
-    for (key, action) in deferred_actions {
+    for (key, action) in deferred_actions.iter().flatten() {
         if !env.check_node(v, *key) {
             return false;
         }

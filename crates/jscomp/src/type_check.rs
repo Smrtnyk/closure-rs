@@ -39,7 +39,7 @@ use crate::{
     js_error::JSError,
     js_iterables::JsIterables,
     module_import_resolver::ModuleImportResolver,
-    node_traversal::{Callback, NodeTraversal},
+    node_traversal::{Callback, NodeTraversal, is_plain_token},
     node_util::NodeUtil,
     promises::Promises,
     reverse_abstract_interpreter::ReverseAbstractInterpreter,
@@ -77,7 +77,7 @@ use closure_rhino::{
     js_type_expression::JSTypeExpression,
     jscomp_base::tri::Tri,
     jsdoc_info::JSDocInfo,
-    node::{Ast, NodeId, SnapshotUse},
+    node::{Ast, NodeId, SnapshotUse, TokenSet},
     qualified_name::QualifiedName,
     token::Token,
 };
@@ -1161,6 +1161,10 @@ impl TypeCheck {
         n: NodeId,
         parent: Option<NodeId>,
     ) -> bool {
+        let token = n.get_token(t);
+        if !self.debug_logging_enabled && token != Token::SCRIPT && token != Token::FUNCTION {
+            return true;
+        }
         // Start logging types if we're in debug mode and this node was annotated.
         if self.debug_logging_enabled {
             self.debug_type_logger
@@ -1169,7 +1173,7 @@ impl TypeCheck {
                 .maybe_start_logging_at(t.get_compiler(), n);
         }
 
-        if n.is_script(t) {
+        if token == Token::SCRIPT {
             if self.recorded_externs.last() == Some(&n) {
                 self.recorded_externs.pop();
                 return false;
@@ -1896,6 +1900,9 @@ impl TypeCheck {
     /// straightforward.
     // port: TypeCheck#visit
     fn visit_impl(&mut self, t: &mut NodeTraversal<'_>, n: NodeId, parent: Option<NodeId>) {
+        let token = n.get_token(t);
+        let existing_ty = n.get_jstype(t);
+
         let child_type: TypeId;
         let left_type: TypeId;
         let right_type: TypeId;
@@ -1907,7 +1914,6 @@ impl TypeCheck {
         // Rust-only (performance divergence): inline the dense `well_formed_templatized_types`
         // hit check and retain `existing_ty` so already-typed leaf tokens skip redundant
         // `ensure_typed*` / `get_typed_scope` / `get_jstype` lookups.
-        let existing_ty = n.get_jstype(t);
         if let Some(ty) = existing_ty
             && !self
                 .well_formed_templatized_types
@@ -1922,7 +1928,7 @@ impl TypeCheck {
             );
         }
 
-        match n.get_token(t) {
+        match token {
             Token::CAST => {
                 let compiler = t.get_compiler();
                 let expr = n.get_first_child(compiler).unwrap();
@@ -1947,7 +1953,7 @@ impl TypeCheck {
                     expr.set_jstype(compiler, Some(cast_type));
                 }
             }
-            Token::NAME => typeable = self.visit_name(t, n, parent),
+            Token::NAME => typeable = self.visit_name(t, n, parent, existing_ty),
             Token::COMMA => {
                 if existing_ty.is_none() {
                     let compiler = t.get_compiler();
@@ -1993,7 +1999,7 @@ impl TypeCheck {
                 }
             }
             Token::GETPROP => {
-                self.visit_get_prop(t, n);
+                self.visit_get_prop(t, n, existing_ty);
                 let parent = parent.unwrap();
                 typeable = !(parent.is_assign(t) && parent.get_first_child(t) == Some(n));
             }
@@ -2589,7 +2595,9 @@ impl TypeCheck {
                     .unwrap()
                     .maybe_log_type_of_node(t.get_compiler(), n);
             }
-            self.do_percent_typed_accounting(t.get_compiler(), n);
+            let compiler = t.get_compiler();
+            let ty = existing_ty.or_else(|| n.get_jstype(compiler));
+            self.do_percent_typed_accounting_with_type(compiler, n, ty);
         }
 
         if t.get_compiler()
@@ -2726,15 +2734,24 @@ impl TypeCheck {
 
     /// Counts the given node in the typed statistics.
     // port: TypeCheck#doPercentTypedAccounting
-    fn do_percent_typed_accounting(&mut self, compiler: &mut AbstractCompiler, n: NodeId) {
-        let type_ = n.get_jstype(compiler);
+    #[inline]
+    fn do_percent_typed_accounting_with_type(
+        &mut self,
+        compiler: &mut AbstractCompiler,
+        n: NodeId,
+        type_: Option<TypeId>,
+    ) {
         match type_ {
             None => self.null_count += 1,
             Some(type_) => {
-                let is_unknown = self.is_cached_unknown(type_) || {
-                    let (reg, ast) = compiler.get_type_registry_and_ast();
-                    type_.is_unknown_type(reg, ast)
-                };
+                let is_unknown = self.is_cached_unknown(type_)
+                    || (self.cached_number_type != Some(type_)
+                        && self.cached_string_type != Some(type_)
+                        && self.cached_boolean_type != Some(type_)
+                        && {
+                            let (reg, ast) = compiler.get_type_registry_and_ast();
+                            type_.is_unknown_type(reg, ast)
+                        });
                 if is_unknown {
                     if self.report_unknown_types
                         && !n.get_parent(compiler).unwrap().is_expr_result(compiler)
@@ -2953,94 +2970,105 @@ impl TypeCheck {
         if lvalue.is_get_prop(t) {
             let object = lvalue.get_first_child(t).unwrap();
             let object_js_type = self.get_js_type(t.get_compiler(), object);
-            let pname = lvalue.get_string(t);
+            let object_is_proto_getprop =
+                object.is_get_prop(t) && object.get_string_ref(t) == "prototype";
 
             // the first name in this getprop refers to an interface
             // we perform checks in addition to the ones below
-            if object.is_get_prop(t) {
+            if object_is_proto_getprop {
                 let compiler = t.get_compiler();
                 let object_first = object.get_first_child(compiler).unwrap();
                 let js_type = self.get_js_type(compiler, object_first);
-                if js_type.is_interface(compiler.get_type_registry())
-                    && object.get_string_ref(compiler) == "prototype"
-                {
+                if js_type.is_interface(compiler.get_type_registry()) {
                     self.visit_interface_property_assignment(compiler, object, lvalue);
                 }
             }
 
             self.check_enum_alias(t, info, right_type, node_to_warn);
-            self.check_prop_creation(t.get_compiler(), lvalue);
 
             let compiler = t.get_compiler();
-            // Prototype assignments are special, because they actually affect
-            // the definition of a class. These are mostly validated
-            // during TypedScopeCreator, and we only look for the "dumb" cases here.
-            // object.prototype = ...;
-            if pname == "prototype" {
-                self.validator.expect_can_assign_to_prototype(
-                    compiler,
-                    object_js_type,
-                    node_to_warn,
-                    right_type,
-                );
-                return;
-            }
+            let is_proto_prop = lvalue.get_string_ref(compiler) == "prototype";
+            if !self.is_cached_unknown(object_js_type) || object_is_proto_getprop || is_proto_prop {
+                self.check_prop_creation(compiler, lvalue);
 
-            // The generic checks for 'object.property' when 'object' is known,
-            // and 'property' is declared on it.
-            // object.property = ...;
-            let object_cast_type = {
-                let (reg, ast) = compiler.get_type_registry_and_ast();
-                object_js_type
-                    .restrict_by_not_null_or_undefined(reg, ast)
-                    .to_maybe_object_type(reg)
-            };
-            let expected_property_type = self.get_property_type_if_declared(
-                compiler,
-                object_cast_type,
-                StringKey::new(pname.clone()).into(),
-            );
-
-            self.check_property_inheritance_on_assignment(
-                compiler,
-                node_to_warn,
-                object,
-                StringKey::new(pname.clone()).into(),
-                info,
-                expected_property_type,
-            );
-
-            // If we successfully found a non-unknown declared type, validate the assignment and
-            // don't do any further checks.
-            let is_unknown = self.is_cached_unknown(expected_property_type) || {
-                let (reg, ast) = compiler.get_type_registry_and_ast();
-                expected_property_type.is_unknown_type(reg, ast)
-            };
-            if !is_unknown {
-                // Rust-only (performance divergence): if the assignment is already valid on the
-                // fast path (no diagnostics or side effects), skip walking the prototype chain for
-                // `@implicitCast`.
-                let fast_ok = {
-                    let (reg, ast) = compiler.get_type_registry_and_ast();
-                    TypeValidator::can_assign_to_property_fast(
-                        reg,
-                        ast,
-                        right_type,
-                        expected_property_type,
-                    )
-                };
-                if !fast_ok && !Self::property_is_implicit_cast(compiler, object_cast_type, &pname)
-                {
-                    self.validator.expect_can_assign_to_property_of_js(
+                // Prototype assignments are special, because they actually affect
+                // the definition of a class. These are mostly validated
+                // during TypedScopeCreator, and we only look for the "dumb" cases here.
+                // object.prototype = ...;
+                if is_proto_prop {
+                    self.validator.expect_can_assign_to_prototype(
                         compiler,
+                        object_js_type,
                         node_to_warn,
                         right_type,
-                        expected_property_type,
+                    );
+                    return;
+                }
+
+                // The generic checks for 'object.property' when 'object' is known,
+                // and 'property' is declared on it.
+                // object.property = ...;
+                let pname = lvalue.get_string(compiler);
+                let object_cast_type = {
+                    let (reg, ast) = compiler.get_type_registry_and_ast();
+                    object_js_type
+                        .restrict_by_not_null_or_undefined(reg, ast)
+                        .to_maybe_object_type(reg)
+                };
+                let expected_property_type = self.get_property_type_if_declared(
+                    compiler,
+                    object_cast_type,
+                    StringKey::new(pname.clone()).into(),
+                );
+
+                if object_is_proto_getprop
+                    || object_js_type
+                        .to_maybe_function_type(compiler.get_type_registry())
+                        .is_some()
+                {
+                    self.check_property_inheritance_on_assignment(
+                        compiler,
+                        node_to_warn,
                         object,
-                        &pname,
+                        StringKey::new(pname.clone()).into(),
+                        info,
+                        expected_property_type,
                     );
                 }
-                return;
+
+                // If we successfully found a non-unknown declared type, validate the assignment and
+                // don't do any further checks.
+                let is_unknown = self.is_cached_unknown(expected_property_type) || {
+                    let (reg, ast) = compiler.get_type_registry_and_ast();
+                    expected_property_type.is_unknown_type(reg, ast)
+                };
+                if !is_unknown {
+                    // Rust-only (performance divergence): if the assignment is already valid on the
+                    // fast path (no diagnostics or side effects), skip walking the prototype chain for
+                    // `@implicitCast`.
+                    let fast_ok = {
+                        let (reg, ast) = compiler.get_type_registry_and_ast();
+                        TypeValidator::can_assign_to_property_fast(
+                            reg,
+                            ast,
+                            right_type,
+                            expected_property_type,
+                        )
+                    };
+                    if !fast_ok
+                        && !Self::property_is_implicit_cast(compiler, object_cast_type, &pname)
+                    {
+                        self.validator.expect_can_assign_to_property_of_js(
+                            compiler,
+                            node_to_warn,
+                            right_type,
+                            expected_property_type,
+                            object,
+                            &pname,
+                        );
+                    }
+                    return;
+                }
             }
         } else if lvalue.is_get_elem(t)
             && lvalue
@@ -4122,10 +4150,18 @@ impl TypeCheck {
     /// name lookups as well as error reporting. `n`: The node being visited. Returns whether the
     /// node is typeable or not.
     // port: TypeCheck#visitName
-    fn visit_name(&mut self, t: &mut NodeTraversal<'_>, n: NodeId, parent: Option<NodeId>) -> bool {
+    fn visit_name(
+        &mut self,
+        t: &mut NodeTraversal<'_>,
+        n: NodeId,
+        parent: Option<NodeId>,
+        existing_ty: Option<TypeId>,
+    ) -> bool {
+        let parent = parent.expect("NullPointerException");
+        let parent_node_type = parent.get_token(t);
         // Skip empty function expression names. They don't need a type.
         let is_function_name =
-            n.get_parent(t).unwrap().is_function(t) && n.is_first_child_of(t, parent);
+            parent_node_type == Token::FUNCTION && parent.get_first_child(t) == Some(n);
         if is_function_name && n.get_string_ref(t).is_empty() {
             return false;
         }
@@ -4139,24 +4175,24 @@ impl TypeCheck {
         // node in an expression (which therefore needs to have a type
         // assigned for it) versus some other decorative node that we
         // can safely ignore.
-        let parent = parent.expect("NullPointerException");
-        let parent_node_type = parent.get_token(t);
         if is_function_name
-            || parent_node_type == Token::CATCH
-            || parent_node_type == Token::PARAM_LIST
-            || NodeUtil::is_name_declaration(t, Some(parent))
+            || matches!(
+                parent_node_type,
+                Token::CATCH | Token::PARAM_LIST | Token::VAR | Token::LET | Token::CONST
+            )
         {
             report_if_missing_type = false;
-        }
-
-        // Not need to type first key in for-in or for-of.
-        if NodeUtil::is_enhanced_for(t, parent) && parent.get_first_child(t) == Some(n) {
+        } else if matches!(
+            parent_node_type,
+            Token::FOR_IN | Token::FOR_OF | Token::FOR_AWAIT_OF
+        ) && parent.get_first_child(t) == Some(n)
+        {
+            // Not need to type first key in for-in or for-of.
             report_if_missing_type = false;
         }
 
-        let mut type_ = n.get_jstype(t);
-        if type_.is_none() {
-            type_ = Some(self.get_native_type(t.get_compiler(), UNKNOWN_TYPE));
+        if existing_ty.is_none() {
+            let mut type_ = Some(self.get_native_type(t.get_compiler(), UNKNOWN_TYPE));
             // TODO(b/149843534): crash instead of defaulting to '?' when the var is null.
             let scope = t.get_typed_scope();
             let compiler = t.get_compiler();
@@ -4165,8 +4201,8 @@ impl TypeCheck {
             if let Some(var) = var {
                 type_ = Some(check_not_null!(var.get_type(compiler)));
             }
+            self.ensure_typed_with_type(t.get_compiler(), n, type_);
         }
-        self.ensure_typed_with_type(t.get_compiler(), n, type_);
         report_if_missing_type
     }
 
@@ -4241,7 +4277,12 @@ impl TypeCheck {
     /// `t`: The node traversal object that supplies context, such as the scope chain to use in
     /// name lookups as well as error reporting. `n`: The node being visited.
     // port: TypeCheck#visitGetProp
-    fn visit_get_prop(&mut self, t: &mut NodeTraversal<'_>, n: NodeId) {
+    fn visit_get_prop(
+        &mut self,
+        t: &mut NodeTraversal<'_>,
+        n: NodeId,
+        existing_ty: Option<TypeId>,
+    ) {
         // obj.prop or obj.method()
         // Lots of types can appear on the left, a call to a void function can
         // never be on the left. getPropertyType will decide what is acceptable
@@ -4272,10 +4313,15 @@ impl TypeCheck {
             };
             if ok {
                 let compiler = t.get_compiler();
-                let prop_type = self.get_js_type(compiler, n);
+                let prop_type = existing_ty.unwrap_or_else(|| self.get_js_type(compiler, n));
                 let (is_abstract_non_ctor, prop_equals_unknown) =
                     if self.cached_unknown_type == Some(prop_type) {
                         (false, true)
+                    } else if self.cached_number_type == Some(prop_type)
+                        || self.cached_string_type == Some(prop_type)
+                        || self.cached_boolean_type == Some(prop_type)
+                    {
+                        (false, false)
                     } else {
                         let prop_flags = self.get_type_check_flags(compiler, prop_type);
                         let is_abs = (prop_flags & TC_FLAG_IS_ABSTRACT_NON_CTOR) != 0;
@@ -4325,7 +4371,9 @@ impl TypeCheck {
                 }
             }
         }
-        self.ensure_typed(t.get_compiler(), n);
+        if existing_ty.is_none() {
+            self.ensure_typed(t.get_compiler(), n);
+        }
     }
 
     /// Visits a OPTCHAIN_GETPROP node.
@@ -4521,13 +4569,28 @@ impl TypeCheck {
             prop_type.is_unknown_type(reg, ast) && prop_type.equals(reg, ast, unknown)
         };
         if prop_type_is_unknown {
-            let prop_name = prop_node.get_string(compiler);
+            let missing_props_any = self.report_missing_properties
+                && (self.inexistent_props_enabled
+                    || self.strict_missing_props_enabled
+                    || self.possible_missing_props_enabled);
             let object_type = {
                 let (reg, ast) = compiler.get_type_registry_and_ast();
                 child_type = child_type.autobox(reg, ast);
                 closure_jstype::object_type::cast(reg, Some(child_type))
             };
             if let Some(object_type) = object_type {
+                let is_enum_type = {
+                    let reg = compiler.get_type_registry();
+                    object_type.to_maybe_enum_type(reg) == Some(object_type)
+                };
+                // Rust-only (performance divergence): when all missing-property diagnostics are
+                // disabled and the receiver is not an enum (which reports INEXISTENT_ENUM_ELEMENT),
+                // `check_property_access_helper` returns immediately without side effects, so skip
+                // cloning `prop_name` and walking the prototype chain in `has_property`.
+                if !missing_props_any && !is_enum_type {
+                    return;
+                }
+                let prop_name = prop_node.get_string(compiler);
                 // We special-case object types so that checks on enums can be
                 // much stricter, and so that we can use hasProperty (which is much
                 // faster in most cases).
@@ -4541,10 +4604,6 @@ impl TypeCheck {
                             && object_type.equals(reg, ast, unknown))
                 };
                 if missing {
-                    let is_enum_type = {
-                        let reg = compiler.get_type_registry();
-                        object_type.to_maybe_enum_type(reg) == Some(object_type)
-                    };
                     if is_enum_type {
                         Self::report(
                             compiler,
@@ -4562,7 +4621,7 @@ impl TypeCheck {
                         );
                     }
                 }
-            } else {
+            } else if missing_props_any {
                 self.check_property_access_helper(compiler, child_type, prop_node, obj_node, false);
             }
         } else if self.strict_missing_props_enabled
@@ -5499,10 +5558,24 @@ impl TypeCheck {
         let compiler = t.get_compiler();
         let child = n.get_first_child(compiler).unwrap();
         let child_js_type = self.get_js_type(compiler, child);
-        let (child_type, can_be_called) = {
+        if self.is_cached_unknown(child_js_type) {
+            self.ensure_typed(compiler, n);
+            return;
+        }
+        let (child_type, can_be_called, is_fn) = {
             let (reg, ast) = compiler.get_type_registry_and_ast();
-            let child_type = child_js_type.restrict_by_not_null_or_undefined(reg, ast);
-            (child_type, child_type.can_be_called(reg, ast))
+            // Rust-only (performance divergence): concrete `FunctionType` is already non-null
+            // and callable, avoiding `restrict_by_not_null_or_undefined` + `can_be_called`.
+            if child_js_type.get_type_class(reg)
+                == closure_jstype::js_type_class::JSTypeClass::FUNCTION
+            {
+                (child_js_type, true, true)
+            } else {
+                let child_type = child_js_type.restrict_by_not_null_or_undefined(reg, ast);
+                let callable = child_type.can_be_called(reg, ast);
+                let is_fn = callable && child_type.is_function_type(reg);
+                (child_type, callable, is_fn)
+            }
         };
 
         if !can_be_called {
@@ -5514,7 +5587,7 @@ impl TypeCheck {
 
         // A couple of types can be called as if they were functions.
         // If it is a function type, then validate parameters.
-        if child_type.is_function_type(compiler.get_type_registry()) {
+        if is_fn {
             let function_type = child_type
                 .to_maybe_function_type(compiler.get_type_registry())
                 .unwrap();
@@ -7026,7 +7099,40 @@ impl CompilerPass for TypeCheck {
     }
 }
 
+/// Rust-only (performance divergence): plain structural tokens that never hold a `JSType`,
+/// never receive `@type`/`@return`/`@typedef`/`@param` JSDoc from `IRFactory`, and perform no
+/// work in `TypeCheck::should_traverse` or `TypeCheck::visit`.
+static TYPE_CHECK_PASS_OVER_TOKENS: TokenSet = TokenSet::of(&[
+    Token::PARAM_LIST,
+    Token::LABEL_NAME,
+    Token::SWITCH_BODY,
+    Token::DEFAULT_CASE,
+    Token::BREAK,
+    Token::CONTINUE,
+    Token::DEBUGGER,
+    Token::TEMPLATELIT_SUB,
+    Token::ITER_REST,
+    Token::OBJECT_REST,
+    Token::DESTRUCTURING_LHS,
+    Token::IMPORT_SPEC,
+    Token::IMPORT_SPECS,
+    Token::IMPORT_STAR,
+    Token::EXPORT_SPEC,
+    Token::EXPORT_SPECS,
+]);
+
 impl Callback for TypeCheck {
+    #[inline(always)]
+    fn passes_over(&self, token: Token, parent: Token) -> bool {
+        TYPE_CHECK_PASS_OVER_TOKENS.contains(token)
+            && !self.debug_logging_enabled
+            && !matches!(
+                parent,
+                Token::FUNCTION | Token::FOR_OF | Token::FOR_AWAIT_OF
+            )
+            && is_plain_token(token)
+    }
+
     // port: TypeCheck#shouldTraverse
     fn should_traverse(
         &mut self,

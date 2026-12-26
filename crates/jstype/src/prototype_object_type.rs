@@ -539,10 +539,7 @@ pub fn match_constraint(t: TypeId, reg: &mut JSTypeRegistry, ast: &Ast, constrai
     if constraint.is_record_type(reg) {
         t.match_record_type_constraint(reg, ast, constraint);
     } else if constraint.is_union_type(reg) {
-        for alt in crate::union_type::get_alternates(constraint, reg, ast)
-            .iter()
-            .copied()
-        {
+        for &alt in crate::union_type::get_alternates_inline(constraint, reg, ast).iter() {
             if alt.is_record_type(reg) {
                 t.match_record_type_constraint(reg, ast, alt);
             }

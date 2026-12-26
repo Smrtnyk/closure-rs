@@ -47,7 +47,7 @@ use crate::{
     proxy_object_type::ProxyObjectType,
     template_type_map::TemplateTypeMap,
 };
-use closure_rhino::fast_hash::IndexMap;
+use closure_rhino::fast_hash::LookupMap;
 use closure_rhino::{check_state, js_string::JsString, node::Ast};
 
 const POTENTIALLY_CYCLIC_RECURSION_DEPTH: usize = 20;
@@ -58,7 +58,8 @@ pub enum EqMethod {
 }
 pub struct EqualityChecker {
     eq_method: Option<EqMethod>,
-    eq_cache: Option<Box<IndexMap<CacheKey, MatchStatus>>>,
+    // Rust-only (performance divergence): `LookupMap` instead of `IndexMap` (lookup-only cache).
+    eq_cache: Option<Box<LookupMap<CacheKey, MatchStatus>>>,
     recursion_depth: usize,
     has_run: bool,
 }

@@ -477,7 +477,7 @@ impl JSTypeReconserializer {
             serialization_mode,
             unknown_record: -1,
             top_function_record: -1,
-            type_to_record_cache: Vec::new(),
+            type_to_record_cache: vec![-1; registry.type_count()],
             seen_type_records: IndexMap::with_capacity_and_hasher(records, Default::default()),
             disambiguate_edges: SupertypeEdges {
                 subtypes: Vec::with_capacity(records),
@@ -1277,21 +1277,18 @@ impl JSTypeReconserializer {
             Vec::with_capacity(self.seen_type_records.len().saturating_sub(axiomatic_len));
         let mut own_properties: Vec<DirectOwnProperties> = Vec::with_capacity(specs.capacity());
         let mut ref_scratch = ReconcileScratch::default();
-        let mut i = 0;
+        // Rust-only (performance divergence): `seed_caches_with_axiomatic_types` inserts all
+        // axiomatic colors at indices `0..axiomatic_len`, so start directly at `axiomatic_len`
+        // instead of probing `AXIOMATIC_COLORS` on every record.
+        let mut i = axiomatic_len;
         while i < self.seen_type_records.len() {
             let (color_id, pointer, is_union) = {
                 let seen = &self.seen_type_records[i];
                 (seen.color_id, seen.pointer, seen.union_members.is_some())
             };
             i += 1;
-            if standard_colors::AXIOMATIC_COLORS.contains_key(&color_id) {
-                check_state!(
-                    TypePointers::is_axiomatic(pointer),
-                    "Missing .type for SeenTypeRecord %s",
-                    format!("{:?}", self.record(pointer))
-                );
-                continue;
-            }
+            debug_assert!(!standard_colors::AXIOMATIC_COLORS.contains_key(&color_id));
+            let _ = color_id;
             let spec = if is_union {
                 let mut members: Vec<i32> = self
                     .record(pointer)

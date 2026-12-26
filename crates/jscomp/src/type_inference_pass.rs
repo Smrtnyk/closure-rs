@@ -183,6 +183,9 @@ impl TypeInferencePass {
             TypeInference::infer_extern_stub_parameter_nodes_only(compiler, stub);
         }
 
+        let mut acyclic_scratch = self
+            .use_linear_flow
+            .then(|| crate::type_inference::AcyclicInferenceScratch::new(compiler, inference_root));
         // port: TypeInferencePass.SecondScopeBuildingCallback#enterScope
         // Rust-only (performance divergence): type resolution leaves the scope roots and AST
         // structure in place. Run the CFGs in their observed preorder after types are frozen.
@@ -190,7 +193,9 @@ impl TypeInferencePass {
             compiler,
             inference_root,
             cfg_scopes,
-            |compiler, node, scope| self.infer_scope(compiler, node, scope),
+            |compiler, node, scope| {
+                self.infer_scope(compiler, node, scope, acyclic_scratch.as_mut());
+            },
         );
 
         // Normalize TypedVars to have the '?' type instead of null after inference is complete.
@@ -237,9 +242,18 @@ impl TypeInferencePass {
     }
 
     // port: TypeInferencePass#inferScope
-    fn infer_scope(&self, compiler: &mut AbstractCompiler, n: NodeId, scope: TypedScope) {
+    fn infer_scope(
+        &self,
+        compiler: &mut AbstractCompiler,
+        n: NodeId,
+        scope: TypedScope,
+        mut acyclic_scratch: Option<&mut crate::type_inference::AcyclicInferenceScratch>,
+    ) {
         let mut scope_creator = self.scope_creator.borrow_mut();
-        if self.use_linear_flow && n == scope.get_root_node(compiler) {
+        if self.use_linear_flow
+            && n == scope.get_root_node(compiler)
+            && let Some(scratch) = acyclic_scratch.as_deref_mut()
+        {
             match acyclic_inference_mode() {
                 AcyclicInferenceMode::On => {
                     if let Some(body) = TypeInference::classify_acyclic_function(compiler, n) {
@@ -250,6 +264,7 @@ impl TypeInferencePass {
                             &mut scope_creator,
                             &self.assertion_function_lookup,
                             body,
+                            scratch,
                         );
                         return;
                     }
@@ -330,6 +345,7 @@ impl TypeInferencePass {
                             &mut scope_creator,
                             &self.assertion_function_lookup,
                             body,
+                            scratch,
                         );
                         let fast_types: Vec<Option<TypeId>> = before_types
                             .iter()
@@ -437,22 +453,22 @@ impl TypeInferencePass {
                                         .zip(fast_types.iter().zip(ref_types.iter()))
                                         .enumerate()
                                     {
-                                        if !types_eq(compiler, jft, jrt) {
-                                            let (reg, ast) = compiler.get_type_registry_and_ast();
-                                            let jfs = jft
-                                                .map(|t| t.to_string(reg, ast))
-                                                .unwrap_or_else(|| "None".into());
-                                            let jrs = jrt
-                                                .map(|t| t.to_string(reg, ast))
-                                                .unwrap_or_else(|| "None".into());
-                                            use std::fmt::Write as _;
-                                            let _ = writeln!(
-                                                details,
-                                                "  [{j}] {:?} ({}): fast={jfs}, ref={jrs}",
-                                                jn.get_token(ast),
-                                                jn.to_string_with_options(ast, false, false, false),
-                                            );
-                                        }
+                                        let eq = types_eq(compiler, jft, jrt);
+                                        let (reg, ast) = compiler.get_type_registry_and_ast();
+                                        let jfs = jft
+                                            .map(|t| t.to_string(reg, ast))
+                                            .unwrap_or_else(|| "None".into());
+                                        let jrs = jrt
+                                            .map(|t| t.to_string(reg, ast))
+                                            .unwrap_or_else(|| "None".into());
+                                        use std::fmt::Write as _;
+                                        let mark = if eq { "  " } else { "! " };
+                                        let _ = writeln!(
+                                            details,
+                                            "{mark}[{j}] {:?} ({}): fast={jfs}, ref={jrs}",
+                                            jn.get_token(ast),
+                                            jn.to_string_with_options(ast, false, false, false),
+                                        );
                                     }
                                     let (_, ast) = compiler.get_type_registry_and_ast();
                                     panic!(
@@ -493,27 +509,40 @@ impl TypeInferencePass {
             }
         }
         let mut externs = None;
-        let (cfg, linear_scripts) =
-            if self.use_linear_flow && n.is_root(compiler) && n.get_parent(compiler).is_none() {
-                // Rust-only (performance divergence): see `extern_inference`.
-                externs = extern_inference::begin(compiler, scope);
-                let restored = externs
-                    .as_ref()
-                    .map_or(&[][..], ExternInference::restored_scripts);
-                let (cfg, scripts) =
-                    ControlFlowAnalysis::global_inference_cfg(compiler, n, restored);
-                (cfg, Some(scripts))
-            } else {
-                (Self::compute_cfg(compiler, n), None)
-            };
-        let mut type_inference = TypeInference::new(
-            compiler,
-            cfg,
-            Arc::clone(&self.reverse_interpreter),
-            scope,
-            &mut scope_creator,
-            &self.assertion_function_lookup,
-        );
+        let is_global = n.is_root(compiler) && n.get_parent(compiler).is_none();
+        let (cfg, linear_scripts) = if self.use_linear_flow && is_global {
+            // Rust-only (performance divergence): see `extern_inference`.
+            externs = extern_inference::begin(compiler, scope);
+            let restored = externs
+                .as_ref()
+                .map_or(&[][..], ExternInference::restored_scripts);
+            let (cfg, scripts) = ControlFlowAnalysis::global_inference_cfg(compiler, n, restored);
+            (cfg, Some(scripts))
+        } else {
+            (Self::compute_cfg(compiler, n), None)
+        };
+        let used_scratch = !is_global && acyclic_scratch.is_some();
+        let mut type_inference = if !is_global && let Some(scratch) = acyclic_scratch.as_deref_mut()
+        {
+            TypeInference::new_with_scratch(
+                compiler,
+                cfg,
+                Arc::clone(&self.reverse_interpreter),
+                scope,
+                &mut scope_creator,
+                &self.assertion_function_lookup,
+                scratch,
+            )
+        } else {
+            TypeInference::new(
+                compiler,
+                cfg,
+                Arc::clone(&self.reverse_interpreter),
+                scope,
+                &mut scope_creator,
+                &self.assertion_function_lookup,
+            )
+        };
         type_inference.linear_scripts = linear_scripts;
         type_inference.externs = externs;
         type_inference.analyze_indexed(compiler);
@@ -537,6 +566,9 @@ impl TypeInferencePass {
                     .entry(token)
                     .or_insert(0) += 1;
             }
+        }
+        if used_scratch && let Some(scratch) = acyclic_scratch {
+            type_inference.return_to_scratch(scratch);
         }
     }
 

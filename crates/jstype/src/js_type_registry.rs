@@ -885,54 +885,73 @@ impl JSTypeRegistry {
         }
         let is_ref = type_.to_maybe_object_type(self).is_some() && type_.has_reference_name(self);
         let hash = type_.hash_code(self);
-        // Rust-only (performance divergence): scan the indexed slice without cloning the whole
-        // `Vec` on every registration; only fall back to indexed `&mut self` `equals` checks on
-        // hash collisions with a distinct `TypeId`.
-        let mut present = false;
-        let mut first_collision = None;
-        let len = {
-            let values = if is_ref {
-                self.each_ref_type_indexed_by_property.get(&property_name)
+        self.register_property_on_resolved_type(ast, property_name, type_, is_ref, hash);
+    }
+
+    /// Rust-only (performance divergence): single-lookup `IndexMap::entry` insertion on the
+    /// common no-hash-collision path instead of hashing `property_name` twice (`.get` + `.entry`).
+    fn register_property_on_resolved_type(
+        &mut self,
+        ast: &Ast,
+        property_name: JsString,
+        type_: TypeId,
+        is_ref: bool,
+        hash: i32,
+    ) {
+        let (start, len) = {
+            let map = if is_ref {
+                &mut self.each_ref_type_indexed_by_property
             } else {
-                self.non_ref_types_indexed_by_property.get(&property_name)
+                &mut self.non_ref_types_indexed_by_property
             };
-            if let Some(values) = values {
-                for (i, &(stored_hash, t)) in values.iter().enumerate() {
-                    if stored_hash == hash {
-                        if t == type_ {
-                            present = true;
-                            break;
-                        }
-                        if first_collision.is_none() {
-                            first_collision = Some(i);
+            match map.entry(property_name.clone()) {
+                indexmap::map::Entry::Vacant(slot) => {
+                    slot.insert(RegisteredTypes::from_entries(1, || (hash, type_)));
+                    self.property_registration_epoch += 1;
+                    return;
+                }
+                indexmap::map::Entry::Occupied(mut slot) => {
+                    let values = slot.get_mut();
+                    let mut first_collision = None;
+                    for (i, &(stored_hash, t)) in values.iter().enumerate() {
+                        if stored_hash == hash {
+                            if t == type_ {
+                                return;
+                            }
+                            if first_collision.is_none() {
+                                first_collision = Some(i);
+                            }
                         }
                     }
+                    if let Some(start) = first_collision {
+                        (start, values.len())
+                    } else {
+                        values.push((hash, type_));
+                        self.property_registration_epoch += 1;
+                        return;
+                    }
                 }
-                values.len()
-            } else {
-                0
             }
         };
-        if !present && let Some(start) = first_collision {
-            for i in start..len {
-                let entry = if is_ref {
-                    self.each_ref_type_indexed_by_property
-                        .get(&property_name)
-                        .and_then(|v| v.get(i))
-                        .copied()
-                } else {
-                    self.non_ref_types_indexed_by_property
-                        .get(&property_name)
-                        .and_then(|v| v.get(i))
-                        .copied()
-                };
-                if let Some((stored_hash, t)) = entry
-                    && stored_hash == hash
-                    && (t == type_ || type_.equals(self, ast, t))
-                {
-                    present = true;
-                    break;
-                }
+        let mut present = false;
+        for i in start..len {
+            let entry = if is_ref {
+                self.each_ref_type_indexed_by_property
+                    .get(&property_name)
+                    .and_then(|v| v.get(i))
+                    .copied()
+            } else {
+                self.non_ref_types_indexed_by_property
+                    .get(&property_name)
+                    .and_then(|v| v.get(i))
+                    .copied()
+            };
+            if let Some((stored_hash, t)) = entry
+                && stored_hash == hash
+                && (t == type_ || type_.equals(self, ast, t))
+            {
+                present = true;
+                break;
             }
         }
         if !present {
@@ -949,6 +968,54 @@ impl JSTypeRegistry {
                     .push((hash, type_));
             }
         }
+    }
+
+    /// Rust-only (performance divergence): pre-reserves property storage and caches per-owner
+    /// registration metadata across batch `extern_inference::apply` insertions.
+    pub fn reserve_properties(&mut self, additional: usize) {
+        self.properties.reserve(additional);
+    }
+
+    /// Rust-only (performance divergence): `define_declared_property` caching the resolved
+    /// registration target `(owner -> (target, is_ref, hash))` across consecutive properties on
+    /// the same non-union owner type.
+    pub fn define_declared_property_cached(
+        &mut self,
+        ast: &Ast,
+        owner: TypeId,
+        name: JsString,
+        type_: TypeId,
+        node: Option<NodeId>,
+        cache: &mut Option<(TypeId, TypeId, bool, i32)>,
+    ) -> bool {
+        let result = owner.define_property(
+            self,
+            ast,
+            crate::property::PropertyKey::String(name.clone()),
+            type_,
+            false,
+            node,
+        );
+        if let Some(&(cached_owner, target, is_ref, hash)) = cache.as_ref()
+            && cached_owner == owner
+        {
+            self.register_property_on_resolved_type(ast, name, target, is_ref, hash);
+            return result;
+        }
+        if owner.to_maybe_union_type(self).is_some() {
+            self.register_property_on_type(ast, name, owner);
+            return result;
+        }
+        let target = if self.is_object_literal_that_can_be_skipped(ast, owner) {
+            self.get_sentinel_object_literal(ast)
+        } else {
+            owner
+        };
+        let is_ref = target.to_maybe_object_type(self).is_some() && target.has_reference_name(self);
+        let hash = target.hash_code(self);
+        *cache = Some((owner, target, is_ref, hash));
+        self.register_property_on_resolved_type(ast, name, target, is_ref, hash);
+        result
     }
     // port: JSTypeRegistry#canPropertyBeDefined
     pub fn can_property_be_defined(

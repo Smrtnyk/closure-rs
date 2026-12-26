@@ -353,6 +353,21 @@ pub struct TypedScopeCreator {
     /// `FirstOrderFunctionAnalyzer` entries for unchanged bundled extern plain function stubs;
     /// `TypeInferencePass` types their parameter AST nodes directly after type resolution.
     omit_empty_extern_stub_scopes: bool,
+
+    /// Rust-only (performance divergence): single-entry cache from `SCRIPT` node to its resolved
+    /// `ScopeInputContext` so consecutive scopes in the same script avoid `IndexMap` lookups.
+    last_script_input: Option<(NodeId, ScopeInputContext)>,
+}
+
+/// Rust-only (performance divergence): cached script-level input metadata inherited by child
+/// `AbstractScopeBuilder`s to avoid re-walking AST parents to `SCRIPT` and re-looking up
+/// `CompilerInput` for every nested block/function/class scope.
+#[derive(Clone, Default)]
+struct ScopeInputContext {
+    input_id: Option<Arc<InputId>>,
+    cached_input: Option<CompilerInput>,
+    has_source_name: bool,
+    script_has_source_name: bool,
 }
 
 impl TypedScopeCreator {
@@ -409,6 +424,7 @@ impl TypedScopeCreator {
             provided_names_from_call: LookupMap::default(),
             stage: Stage::BUILDING,
             omit_empty_extern_stub_scopes: false,
+            last_script_input: None,
         };
 
         // Reset state to empty collections.
@@ -494,6 +510,18 @@ impl TypedScopeCreator {
         root: NodeId,
         parent: Option<TypedScope>,
     ) -> TypedScope {
+        self.create_scope_with_hint(compiler, root, parent, None)
+    }
+
+    /// Rust-only (performance divergence): `create_scope` accepting inherited `(ScopeInputContext,
+    /// hoist_scope)` from a parent `AbstractScopeBuilder` in the same script.
+    fn create_scope_with_hint(
+        &mut self,
+        compiler: &mut AbstractCompiler,
+        root: NodeId,
+        parent: Option<TypedScope>,
+        hint: Option<(ScopeInputContext, TypedScope)>,
+    ) -> TypedScope {
         // checkArgument(parent == null || parent instanceof TypedScope): the Rust parameter is
         // already a TypedScope.
         let typed_parent = parent;
@@ -503,7 +531,7 @@ impl TypedScopeCreator {
             check_state!(typed_parent == scope.get_parent(compiler));
             scope
         } else {
-            let scope = self.create_scope_internal(compiler, root, typed_parent);
+            let scope = self.create_scope_internal(compiler, root, typed_parent, hint);
             self.memoized.insert(root, scope);
             scope
         }
@@ -515,6 +543,7 @@ impl TypedScopeCreator {
         compiler: &mut AbstractCompiler,
         root: NodeId,
         typed_parent: Option<TypedScope>,
+        hint: Option<(ScopeInputContext, TypedScope)>,
     ) -> TypedScope {
         check_state!(
             self.stage == Stage::BUILDING,
@@ -629,7 +658,7 @@ impl TypedScopeCreator {
                 compiler_input.set_typed_scope(Some(new_scope));
             }
         }
-        self.build_scope(compiler, scope_builder, new_scope);
+        self.build_scope(compiler, scope_builder, new_scope, hint);
         if module.is_some() && module.as_ref().unwrap().metadata().is_es6_module() {
             // Declare an implicit variable representing the namespace of this module, then add a
             // property for each exported name to that variable's type.
@@ -967,6 +996,7 @@ impl TypedScopeCreator {
         self.unresolved_nodes = Vec::new();
         self.undeclared_names_for_closure = LookupSet::default();
         self.provided_names_from_call = LookupMap::default();
+        self.last_script_input = None;
     }
 
     // port: TypedScopeCreator#getNativeType
@@ -991,6 +1021,67 @@ enum ScopeBuilderKind {
 }
 
 impl TypedScopeCreator {
+    /// Rust-only (performance divergence): resolves `ScopeInputContext` for `root`, hitting a
+    /// single-entry `SCRIPT` cache so consecutive scopes in the same script skip `IndexMap`
+    /// lookups and `NodeUtil::get_source_file_ref` walks.
+    fn resolve_input_context(
+        &mut self,
+        compiler: &AbstractCompiler,
+        root: NodeId,
+    ) -> ScopeInputContext {
+        let mut cur = Some(root);
+        let mut script = None;
+        while let Some(node) = cur {
+            if node.is_script(compiler) {
+                script = Some(node);
+                break;
+            }
+            cur = node.get_parent(compiler);
+        }
+        if let Some(script_node) = script {
+            if let Some((cached_script, cached_ctx)) = &self.last_script_input
+                && *cached_script == script_node
+            {
+                let mut ctx = cached_ctx.clone();
+                if !ctx.script_has_source_name && ctx.input_id.is_some() {
+                    ctx.has_source_name =
+                        NodeUtil::get_source_file_ref(compiler, Some(root)).is_some();
+                }
+                return ctx;
+            }
+            let input_id = script_node.get_input_id(compiler);
+            let cached_input = input_id
+                .as_deref()
+                .and_then(|id| compiler.get_input(id).cloned());
+            let script_has_source_name =
+                NodeUtil::get_source_file_ref(compiler, Some(script_node)).is_some();
+            let ctx = ScopeInputContext {
+                input_id,
+                cached_input,
+                has_source_name: script_has_source_name,
+                script_has_source_name,
+            };
+            self.last_script_input = Some((script_node, ctx.clone()));
+            let mut out = ctx;
+            if !out.script_has_source_name && out.input_id.is_some() {
+                out.has_source_name = NodeUtil::get_source_file_ref(compiler, Some(root)).is_some();
+            }
+            return out;
+        }
+        let input_id = NodeUtil::get_input_id(compiler, root);
+        let cached_input = input_id
+            .as_deref()
+            .and_then(|id| compiler.get_input(id).cloned());
+        let has_source_name =
+            input_id.is_some() && NodeUtil::get_source_file_ref(compiler, Some(root)).is_some();
+        ScopeInputContext {
+            input_id,
+            cached_input,
+            has_source_name,
+            script_has_source_name: false,
+        }
+    }
+
     // Rust-only: `new XScopeBuilder(newScope).build()` in createScopeInternal.
     // port: TypedScopeCreator.NormalScopeBuilder#NormalScopeBuilder
     // port: TypedScopeCreator.FunctionScopeBuilder#FunctionScopeBuilder
@@ -1000,8 +1091,9 @@ impl TypedScopeCreator {
         compiler: &mut AbstractCompiler,
         kind: ScopeBuilderKind,
         scope: TypedScope,
+        hint: Option<(ScopeInputContext, TypedScope)>,
     ) {
-        AbstractScopeBuilder::new(self, compiler, kind, scope).build(compiler);
+        AbstractScopeBuilder::new(self, compiler, kind, scope, hint).build(compiler);
     }
 }
 
@@ -1037,6 +1129,10 @@ struct AbstractScopeBuilder<'a> {
     /// non-null in `assertDefinitionNode` and `defineVars`).
     has_source_name: bool,
 
+    /// Whether the enclosing `SCRIPT` already has a static source file (so every descendant has
+    /// `has_source_name == true` without re-walking parents).
+    script_has_source_name: bool,
+
     /// The InputId of the current node.
     input_id: Option<Arc<InputId>>,
 
@@ -1049,10 +1145,15 @@ struct AbstractScopeBuilder<'a> {
     /// the node that should be waited for before running.
     // Java: a LinkedHashMultimap; its entries in global insertion order (values() runs them in
     // that order), with the multimap operations in the `*_deferred_action*` helpers.
-    deferred_actions: Vec<(NodeId, DeferredAction)>,
+    // Rust-only (performance divergence): tombstoned slot Vec + `LookupMap<NodeId, Vec<usize>>`
+    // for statement keys makes `remove_all_deferred_actions` O(k) instead of O(N) per statement
+    // while preserving exact global insertion order on scope exit.
+    deferred_actions: Vec<Option<(NodeId, DeferredAction)>>,
+    deferred_live_count: usize,
     // ResolveStubDeclaration always waits for the scope root. Only statement actions need
     // a membership test in visit() for each descendant.
     deferred_statements: IndexSet<NodeId>,
+    deferred_statement_indices: LookupMap<NodeId, Vec<usize>>,
     bundled_declarations: Option<(NodeId, std::slice::Iter<'static, u8>)>,
     /// Rust-only (performance divergence): the restore of the bundled externs' typing
     /// (`typed_externs`).
@@ -1066,21 +1167,94 @@ impl<'a> AbstractScopeBuilder<'a> {
         compiler: &AbstractCompiler,
         kind: ScopeBuilderKind,
         scope: TypedScope,
+        hint: Option<(ScopeInputContext, TypedScope)>,
     ) -> Self {
+        let root = scope.get_root_node(compiler);
+        let (ctx, current_hoist_scope) = match hint {
+            Some((ctx, hoist)) => {
+                let hoist = if NodeUtil::is_hoist_scope_root(compiler, root) {
+                    scope
+                } else {
+                    hoist
+                };
+                (Some(ctx), hoist)
+            }
+            None => (
+                None,
+                scope
+                    .get_closest_hoist_scope(compiler)
+                    .expect("NullPointerException"),
+            ),
+        };
+        let (input_id, cached_input, has_source_name, script_has_source_name) = match ctx {
+            Some(ctx) => (
+                ctx.input_id,
+                ctx.cached_input,
+                ctx.has_source_name,
+                ctx.script_has_source_name,
+            ),
+            None => (None, None, false, false),
+        };
         Self {
             creator,
             kind,
             current_scope: scope,
-            current_hoist_scope: scope
-                .get_closest_hoist_scope(compiler)
-                .expect("NullPointerException"),
-            has_source_name: false,
-            input_id: None,
-            cached_input: None,
+            current_hoist_scope,
+            has_source_name,
+            script_has_source_name,
+            input_id,
+            cached_input,
             deferred_actions: Vec::new(),
+            deferred_live_count: 0,
             deferred_statements: IndexSet::default(),
+            deferred_statement_indices: LookupMap::default(),
             bundled_declarations: None,
             typed_externs: typed_externs::SegmentState::default(),
+        }
+    }
+
+    #[inline]
+    fn input_context(&self) -> ScopeInputContext {
+        ScopeInputContext {
+            input_id: self.input_id.clone(),
+            cached_input: self.cached_input.clone(),
+            has_source_name: self.has_source_name,
+            script_has_source_name: self.script_has_source_name,
+        }
+    }
+
+    fn ensure_input_context(&mut self, compiler: &AbstractCompiler, root: NodeId) {
+        if self.input_id.is_none() {
+            let ctx = self.creator.resolve_input_context(compiler, root);
+            self.input_id = ctx.input_id;
+            self.cached_input = ctx.cached_input;
+            self.has_source_name = ctx.has_source_name;
+            self.script_has_source_name = ctx.script_has_source_name;
+        } else if !self.script_has_source_name {
+            self.has_source_name = NodeUtil::get_source_file_ref(compiler, Some(root)).is_some();
+        }
+    }
+
+    fn flush_remaining_deferred_actions(&mut self, compiler: &mut AbstractCompiler) {
+        if self.deferred_live_count > 0 {
+            let actions: Vec<DeferredAction> = self
+                .deferred_actions
+                .iter()
+                .flatten()
+                .map(|(_, action)| action.clone())
+                .collect();
+            for action in actions {
+                self.run_deferred_action(compiler, action);
+            }
+        }
+    }
+
+    #[inline]
+    fn flush_deferred_for_node(&mut self, compiler: &mut AbstractCompiler, n: NodeId) {
+        if !self.deferred_statements.is_empty() && self.deferred_actions_contains_key(n) {
+            for action in self.remove_all_deferred_actions(n) {
+                self.run_deferred_action(compiler, action);
+            }
         }
     }
 
@@ -1101,24 +1275,67 @@ impl<'a> AbstractScopeBuilder<'a> {
         let root = self.current_scope.get_root_node(compiler);
         self.initialize_module_scope(compiler, root);
 
-        // Rust-only (performance divergence): plain function stubs (bare NAME parameters, empty
-        // body) have no inner declarations or literal types, so run `handle_function_inputs`
-        // directly without constructing a `NodeTraversal`.
-        if self.kind == ScopeBuilderKind::FunctionScopeBuilder
-            && declarations::is_plain_function_stub(compiler, root)
-            && compiler
-                .get_options_opt()
-                .is_some_and(|opts| opts.get_synthetic_block_start_marker().is_none())
-        {
-            self.input_id = NodeUtil::get_input_id(compiler, root);
-            check_not_null!(self.input_id.as_ref());
-            self.cached_input = self
-                .input_id
-                .as_deref()
-                .and_then(|id| compiler.get_input(id).cloned());
-            self.has_source_name = NodeUtil::get_source_file_ref(compiler, Some(root)).is_some();
-            self.handle_function_inputs(compiler);
-            return;
+        let no_synthetic_markers = compiler
+            .get_options_opt()
+            .is_some_and(|opts| opts.get_synthetic_block_start_marker().is_none());
+
+        // Rust-only (performance divergence): build `FunctionScopeBuilder` and non-global,
+        // non-module `BLOCK` `NormalScopeBuilder` scopes with a direct monomorphized walk instead
+        // of constructing a `NodeTraversal` (which builds parent-scope stacks, `catch_unwind`,
+        // virtual callback dispatch, and visits children of nested blocks just to reject them).
+        if no_synthetic_markers {
+            match self.kind {
+                ScopeBuilderKind::FunctionScopeBuilder => {
+                    self.ensure_input_context(compiler, root);
+                    check_not_null!(self.input_id.as_ref());
+                    self.handle_function_inputs(compiler);
+                    let fn_name = root.get_first_child(compiler).unwrap();
+                    let params = fn_name.get_next(compiler).unwrap();
+                    let body = params.get_next(compiler).unwrap();
+                    let mut p = params.get_first_child(compiler);
+                    let mut has_complex_param = false;
+                    while let Some(param) = p {
+                        if !param.is_name(compiler) || param.has_children(compiler) {
+                            has_complex_param = true;
+                            break;
+                        }
+                        p = param.get_next(compiler);
+                    }
+                    if has_complex_param {
+                        let mut p = params.get_first_child(compiler);
+                        while let Some(param) = p {
+                            let next = param.get_next(compiler);
+                            self.walk_function_direct(compiler, param, params);
+                            p = next;
+                        }
+                    }
+                    if !body.is_block(compiler) {
+                        self.walk_function_direct(compiler, body, root);
+                    }
+                    self.flush_remaining_deferred_actions(compiler);
+                    return;
+                }
+                ScopeBuilderKind::NormalScopeBuilder
+                    if !self.current_scope.is_global(compiler)
+                        && self.get_module(compiler).is_none()
+                        && root.is_block(compiler)
+                        && !root.is_synthetic_block(compiler) =>
+                {
+                    self.ensure_input_context(compiler, root);
+                    if self.input_id.is_some() {
+                        check_not_null!(self.input_id.as_ref());
+                    }
+                    let mut child = root.get_first_child(compiler);
+                    while let Some(c) = child {
+                        let next = c.get_next(compiler);
+                        self.walk_normal_direct(compiler, c, root);
+                        child = next;
+                    }
+                    self.flush_remaining_deferred_actions(compiler);
+                    return;
+                }
+                _ => {}
+            }
         }
 
         let current_scope = self.current_scope;
@@ -1130,6 +1347,487 @@ impl<'a> AbstractScopeBuilder<'a> {
             .traverse_at_scope(current_scope);
 
         self.finish_declaring_goog_module(compiler);
+    }
+
+    /// Rust-only (performance divergence): direct DFS for `FunctionScopeBuilder` inside
+    /// non-trivial `PARAM_LIST`s or expression-bodied arrow functions.
+    fn walk_function_direct(&mut self, compiler: &mut AbstractCompiler, n: NodeId, parent: NodeId) {
+        match n.get_token(compiler) {
+            Token::NULL => {
+                let ty = self
+                    .creator
+                    .get_native_type(compiler, JSTypeNative::NULL_TYPE);
+                n.set_jstype(compiler, Some(ty));
+                return;
+            }
+            Token::STRINGLIT | Token::TEMPLATELIT_STRING => {
+                let ty = self
+                    .creator
+                    .get_native_type(compiler, JSTypeNative::STRING_TYPE);
+                n.set_jstype(compiler, Some(ty));
+                return;
+            }
+            Token::NUMBER => {
+                let ty = self
+                    .creator
+                    .get_native_type(compiler, JSTypeNative::NUMBER_TYPE);
+                n.set_jstype(compiler, Some(ty));
+                return;
+            }
+            Token::BIGINT => {
+                let ty = self
+                    .creator
+                    .get_native_type(compiler, JSTypeNative::BIGINT_TYPE);
+                n.set_jstype(compiler, Some(ty));
+                return;
+            }
+            Token::TRUE | Token::FALSE => {
+                let ty = self
+                    .creator
+                    .get_native_type(compiler, JSTypeNative::BOOLEAN_TYPE);
+                n.set_jstype(compiler, Some(ty));
+                return;
+            }
+            Token::NAME | Token::THIS | Token::SUPER | Token::EMPTY => {
+                let mut child = n.get_first_child(compiler);
+                while let Some(c) = child {
+                    let next = c.get_next(compiler);
+                    self.walk_function_direct(compiler, c, n);
+                    child = next;
+                }
+                return;
+            }
+            Token::FUNCTION => {
+                if !self.script_has_source_name {
+                    check_not_null!(self.input_id.as_ref());
+                    self.has_source_name =
+                        NodeUtil::get_source_file_ref(compiler, Some(n)).is_some();
+                }
+                self.define_function_literal(compiler, n);
+                if parent.is_call(compiler)
+                    && let Some(body) = n.get_last_child(compiler)
+                    && NodeUtil::is_bundled_goog_module_scope_root(compiler, body)
+                {
+                    let current_scope = self.current_scope;
+                    let hint = (self.input_context(), self.current_hoist_scope);
+                    let function_scope = self.creator.create_scope_with_hint(
+                        compiler,
+                        n,
+                        Some(current_scope),
+                        Some(hint.clone()),
+                    );
+                    self.creator.create_scope_with_hint(
+                        compiler,
+                        body,
+                        Some(function_scope),
+                        Some((hint.0, function_scope)),
+                    );
+                }
+                self.flush_deferred_for_node(compiler, n);
+                return;
+            }
+            Token::CLASS => {
+                let class_name = n.get_first_child(compiler).unwrap();
+                let extends_clause = class_name.get_next(compiler).unwrap();
+                if !extends_clause.is_empty(compiler) {
+                    self.walk_function_direct(compiler, extends_clause, n);
+                }
+                self.define_class_literal(compiler, n);
+                self.flush_deferred_for_node(compiler, n);
+                return;
+            }
+            Token::VOID => {
+                let mut child = n.get_first_child(compiler);
+                while let Some(c) = child {
+                    let next = c.get_next(compiler);
+                    self.walk_function_direct(compiler, c, n);
+                    child = next;
+                }
+                let ty = self
+                    .creator
+                    .get_native_type(compiler, JSTypeNative::VOID_TYPE);
+                n.set_jstype(compiler, Some(ty));
+            }
+            Token::REGEXP => {
+                let mut child = n.get_first_child(compiler);
+                while let Some(c) = child {
+                    let next = c.get_next(compiler);
+                    self.walk_function_direct(compiler, c, n);
+                    child = next;
+                }
+                let ty = self
+                    .creator
+                    .get_native_type(compiler, JSTypeNative::REGEXP_TYPE);
+                n.set_jstype(compiler, Some(ty));
+            }
+            Token::ARRAYLIT => {
+                let mut child = n.get_first_child(compiler);
+                while let Some(c) = child {
+                    let next = c.get_next(compiler);
+                    self.walk_function_direct(compiler, c, n);
+                    child = next;
+                }
+                let ty = self
+                    .creator
+                    .get_native_type(compiler, JSTypeNative::ARRAY_TYPE);
+                n.set_jstype(compiler, Some(ty));
+            }
+            Token::OBJECTLIT => {
+                let mut child = n.get_first_child(compiler);
+                while let Some(c) = child {
+                    let next = c.get_next(compiler);
+                    self.walk_function_direct(compiler, c, n);
+                    child = next;
+                }
+                let info = n.get_jsdoc_info(compiler);
+                if info.is_some() && info.unwrap().has_lends_name() {
+                    let statement = NodeUtil::get_enclosing_statement(compiler, n)
+                        .expect("NullPointerException");
+                    self.put_deferred_action(statement, DeferredAction::DefineObjectLiteral(n));
+                } else {
+                    self.define_object_literal(compiler, n);
+                }
+            }
+            _ => {
+                let mut child = n.get_first_child(compiler);
+                while let Some(c) = child {
+                    let next = c.get_next(compiler);
+                    self.walk_function_direct(compiler, c, n);
+                    child = next;
+                }
+            }
+        }
+        self.flush_deferred_for_node(compiler, n);
+    }
+
+    /// Rust-only (performance divergence): direct monomorphized DFS for non-global, non-module
+    /// `NormalScopeBuilder` `BLOCK` scopes matching `NodeTraversal` + `AbstractScopeBuilder`
+    /// preorder/postorder semantics without constructing a `NodeTraversal` or visiting direct
+    /// children of nested scopes.
+    fn walk_normal_direct(&mut self, compiler: &mut AbstractCompiler, n: NodeId, parent: NodeId) {
+        let token = n.get_token(compiler);
+        match token {
+            Token::NULL => {
+                let ty = self
+                    .creator
+                    .get_native_type(compiler, JSTypeNative::NULL_TYPE);
+                n.set_jstype(compiler, Some(ty));
+                return;
+            }
+            Token::STRINGLIT | Token::TEMPLATELIT_STRING => {
+                let ty = self
+                    .creator
+                    .get_native_type(compiler, JSTypeNative::STRING_TYPE);
+                n.set_jstype(compiler, Some(ty));
+                return;
+            }
+            Token::NUMBER => {
+                let ty = self
+                    .creator
+                    .get_native_type(compiler, JSTypeNative::NUMBER_TYPE);
+                n.set_jstype(compiler, Some(ty));
+                return;
+            }
+            Token::BIGINT => {
+                let ty = self
+                    .creator
+                    .get_native_type(compiler, JSTypeNative::BIGINT_TYPE);
+                n.set_jstype(compiler, Some(ty));
+                return;
+            }
+            Token::TRUE | Token::FALSE => {
+                let ty = self
+                    .creator
+                    .get_native_type(compiler, JSTypeNative::BOOLEAN_TYPE);
+                n.set_jstype(compiler, Some(ty));
+                return;
+            }
+            Token::NAME | Token::THIS | Token::SUPER | Token::EMPTY | Token::DEBUGGER => {
+                let mut child = n.get_first_child(compiler);
+                while let Some(c) = child {
+                    let next = c.get_next(compiler);
+                    self.walk_normal_direct(compiler, c, n);
+                    child = next;
+                }
+                if token == Token::EMPTY || token == Token::DEBUGGER {
+                    self.flush_deferred_for_node(compiler, n);
+                }
+                return;
+            }
+            Token::FUNCTION => {
+                if !self.script_has_source_name {
+                    check_not_null!(self.input_id.as_ref());
+                    self.has_source_name =
+                        NodeUtil::get_source_file_ref(compiler, Some(n)).is_some();
+                }
+                self.define_function_literal(compiler, n);
+                if parent.is_call(compiler)
+                    && let Some(body) = n.get_last_child(compiler)
+                    && NodeUtil::is_bundled_goog_module_scope_root(compiler, body)
+                {
+                    let current_scope = self.current_scope;
+                    let hint = (self.input_context(), self.current_hoist_scope);
+                    let function_scope = self.creator.create_scope_with_hint(
+                        compiler,
+                        n,
+                        Some(current_scope),
+                        Some(hint.clone()),
+                    );
+                    self.creator.create_scope_with_hint(
+                        compiler,
+                        body,
+                        Some(function_scope),
+                        Some((hint.0, function_scope)),
+                    );
+                }
+                self.flush_deferred_for_node(compiler, n);
+                return;
+            }
+            Token::BLOCK => {
+                if NodeUtil::creates_block_scope(compiler, n) {
+                    let current_scope = self.current_scope;
+                    let hint = (self.input_context(), self.current_hoist_scope);
+                    self.creator.create_scope_with_hint(
+                        compiler,
+                        n,
+                        Some(current_scope),
+                        Some(hint),
+                    );
+                } else {
+                    let mut child = n.get_first_child(compiler);
+                    while let Some(c) = child {
+                        let next = c.get_next(compiler);
+                        self.walk_normal_direct(compiler, c, n);
+                        child = next;
+                    }
+                }
+                self.flush_deferred_for_node(compiler, n);
+                return;
+            }
+            Token::FOR
+            | Token::FOR_IN
+            | Token::FOR_OF
+            | Token::FOR_AWAIT_OF
+            | Token::SWITCH_BODY => {
+                let current_scope = self.current_scope;
+                let hint = (self.input_context(), self.current_hoist_scope);
+                self.creator
+                    .create_scope_with_hint(compiler, n, Some(current_scope), Some(hint));
+                self.flush_deferred_for_node(compiler, n);
+                return;
+            }
+            Token::CLASS => {
+                let class_name = n.get_first_child(compiler).unwrap();
+                let extends_clause = class_name.get_next(compiler).unwrap();
+                if !extends_clause.is_empty(compiler) {
+                    self.walk_normal_direct(compiler, extends_clause, n);
+                }
+                self.define_class_literal(compiler, n);
+                let current_scope = self.current_scope;
+                let hint = (self.input_context(), self.current_hoist_scope);
+                self.creator
+                    .create_scope_with_hint(compiler, n, Some(current_scope), Some(hint));
+                self.flush_deferred_for_node(compiler, n);
+                return;
+            }
+            Token::VOID => {
+                let mut child = n.get_first_child(compiler);
+                while let Some(c) = child {
+                    let next = c.get_next(compiler);
+                    self.walk_normal_direct(compiler, c, n);
+                    child = next;
+                }
+                let ty = self
+                    .creator
+                    .get_native_type(compiler, JSTypeNative::VOID_TYPE);
+                n.set_jstype(compiler, Some(ty));
+                return;
+            }
+            Token::REGEXP => {
+                let mut child = n.get_first_child(compiler);
+                while let Some(c) = child {
+                    let next = c.get_next(compiler);
+                    self.walk_normal_direct(compiler, c, n);
+                    child = next;
+                }
+                let ty = self
+                    .creator
+                    .get_native_type(compiler, JSTypeNative::REGEXP_TYPE);
+                n.set_jstype(compiler, Some(ty));
+                return;
+            }
+            Token::ARRAYLIT => {
+                let mut child = n.get_first_child(compiler);
+                while let Some(c) = child {
+                    let next = c.get_next(compiler);
+                    self.walk_normal_direct(compiler, c, n);
+                    child = next;
+                }
+                let ty = self
+                    .creator
+                    .get_native_type(compiler, JSTypeNative::ARRAY_TYPE);
+                n.set_jstype(compiler, Some(ty));
+                return;
+            }
+            Token::OBJECTLIT => {
+                let mut child = n.get_first_child(compiler);
+                while let Some(c) = child {
+                    let next = c.get_next(compiler);
+                    self.walk_normal_direct(compiler, c, n);
+                    child = next;
+                }
+                let info = n.get_jsdoc_info(compiler);
+                if info.is_some() && info.unwrap().has_lends_name() {
+                    let statement = NodeUtil::get_enclosing_statement(compiler, n)
+                        .expect("NullPointerException");
+                    self.put_deferred_action(statement, DeferredAction::DefineObjectLiteral(n));
+                } else {
+                    self.define_object_literal(compiler, n);
+                }
+                return;
+            }
+            Token::CALL => {
+                let mut child = n.get_first_child(compiler);
+                while let Some(c) = child {
+                    let next = c.get_next(compiler);
+                    self.walk_normal_direct(compiler, c, n);
+                    child = next;
+                }
+                self.check_for_class_defining_calls(compiler, n);
+                return;
+            }
+            Token::ASSIGN => {
+                let mut child = n.get_first_child(compiler);
+                while let Some(c) = child {
+                    let next = c.get_next(compiler);
+                    self.walk_normal_direct(compiler, c, n);
+                    child = next;
+                }
+                let first_child = n.get_first_child(compiler).expect("NullPointerException");
+                if first_child.is_get_prop(compiler) && first_child.is_qualified_name(compiler) {
+                    let info = n.get_jsdoc_info(compiler);
+                    let next = first_child.get_next(compiler);
+                    self.maybe_declare_qualified_name(compiler, info, first_child, n, next, 0);
+                } else if first_child.is_get_elem(compiler)
+                    && first_child
+                        .get_first_child(compiler)
+                        .expect("NullPointerException")
+                        .is_qualified_name(compiler)
+                {
+                    let info = n.get_jsdoc_info(compiler);
+                    let next = first_child.get_next(compiler);
+                    self.maybe_declare_get_elem(compiler, info, first_child, next);
+                } else if self
+                    .creator
+                    .undeclared_names_for_closure
+                    .contains(&first_child)
+                {
+                    self.define_assign_as_if_var_declaration(compiler, n);
+                }
+                return;
+            }
+            Token::GETPROP => {
+                let mut child = n.get_first_child(compiler);
+                while let Some(c) = child {
+                    let next = c.get_next(compiler);
+                    self.walk_normal_direct(compiler, c, n);
+                    child = next;
+                }
+                if parent.is_expr_result(compiler) && n.is_qualified_name(compiler) {
+                    let info = n.get_jsdoc_info(compiler);
+                    self.maybe_declare_qualified_name(compiler, info, n, parent, None, 0);
+                }
+                return;
+            }
+            Token::GETELEM => {
+                let mut child = n.get_first_child(compiler);
+                while let Some(c) = child {
+                    let next = c.get_next(compiler);
+                    self.walk_normal_direct(compiler, c, n);
+                    child = next;
+                }
+                if parent.is_expr_result(compiler)
+                    && n.get_first_child(compiler)
+                        .expect("NullPointerException")
+                        .is_qualified_name(compiler)
+                {
+                    let info = n.get_jsdoc_info(compiler);
+                    self.maybe_declare_get_elem(compiler, info, n, None);
+                }
+                return;
+            }
+            Token::VAR | Token::LET | Token::CONST => {
+                let mut child = n.get_first_child(compiler);
+                while let Some(c) = child {
+                    let next = c.get_next(compiler);
+                    self.walk_normal_direct(compiler, c, n);
+                    child = next;
+                }
+                self.define_vars(compiler, n);
+                self.flush_deferred_for_node(compiler, n);
+                return;
+            }
+            Token::CATCH => {
+                let mut child = n.get_first_child(compiler);
+                while let Some(c) = child {
+                    let next = c.get_next(compiler);
+                    self.walk_normal_direct(compiler, c, n);
+                    child = next;
+                }
+                self.define_catch(compiler, n);
+                self.flush_deferred_for_node(compiler, n);
+                return;
+            }
+            Token::EXPR_RESULT => {
+                let mut child = n.get_first_child(compiler);
+                while let Some(c) = child {
+                    let next = c.get_next(compiler);
+                    self.walk_normal_direct(compiler, c, n);
+                    child = next;
+                }
+                if !self.creator.provided_names_from_call.is_empty()
+                    && let Some(names) = self.creator.provided_names_from_call.get(&n).cloned()
+                {
+                    for name in names {
+                        self.declare_provided_ns(compiler, n, &name);
+                    }
+                }
+                self.flush_deferred_for_node(compiler, n);
+                return;
+            }
+            Token::EXPORT => {
+                let mut child = n.get_first_child(compiler);
+                while let Some(c) = child {
+                    let next = c.get_next(compiler);
+                    self.walk_normal_direct(compiler, c, n);
+                    child = next;
+                }
+                if n.get_boolean_prop(compiler, Prop::EXPORT_DEFAULT) {
+                    let only_child = n.get_only_child(compiler);
+                    let declared_type =
+                        self.get_declared_type(compiler, None, n, Some(only_child), None);
+                    let current_scope = self.current_scope;
+                    SlotDefiner::new()
+                        .in_scope(current_scope)
+                        .for_declaration_node(Some(n))
+                        .with_type(declared_type)
+                        .for_variable_name(Export::DEFAULT_EXPORT_NAME)
+                        .allow_later_type_inference(declared_type.is_none())
+                        .define_slot(self, compiler);
+                }
+                self.flush_deferred_for_node(compiler, n);
+                return;
+            }
+            _ => {
+                let mut child = n.get_first_child(compiler);
+                while let Some(c) = child {
+                    let next = c.get_next(compiler);
+                    self.walk_normal_direct(compiler, c, n);
+                    child = next;
+                }
+            }
+        }
+        self.flush_deferred_for_node(compiler, n);
     }
 
     /// Builds the beginning of a module-scope. This can be an ES module or a goog.module.
@@ -3044,11 +3742,17 @@ impl Callback for AbstractScopeBuilder<'_> {
         // Rust-only (performance divergence): the traversal selects an input on entering a
         // script or starting at a scope within it. Descendant callbacks share that input.
         if parent.is_none() || n.is_script(t) {
-            self.input_id = t.get_input_id();
-            self.cached_input = self
-                .input_id
-                .as_deref()
-                .and_then(|id| t.get_compiler().get_input(id).cloned());
+            if parent.is_none() && self.input_id.is_some() {
+                // Inherited from parent AbstractScopeBuilder in the same script.
+            } else {
+                self.input_id = t.get_input_id();
+                self.cached_input = self
+                    .input_id
+                    .as_deref()
+                    .and_then(|id| t.get_compiler().get_input(id).cloned());
+                self.script_has_source_name = n.is_script(t)
+                    && NodeUtil::get_source_file_ref(t.get_compiler(), Some(n)).is_some();
+            }
         }
 
         let compiler = t.get_compiler();
@@ -3057,7 +3761,11 @@ impl Callback for AbstractScopeBuilder<'_> {
             || (parent.is_none() && self.input_id.is_some())
         {
             check_not_null!(self.input_id.as_ref());
-            self.has_source_name = NodeUtil::get_source_file_ref(compiler, Some(n)).is_some();
+            if !self.script_has_source_name {
+                self.has_source_name = NodeUtil::get_source_file_ref(compiler, Some(n)).is_some();
+            } else {
+                self.has_source_name = true;
+            }
         }
         if parent.is_none() || self.in_current_scope(t) {
             self.visit_preorder(t, n, parent);
@@ -3083,7 +3791,8 @@ impl Callback for AbstractScopeBuilder<'_> {
                 // NAME and the intermediate GETPROPs of a bare name have no scope-building
                 // work. Run the ordinary declaration and statement actions in postorder.
                 let info = property.get_jsdoc_info(t);
-                self.maybe_declare_qualified_name(t, info, property, n, None, 0);
+                let compiler = t.get_compiler();
+                self.maybe_declare_qualified_name(compiler, info, property, n, None, 0);
                 self.visit(t, n, parent);
                 return false;
             }
@@ -3180,7 +3889,10 @@ impl Callback for AbstractScopeBuilder<'_> {
                     let property = statement.get_first_child(t).unwrap();
                     t.position_at_node(property);
                     let info = property.get_jsdoc_info(t);
-                    self.maybe_declare_qualified_name(t, info, property, statement, None, record);
+                    let compiler = t.get_compiler();
+                    self.maybe_declare_qualified_name(
+                        compiler, info, property, statement, None, record,
+                    );
                 }
                 declarations::ASSIGNMENT => {
                     let assign = statement.get_first_child(t).unwrap();
@@ -3219,11 +3931,12 @@ impl Callback for AbstractScopeBuilder<'_> {
             for action in self.remove_all_deferred_actions(n) {
                 self.run_deferred_action(t.get_compiler(), action);
             }
-        } else if is_scope_root && !self.deferred_actions.is_empty() {
+        } else if is_scope_root && self.deferred_live_count > 0 {
             // Run *all* remaining deferred actions, in case any were missed.
             let actions: Vec<DeferredAction> = self
                 .deferred_actions
                 .iter()
+                .flatten()
                 .map(|(_, action)| action.clone())
                 .collect();
             for (i, action) in actions.into_iter().enumerate() {
@@ -3240,10 +3953,16 @@ impl AbstractScopeBuilder<'_> {
     // Rust-only: `deferredActions.put(key, runnable)` (LinkedHashMultimap: entries keep their
     // global insertion order).
     fn put_deferred_action(&mut self, key: NodeId, action: DeferredAction) {
+        let idx = self.deferred_actions.len();
         if matches!(action, DeferredAction::DefineObjectLiteral(_)) {
             self.deferred_statements.insert(key);
+            self.deferred_statement_indices
+                .entry(key)
+                .or_default()
+                .push(idx);
         }
-        self.deferred_actions.push((key, action));
+        self.deferred_actions.push(Some((key, action)));
+        self.deferred_live_count += 1;
     }
 
     // Rust-only: `deferredActions.containsKey(key)`.
@@ -3254,16 +3973,16 @@ impl AbstractScopeBuilder<'_> {
     // Rust-only: `deferredActions.removeAll(key)`: the key's values in insertion order.
     fn remove_all_deferred_actions(&mut self, key: NodeId) -> Vec<DeferredAction> {
         self.deferred_statements.swap_remove(&key);
-        let mut removed = Vec::new();
-        let mut kept = Vec::new();
-        for (k, action) in std::mem::take(&mut self.deferred_actions) {
-            if k == key {
+        let Some(indices) = self.deferred_statement_indices.remove(&key) else {
+            return Vec::new();
+        };
+        let mut removed = Vec::with_capacity(indices.len());
+        for idx in indices {
+            if let Some((_, action)) = self.deferred_actions[idx].take() {
+                self.deferred_live_count -= 1;
                 removed.push(action);
-            } else {
-                kept.push((k, action));
             }
         }
-        self.deferred_actions = kept;
         removed
     }
 
@@ -4004,8 +4723,10 @@ impl AbstractScopeBuilder<'_> {
     /// is often very coding-convention dependent and business-logic heavy.
     // port: TypedScopeCreator.AbstractScopeBuilder#checkForClassDefiningCalls
     fn check_for_class_defining_calls(&mut self, compiler: &mut AbstractCompiler, n: NodeId) {
-        let coding_convention = Arc::clone(&self.creator.coding_convention);
-        let relationship = coding_convention.get_classes_defined_by_call(compiler, n);
+        let relationship = self
+            .creator
+            .coding_convention
+            .get_classes_defined_by_call(compiler, n);
         if relationship.is_some() {
             let relationship = relationship.unwrap();
             let superclass_type = lookup_qualified_name(
@@ -4039,7 +4760,7 @@ impl AbstractScopeBuilder<'_> {
                     );
                     let child =
                         NominalTypeBuilder::new(reg, ast, sub_ctor.unwrap(), sub_class.unwrap());
-                    coding_convention.apply_subclass_relationship(
+                    self.creator.coding_convention.apply_subclass_relationship(
                         ast,
                         reg,
                         &parent,
@@ -4050,8 +4771,10 @@ impl AbstractScopeBuilder<'_> {
             }
         }
 
-        let singleton_getter_class_name =
-            coding_convention.get_singleton_getter_class_name(compiler, n);
+        let singleton_getter_class_name = self
+            .creator
+            .coding_convention
+            .get_singleton_getter_class_name(compiler, n);
         if singleton_getter_class_name.is_some() {
             let current_scope_view = self.current_scope.as_static_typed_scope(compiler);
             let (reg, ast) = compiler.get_type_registry_and_ast();
@@ -4072,12 +4795,20 @@ impl AbstractScopeBuilder<'_> {
                         function_type.unwrap(),
                         object_type.unwrap(),
                     );
-                    coding_convention.apply_singleton_getter(ast, reg, &class_type, getter_type);
+                    self.creator.coding_convention.apply_singleton_getter(
+                        ast,
+                        reg,
+                        &class_type,
+                        getter_type,
+                    );
                 }
             }
         }
 
-        let object_literal_cast = coding_convention.get_object_literal_cast(compiler, n);
+        let object_literal_cast = self
+            .creator
+            .coding_convention
+            .get_object_literal_cast(compiler, n);
         if object_literal_cast.is_some() {
             let object_literal_cast = object_literal_cast.unwrap();
             if object_literal_cast.diagnostic_type.is_none() {
@@ -4253,26 +4984,22 @@ impl AbstractScopeBuilder<'_> {
     // port: TypedScopeCreator.AbstractScopeBuilder#maybeDeclareQualifiedName
     fn maybe_declare_qualified_name(
         &mut self,
-        t: &mut NodeTraversal<'_>,
+        compiler: &mut AbstractCompiler,
         info: Option<Arc<JSDocInfo>>,
         n: NodeId,
         parent: NodeId,
         rhs_value: Option<NodeId>,
         record: u8,
     ) {
-        let is_typedef = self.is_valid_typedef_declaration(t.get_compiler(), n, info.clone());
-        if is_typedef {
-            self.declare_typedef_type(t.get_compiler(), n, info.clone());
+        if info.is_some() && self.is_valid_typedef_declaration(compiler, n, info.clone()) {
+            self.declare_typedef_type(compiler, n, info.clone());
         }
 
-        let compiler = t.get_compiler();
         let owner_node = n.get_first_child(compiler).expect("NullPointerException");
-        let owner_name = owner_node.get_qualified_name(compiler);
-        let prop_name = n.get_string(compiler);
-        check_argument!(owner_name.is_some());
-        let owner_name = owner_name.unwrap();
-        // Rust-only (performance divergence): a declared prototype member only uses the
-        // owner's slot. Assemble the complete name when looking it up or storing it.
+        debug_assert!(owner_node.is_qualified_name(compiler));
+        // Rust-only (performance divergence): compute `owner_name`, `prop_name`, and
+        // `qualified_name` lazily only on branches that actually use them (skipping string
+        // allocations for inferred/untyped assignments like `this.x = y`).
         let qualified_name = |compiler: &AbstractCompiler| {
             n.get_qualified_name(compiler)
                 .expect("NullPointerException")
@@ -4304,7 +5031,7 @@ impl AbstractScopeBuilder<'_> {
         // F.prototype = { ... };
         // So if F does not have an explicitly declared super type,
         // allow F.prototype to be redefined arbitrarily.
-        if prop_name == "prototype" {
+        if n.get_string_ref(compiler) == "prototype" {
             let q_var = self
                 .current_scope
                 .get_var(compiler, qualified_name(compiler));
@@ -4346,9 +5073,11 @@ impl AbstractScopeBuilder<'_> {
 
         if value_type.is_none() {
             if parent.is_expr_result(compiler) {
-                // t is mutable so make sure to capture the current state before the lambda.
-                let is_extern = t.get_input().is_some_and(|input| input.is_extern());
-                let compiler = t.get_compiler();
+                let owner_name = owner_node.get_qualified_name(compiler).expect("owner_name");
+                let is_extern = self
+                    .cached_input
+                    .as_ref()
+                    .is_some_and(|input| input.is_extern());
                 let root = self.current_scope.get_root_node(compiler);
                 self.put_deferred_action(
                     root,
@@ -4365,13 +5094,15 @@ impl AbstractScopeBuilder<'_> {
 
         let inferred = self.is_qualified_name_inferred(
             compiler,
-            &owner_name,
+            owner_node,
             n,
             info,
             rhs_value,
             value_type.unwrap(),
         );
         if !inferred {
+            let owner_name = owner_node.get_qualified_name(compiler).expect("owner_name");
+            let prop_name = n.get_string(compiler);
             let owner_type = self.get_object_slot(compiler, Some(owner_name));
             if owner_type.is_some() {
                 self.declare_property_if_namespace_type(
@@ -4429,7 +5160,7 @@ impl AbstractScopeBuilder<'_> {
     fn is_qualified_name_inferred(
         &mut self,
         compiler: &mut AbstractCompiler,
-        owner_name: &JsString,
+        owner_node: NodeId,
         n: NodeId,
         info: Option<Arc<JSDocInfo>>,
         rhs_value: Option<NodeId>,
@@ -4438,7 +5169,7 @@ impl AbstractScopeBuilder<'_> {
         // Prototypes of constructors and interfaces are always declared.
         let property = n.get_string_ref(compiler);
         let class_name = if property == "prototype" {
-            Some(owner_name.clone())
+            Some(owner_node.get_qualified_name(compiler).expect("owner_name"))
         } else if property.ends_with(".prototype") {
             // A synthesized GETPROP can contain multiple dotted components in one token.
             let name = n
@@ -4850,7 +5581,12 @@ impl AbstractScopeBuilder<'_> {
         // class-type has been attached to the AST.
         if parent.is_some() && NodeUtil::creates_block_scope(compiler, n) && !n.is_class(compiler) {
             let current_scope = self.current_scope;
-            self.creator.create_scope(compiler, n, Some(current_scope));
+            let hint = self
+                .input_id
+                .is_some()
+                .then(|| (self.input_context(), self.current_hoist_scope));
+            self.creator
+                .create_scope_with_hint(compiler, n, Some(current_scope), hint);
         }
 
         // All other functions (and classes, etc) are handled when we see the actual function node.
@@ -4882,7 +5618,7 @@ impl AbstractScopeBuilder<'_> {
                 if first_child.is_get_prop(compiler) && first_child.is_qualified_name(compiler) {
                     let info = n.get_jsdoc_info(compiler);
                     let next = first_child.get_next(compiler);
-                    self.maybe_declare_qualified_name(t, info, first_child, n, next, 0);
+                    self.maybe_declare_qualified_name(compiler, info, first_child, n, next, 0);
                 } else if first_child.is_get_elem(compiler)
                     && first_child
                         .get_first_child(compiler)
@@ -4908,7 +5644,7 @@ impl AbstractScopeBuilder<'_> {
                 let parent = parent.expect("NullPointerException");
                 if parent.is_expr_result(compiler) && n.is_qualified_name(compiler) {
                     let info = n.get_jsdoc_info(compiler);
-                    self.maybe_declare_qualified_name(t, info, n, parent, None, 0);
+                    self.maybe_declare_qualified_name(compiler, info, n, parent, None, 0);
                 }
             }
             Token::GETELEM => {
@@ -4930,8 +5666,12 @@ impl AbstractScopeBuilder<'_> {
                 // properties to these class-types. We want to ensure declarations within the CLASS have
                 // priority.
                 let current_scope = self.current_scope;
+                let hint = self
+                    .input_id
+                    .is_some()
+                    .then(|| (self.input_context(), self.current_hoist_scope));
                 self.creator
-                    .create_scope(t.get_compiler(), n, Some(current_scope));
+                    .create_scope_with_hint(t.get_compiler(), n, Some(current_scope), hint);
             }
             Token::EXPR_RESULT => {
                 let names = self.creator.provided_names_from_call.get(&n).cloned();
@@ -5975,6 +6715,14 @@ impl AbstractScopeBuilder<'_> {
         inferred: bool,
     ) -> TypedVar {
         let var = scope.declare(compiler, name.clone(), n, type_, input, inferred);
+        // Rust-only (performance divergence): `FirstOrderFunctionAnalyzer` skips the global scope,
+        // so global vars are never present in `escaped_var_names` or `assigned_var_names`.
+        if scope.is_global(compiler)
+            || (self.creator.escaped_var_names.is_empty()
+                && self.creator.assigned_var_names.is_empty())
+        {
+            return var;
+        }
         let scoped_name = <dyn ScopedName>::of(name, Some(scope.get_root_node(compiler)));
         if !self.creator.escaped_var_names.is_empty()
             && self.creator.escaped_var_names.contains(&scoped_name)
@@ -6248,9 +6996,10 @@ impl Callback for FirstOrderFunctionAnalyzer<'_> {
     // port: TypedScopeCreator.FirstOrderFunctionAnalyzer#visit
     fn visit(&mut self, t: &mut NodeTraversal<'_>, n: NodeId, parent: Option<NodeId>) {
         let token = n.get_token(t);
-        // Rust-only (performance divergence): see `js_enum_statements`. Every scope on the stack
-        // exists (`enter_scope` asked for the current one), so asking for it has no effect.
-        if self.in_js && IdentifyEnumsAndTypedefsAsNonNullable::visits(token) {
+        // Rust-only (performance divergence): see `js_enum_statements`. Pre-filter statements
+        // that `IdentifyEnumsAndTypedefsAsNonNullable::visit_statement` can never act on before
+        // calling `t.get_scope()` or recording them.
+        if self.in_js && IdentifyEnumsAndTypedefsAsNonNullable::may_affect_statement(t, n, token) {
             let scope = t.get_scope();
             self.js_enum_statements.push((n, scope));
         }
@@ -6295,10 +7044,9 @@ impl Callback for FirstOrderFunctionAnalyzer<'_> {
         match token {
             Token::NAME => {
                 if NodeUtil::is_l_value(t, n) && !NodeUtil::is_bleeding_function_name(t, n) {
-                    let name = n.get_string(t);
                     let scope = t.get_scope();
                     let compiler = t.get_compiler();
-                    let var = scope.get_var(compiler, &name);
+                    let var = scope.get_var_of_node(compiler, n);
                     // TODO(sdh): consider checking hasSameHoistScope instead of container scope here and
                     // below. This will detect function(a) { a.foo = bar } as an escaped qualified name,
                     // which seems like the right thing to do (but could possibly break things?)
@@ -6306,6 +7054,7 @@ impl Callback for FirstOrderFunctionAnalyzer<'_> {
                     if let Some(var) = var {
                         let owner_scope = var.get_scope(compiler);
                         if owner_scope.is_local(compiler) {
+                            let name = n.get_string(compiler);
                             let owner_root = owner_scope.get_root_node(compiler);
                             let container_scope = container_scope(t);
                             let compiler = t.get_compiler();
@@ -6328,10 +7077,15 @@ impl Callback for FirstOrderFunctionAnalyzer<'_> {
                 // Rust-only (performance divergence): check cheap `is_l_value` before walking the
                 // `GETPROP` spine in `is_unscoped_qualified_name`.
                 if NodeUtil::is_l_value(t, n) && n.is_unscoped_qualified_name(t) {
-                    let name = NodeUtil::get_root_of_qualified_name(t, n).get_string(t);
+                    let root_node = NodeUtil::get_root_of_qualified_name(t, n);
                     let scope = t.get_scope();
                     let compiler = t.get_compiler();
-                    let var = scope.get_var(compiler, &name);
+                    let var = if root_node.is_name(compiler) {
+                        scope.get_var_of_node(compiler, root_node)
+                    } else {
+                        let name = root_node.get_string(compiler);
+                        scope.get_var(compiler, &name)
+                    };
                     if let Some(var) = var {
                         let owner_scope = var.get_scope(compiler);
                         if owner_scope.is_local(compiler) && {
@@ -6487,13 +7241,67 @@ impl EnumScopeAccess for RecordedEnumScope<'_> {
 }
 
 impl IdentifyEnumsAndTypedefsAsNonNullable {
-    /// Whether `visit` looks at a node with this token (the statements `replay` needs).
-    fn visits(token: closure_rhino::token::Token) -> bool {
-        use closure_rhino::token::Token;
-        matches!(
-            token,
-            Token::LET | Token::CONST | Token::VAR | Token::EXPR_RESULT
-        )
+    /// Rust-only (performance divergence): fast pure-AST filter matching the exact cases where
+    /// `visit_statement` can call `identify_non_nullable_name`, skipping non-assign/non-getprop
+    /// `EXPR_RESULT`s and unannotated non-alias declarations before recording them in
+    /// `FirstOrderFunctionAnalyzer::js_enum_statements`.
+    #[inline]
+    fn may_affect_statement(ast: &closure_rhino::node::Ast, node: NodeId, token: Token) -> bool {
+        match token {
+            Token::EXPR_RESULT => {
+                let Some(first) = node.get_first_child(ast) else {
+                    return false;
+                };
+                match first.get_token(ast) {
+                    Token::ASSIGN => {
+                        let Some(lhs) = first.get_first_child(ast) else {
+                            return false;
+                        };
+                        if !lhs.is_qualified_name(ast) {
+                            return false;
+                        }
+                        if first
+                            .get_jsdoc_info_ref(ast)
+                            .is_some_and(|i| i.has_enum_parameter_type() || i.has_typedef_type())
+                        {
+                            return true;
+                        }
+                        lhs.get_next(ast)
+                            .is_some_and(|rhs| rhs.is_qualified_name(ast))
+                    }
+                    Token::GETPROP => {
+                        first.is_qualified_name(ast)
+                            && first.get_jsdoc_info_ref(ast).is_some_and(|i| {
+                                i.has_enum_parameter_type() || i.has_typedef_type()
+                            })
+                    }
+                    _ => false,
+                }
+            }
+            Token::LET | Token::CONST | Token::VAR => {
+                if node
+                    .get_jsdoc_info_ref(ast)
+                    .is_some_and(|i| i.has_enum_parameter_type() || i.has_typedef_type())
+                {
+                    return true;
+                }
+                let mut child = node.get_first_child(ast);
+                while let Some(c) = child {
+                    if c.is_qualified_name(ast)
+                        && (c
+                            .get_jsdoc_info_ref(ast)
+                            .is_some_and(|i| i.has_enum_parameter_type() || i.has_typedef_type())
+                            || c.get_first_child(ast)
+                                .is_some_and(|rv| rv.is_qualified_name(ast)))
+                    {
+                        return true;
+                    }
+                    child = c.get_next(ast);
+                }
+                false
+            }
+            _ => false,
+        }
     }
 
     /// Visits the recorded statements of the sources, in their traversal order, each with the
