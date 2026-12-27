@@ -328,12 +328,14 @@ fn run_liveness_u128(
                 let mut g = 0u128;
                 let mut k = 0u128;
                 let mut escaped_changed = false;
+                let mut _has_write = false;
                 let value = cur_node.get_value(&cfg).unwrap();
                 compute_gen_kill_u128(
                     ast,
                     value,
                     &mut g,
                     &mut k,
+                    false,
                     has_ex,
                     name_bits,
                     lookup_local,
@@ -342,6 +344,7 @@ fn run_liveness_u128(
                     param_escaped_mask,
                     param_ordered_escaped_mask,
                     &mut escaped_changed,
+                    &mut _has_write,
                 );
                 if escaped_changed {
                     escaped_version = escaped_version.wrapping_add(1).max(1);
@@ -412,7 +415,7 @@ impl FunctionMasks {
         let mut name_bits = 0u64;
         let mut escaped_mask = 0u128;
         for (name, &idx) in &vars.all {
-            name_bits |= 1u64 << (name.hash_code() as u32 & 63);
+            name_bits |= 1u64 << (name.hash_bits_u32() & 63);
             if (ordered_escaped_mask & (1u128 << idx)) != 0 {
                 escaped_mask |= 1u128 << idx;
             }
@@ -431,10 +434,72 @@ impl FunctionMasks {
     }
 }
 
+/// Rust-only (performance divergence): fast local-variable lookup table for small functions
+/// (`<= 16` interned variable names), replacing `IndexMap<JsString, usize>` hash probes with an
+/// inline L1-resident scan over 32-bit pool IDs.
+enum FastLocalLookup<'a> {
+    Small {
+        entries: [(u32, u8); 16],
+        len: u8,
+        fallback: &'a IndexMap<JsString, usize>,
+    },
+    Map(&'a IndexMap<JsString, usize>),
+}
+
+impl<'a> FastLocalLookup<'a> {
+    fn new(all: &'a IndexMap<JsString, usize>) -> Self {
+        if all.len() <= 16 {
+            let mut entries = [(0u32, 0u8); 16];
+            let mut ok = true;
+            for (slot, (name, &idx)) in all.iter().enumerate() {
+                if let Some(pid) = name.interned_pool_id()
+                    && idx <= u8::MAX as usize
+                {
+                    entries[slot] = (pid, idx as u8);
+                } else {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok {
+                return Self::Small {
+                    entries,
+                    len: all.len() as u8,
+                    fallback: all,
+                };
+            }
+        }
+        Self::Map(all)
+    }
+
+    #[inline]
+    fn get(&self, name: &JsString) -> Option<u32> {
+        match self {
+            Self::Small {
+                entries,
+                len,
+                fallback,
+            } => {
+                if let Some(pid) = name.interned_pool_id() {
+                    for &(k, idx) in &entries[..usize::from(*len)] {
+                        if k == pid {
+                            return Some(u32::from(idx));
+                        }
+                    }
+                    None
+                } else {
+                    fallback.get(name).map(|&idx| idx as u32)
+                }
+            }
+            Self::Map(all) => all.get(name).map(|&idx| idx as u32),
+        }
+    }
+}
+
 /// Rust-only (performance divergence): `gen` and `kill` of single graph nodes for an analysis
 /// without the graph (`structured_liveness`).
 pub(crate) struct NodeGenKill<'a> {
-    vars: &'a crate::function_vars::FunctionVars,
+    lookup: FastLocalLookup<'a>,
     masks: FunctionMasks,
 }
 
@@ -451,7 +516,8 @@ impl<'a> NodeGenKill<'a> {
             return None;
         }
         let masks = FunctionMasks::new(ast, function, vars, escaped, escape_params_immediately)?;
-        Some(Self { vars, masks })
+        let lookup = FastLocalLookup::new(&vars.all);
+        Some(Self { lookup, masks })
     }
 
     pub(crate) fn ordered_escaped_mask(&self) -> u128 {
@@ -460,8 +526,19 @@ impl<'a> NodeGenKill<'a> {
 
     /// `gen` and `kill` of the graph node `root`, which has no edge to an exception handler; None
     /// when it lets the parameters escape, which changes the sets of the other nodes.
+    #[cfg(test)]
     pub(crate) fn of(&self, ast: &Ast, root: NodeId) -> Option<(u128, u128)> {
+        self.of_with_has_write(ast, root).map(|(g, k, _)| (g, k))
+    }
+
+    /// Like `of`, also reporting whether `root` may write any variable in `LiveRangeChecker`
+    /// (allowing `CoalesceVariableNames` to skip `LiveRangeChecker` on pure-read statements).
+    pub(crate) fn of_with_has_write(&self, ast: &Ast, root: NodeId) -> Option<(u128, u128, bool)> {
         let (mut r#gen, mut kill) = (0, 0);
+        let mut has_write = matches!(
+            root.get_token(ast),
+            Token::FUNCTION | Token::FOR_IN | Token::FOR_OF | Token::FOR_AWAIT_OF
+        );
         let mut escaped_mask = self.masks.escaped_mask;
         let mut ordered_escaped_mask = self.masks.ordered_escaped_mask;
         compute_gen_kill_u128(
@@ -469,18 +546,20 @@ impl<'a> NodeGenKill<'a> {
             root,
             &mut r#gen,
             &mut kill,
+            /* track_writes= */ true,
             /* conditional= */ false,
             self.masks.name_bits,
-            &|name| self.vars.all.get(name).map(|&idx| idx as u32),
+            &|name| self.lookup.get(name),
             &mut escaped_mask,
             &mut ordered_escaped_mask,
             self.masks.param_escaped_mask,
             self.masks.param_ordered_escaped_mask,
             &mut false,
+            &mut has_write,
         );
         (ordered_escaped_mask == self.masks.ordered_escaped_mask
             && escaped_mask == self.masks.escaped_mask)
-            .then_some((r#gen, kill))
+            .then_some((r#gen, kill, has_write))
     }
 }
 
@@ -495,7 +574,7 @@ fn add_to_mask_if_local(
 ) {
     check_state!(node.is_name(ast), "%s", node.to_string(ast));
     let name = node.get_string_ref(ast);
-    let bit64 = 1u64 << (name.hash_code() as u32 & 63);
+    let bit64 = 1u64 << (name.hash_bits_u32() & 63);
     if (name_bits & bit64) == 0 {
         return;
     }
@@ -511,9 +590,10 @@ fn add_to_mask_if_local(
 #[allow(clippy::too_many_arguments)]
 fn compute_gen_kill_u128(
     ast: &Ast,
-    n: NodeId,
+    mut n: NodeId,
     r#gen: &mut u128,
     kill: &mut u128,
+    track_writes: bool,
     conditional: bool,
     name_bits: u64,
     lookup_local: &impl Fn(&JsString) -> Option<u32>,
@@ -522,55 +602,105 @@ fn compute_gen_kill_u128(
     param_escaped_mask: u128,
     param_ordered_escaped_mask: u128,
     escaped_changed: &mut bool,
+    has_write: &mut bool,
 ) {
-    let token = n.get_token(ast);
-    match token {
-        Token::SCRIPT | Token::ROOT | Token::FUNCTION | Token::BLOCK => {}
-        Token::WHILE | Token::DO | Token::IF | Token::FOR => compute_gen_kill_u128(
-            ast,
-            NodeUtil::get_condition_expression(ast, n).unwrap(),
-            r#gen,
-            kill,
-            conditional,
-            name_bits,
-            lookup_local,
-            escaped_mask,
-            ordered_escaped_mask,
-            param_escaped_mask,
-            param_ordered_escaped_mask,
-            escaped_changed,
-        ),
-        Token::FOR_OF | Token::FOR_AWAIT_OF | Token::FOR_IN => {
-            let mut lhs = n.get_first_child(ast).unwrap();
-            if NodeUtil::is_name_declaration(ast, Some(lhs)) {
-                lhs = lhs.get_last_child(ast).unwrap();
+    'descend: loop {
+        let token = n.get_token(ast);
+        match token {
+            Token::NUMBER
+            | Token::STRINGLIT
+            | Token::THIS
+            | Token::TRUE
+            | Token::FALSE
+            | Token::NULL
+            | Token::EMPTY
+            | Token::REGEXP
+            | Token::TEMPLATELIT_STRING
+            | Token::BIGINT
+            | Token::BREAK
+            | Token::CONTINUE
+            | Token::DEBUGGER
+            | Token::SCRIPT
+            | Token::ROOT
+            | Token::BLOCK => return,
+            Token::FUNCTION => {
+                if track_writes {
+                    *has_write = true;
+                }
+                return;
             }
-            compute_gen_kill_u128(
-                ast,
-                lhs,
-                r#gen,
-                kill,
-                conditional,
-                name_bits,
-                lookup_local,
-                escaped_mask,
-                ordered_escaped_mask,
-                param_escaped_mask,
-                param_ordered_escaped_mask,
-                escaped_changed,
-            );
-        }
-        Token::LET | Token::CONST | Token::VAR => {
-            let mut child = n.get_first_child(ast);
-            while let Some(c) = child {
-                child = c.get_next(ast);
-                if c.is_name(ast) {
-                    if let Some(init) = c.get_first_child(ast) {
+            Token::GETPROP => {
+                let Some(receiver) = n.get_first_child(ast) else {
+                    return;
+                };
+                n = receiver;
+                continue 'descend;
+            }
+            Token::WHILE | Token::DO | Token::IF | Token::FOR => {
+                n = NodeUtil::get_condition_expression(ast, n).unwrap();
+                continue 'descend;
+            }
+            Token::FOR_OF | Token::FOR_AWAIT_OF | Token::FOR_IN => {
+                let mut lhs = n.get_first_child(ast).unwrap();
+                if NodeUtil::is_name_declaration(ast, Some(lhs)) {
+                    lhs = lhs.get_last_child(ast).unwrap();
+                }
+                n = lhs;
+                continue 'descend;
+            }
+            Token::LET | Token::CONST | Token::VAR => {
+                let mut child = n.get_first_child(ast);
+                while let Some(c) = child {
+                    child = c.get_next(ast);
+                    if c.is_name(ast) {
+                        if let Some(init) = c.get_first_child(ast) {
+                            compute_gen_kill_u128(
+                                ast,
+                                init,
+                                r#gen,
+                                kill,
+                                track_writes,
+                                conditional,
+                                name_bits,
+                                lookup_local,
+                                escaped_mask,
+                                ordered_escaped_mask,
+                                param_escaped_mask,
+                                param_ordered_escaped_mask,
+                                escaped_changed,
+                                has_write,
+                            );
+                            if track_writes {
+                                *has_write = true;
+                            }
+                            if !conditional {
+                                add_to_mask_if_local(
+                                    ast,
+                                    c,
+                                    kill,
+                                    name_bits,
+                                    lookup_local,
+                                    *escaped_mask,
+                                );
+                            }
+                        }
+                    } else {
+                        check_state!(c.is_destructuring_lhs(ast), "%s", c.to_string(ast));
+                        if track_writes {
+                            *has_write = true;
+                        }
+                        if !conditional {
+                            let esc = *escaped_mask;
+                            NodeUtil::visit_lhs_nodes_in_node_readonly(ast, c, &mut |lhs| {
+                                add_to_mask_if_local(ast, lhs, kill, name_bits, lookup_local, esc);
+                            });
+                        }
                         compute_gen_kill_u128(
                             ast,
-                            init,
+                            c.get_first_child(ast).unwrap(),
                             r#gen,
                             kill,
+                            track_writes,
                             conditional,
                             name_bits,
                             lookup_local,
@@ -579,192 +709,61 @@ fn compute_gen_kill_u128(
                             param_escaped_mask,
                             param_ordered_escaped_mask,
                             escaped_changed,
+                            has_write,
                         );
-                        if !conditional {
-                            add_to_mask_if_local(
-                                ast,
-                                c,
-                                kill,
-                                name_bits,
-                                lookup_local,
-                                *escaped_mask,
-                            );
-                        }
+                        compute_gen_kill_u128(
+                            ast,
+                            c.get_second_child(ast).unwrap(),
+                            r#gen,
+                            kill,
+                            track_writes,
+                            conditional,
+                            name_bits,
+                            lookup_local,
+                            escaped_mask,
+                            ordered_escaped_mask,
+                            param_escaped_mask,
+                            param_ordered_escaped_mask,
+                            escaped_changed,
+                            has_write,
+                        );
+                    }
+                }
+                return;
+            }
+            Token::NAME => {
+                let name = n.get_string_ref(ast);
+                if name.length() == 9 && *name == "arguments" {
+                    let before = *escaped_mask;
+                    *escaped_mask |= param_escaped_mask;
+                    *ordered_escaped_mask |= param_ordered_escaped_mask;
+                    if *escaped_mask != before {
+                        *escaped_changed = true;
+                    }
+                } else if NodeUtil::is_lhs_by_destructuring(ast, n) {
+                    if track_writes {
+                        *has_write = true;
                     }
                 } else {
-                    check_state!(c.is_destructuring_lhs(ast), "%s", c.to_string(ast));
-                    if !conditional {
-                        let esc = *escaped_mask;
-                        NodeUtil::visit_lhs_nodes_in_node_readonly(ast, c, &mut |lhs| {
-                            add_to_mask_if_local(ast, lhs, kill, name_bits, lookup_local, esc);
-                        });
-                    }
-                    compute_gen_kill_u128(
-                        ast,
-                        c.get_first_child(ast).unwrap(),
-                        r#gen,
-                        kill,
-                        conditional,
-                        name_bits,
-                        lookup_local,
-                        escaped_mask,
-                        ordered_escaped_mask,
-                        param_escaped_mask,
-                        param_ordered_escaped_mask,
-                        escaped_changed,
-                    );
-                    compute_gen_kill_u128(
-                        ast,
-                        c.get_second_child(ast).unwrap(),
-                        r#gen,
-                        kill,
-                        conditional,
-                        name_bits,
-                        lookup_local,
-                        escaped_mask,
-                        ordered_escaped_mask,
-                        param_escaped_mask,
-                        param_ordered_escaped_mask,
-                        escaped_changed,
-                    );
+                    add_to_mask_if_local(ast, n, r#gen, name_bits, lookup_local, *escaped_mask);
                 }
+                return;
             }
-        }
-        Token::NAME => {
-            let name = n.get_string_ref(ast);
-            if name.length() == 9 && *name == "arguments" {
-                let before = *escaped_mask;
-                *escaped_mask |= param_escaped_mask;
-                *ordered_escaped_mask |= param_ordered_escaped_mask;
-                if *escaped_mask != before {
-                    *escaped_changed = true;
-                }
-            } else if !NodeUtil::is_lhs_by_destructuring(ast, n) {
-                add_to_mask_if_local(ast, n, r#gen, name_bits, lookup_local, *escaped_mask);
-            }
-        }
-        Token::AND
-        | Token::OR
-        | Token::COALESCE
-        | Token::HOOK
-        | Token::OPTCHAIN_GETPROP
-        | Token::OPTCHAIN_GETELEM
-        | Token::OPTCHAIN_CALL
-        | Token::DEFAULT_VALUE => {
-            if let Some(first) = n.get_first_child(ast) {
-                compute_gen_kill_u128(
-                    ast,
-                    first,
-                    r#gen,
-                    kill,
-                    conditional,
-                    name_bits,
-                    lookup_local,
-                    escaped_mask,
-                    ordered_escaped_mask,
-                    param_escaped_mask,
-                    param_ordered_escaped_mask,
-                    escaped_changed,
-                );
-                let mut child = first.get_next(ast);
-                while let Some(c) = child {
-                    child = c.get_next(ast);
-                    compute_gen_kill_u128(
-                        ast,
-                        c,
-                        r#gen,
-                        kill,
-                        true,
-                        name_bits,
-                        lookup_local,
-                        escaped_mask,
-                        ordered_escaped_mask,
-                        param_escaped_mask,
-                        param_ordered_escaped_mask,
-                        escaped_changed,
-                    );
-                }
-            }
-        }
-        _ => {
-            if NodeUtil::is_assignment_op(ast, n) && n.get_first_child(ast).unwrap().is_name(ast) {
-                let lhs = n.get_first_child(ast).unwrap();
-                if !conditional {
-                    add_to_mask_if_local(ast, lhs, kill, name_bits, lookup_local, *escaped_mask);
-                }
-                if token != Token::ASSIGN {
-                    add_to_mask_if_local(ast, lhs, r#gen, name_bits, lookup_local, *escaped_mask);
-                }
-                let rhs_cond = conditional
-                    || matches!(
-                        token,
-                        Token::ASSIGN_AND | Token::ASSIGN_OR | Token::ASSIGN_COALESCE
-                    );
-                compute_gen_kill_u128(
-                    ast,
-                    lhs.get_next(ast).unwrap(),
-                    r#gen,
-                    kill,
-                    rhs_cond,
-                    name_bits,
-                    lookup_local,
-                    escaped_mask,
-                    ordered_escaped_mask,
-                    param_escaped_mask,
-                    param_ordered_escaped_mask,
-                    escaped_changed,
-                );
-            } else if token == Token::ASSIGN
-                && n.get_first_child(ast)
-                    .unwrap()
-                    .is_destructuring_pattern(ast)
-            {
-                if !conditional {
-                    let esc = *escaped_mask;
-                    NodeUtil::visit_lhs_nodes_in_node_readonly(ast, n, &mut |child| {
-                        if child.is_name(ast) {
-                            add_to_mask_if_local(ast, child, kill, name_bits, lookup_local, esc);
-                        }
-                    });
-                }
-                compute_gen_kill_u128(
-                    ast,
-                    n.get_first_child(ast).unwrap(),
-                    r#gen,
-                    kill,
-                    conditional,
-                    name_bits,
-                    lookup_local,
-                    escaped_mask,
-                    ordered_escaped_mask,
-                    param_escaped_mask,
-                    param_ordered_escaped_mask,
-                    escaped_changed,
-                );
-                compute_gen_kill_u128(
-                    ast,
-                    n.get_second_child(ast).unwrap(),
-                    r#gen,
-                    kill,
-                    conditional,
-                    name_bits,
-                    lookup_local,
-                    escaped_mask,
-                    ordered_escaped_mask,
-                    param_escaped_mask,
-                    param_ordered_escaped_mask,
-                    escaped_changed,
-                );
-            } else if matches!(
-                token,
-                Token::ASSIGN_AND | Token::ASSIGN_OR | Token::ASSIGN_COALESCE
-            ) {
+            Token::AND
+            | Token::OR
+            | Token::COALESCE
+            | Token::HOOK
+            | Token::OPTCHAIN_GETPROP
+            | Token::OPTCHAIN_GETELEM
+            | Token::OPTCHAIN_CALL
+            | Token::DEFAULT_VALUE => {
                 if let Some(first) = n.get_first_child(ast) {
                     compute_gen_kill_u128(
                         ast,
                         first,
                         r#gen,
                         kill,
+                        track_writes,
                         conditional,
                         name_bits,
                         lookup_local,
@@ -773,6 +772,7 @@ fn compute_gen_kill_u128(
                         param_escaped_mask,
                         param_ordered_escaped_mask,
                         escaped_changed,
+                        has_write,
                     );
                     let mut child = first.get_next(ast);
                     while let Some(c) = child {
@@ -782,6 +782,7 @@ fn compute_gen_kill_u128(
                             c,
                             r#gen,
                             kill,
+                            track_writes,
                             true,
                             name_bits,
                             lookup_local,
@@ -790,18 +791,91 @@ fn compute_gen_kill_u128(
                             param_escaped_mask,
                             param_ordered_escaped_mask,
                             escaped_changed,
+                            has_write,
                         );
                     }
                 }
-            } else {
-                let mut child = n.get_first_child(ast);
-                while let Some(c) = child {
-                    child = c.get_next(ast);
+                return;
+            }
+            _ => {
+                if NodeUtil::is_assignment_op(ast, n)
+                    && n.get_first_child(ast).unwrap().is_name(ast)
+                {
+                    let lhs = n.get_first_child(ast).unwrap();
+                    if track_writes {
+                        *has_write = true;
+                    }
+                    if !conditional {
+                        add_to_mask_if_local(
+                            ast,
+                            lhs,
+                            kill,
+                            name_bits,
+                            lookup_local,
+                            *escaped_mask,
+                        );
+                    }
+                    if token != Token::ASSIGN {
+                        add_to_mask_if_local(
+                            ast,
+                            lhs,
+                            r#gen,
+                            name_bits,
+                            lookup_local,
+                            *escaped_mask,
+                        );
+                    }
+                    let rhs_cond = conditional
+                        || matches!(
+                            token,
+                            Token::ASSIGN_AND | Token::ASSIGN_OR | Token::ASSIGN_COALESCE
+                        );
                     compute_gen_kill_u128(
                         ast,
-                        c,
+                        lhs.get_next(ast).unwrap(),
                         r#gen,
                         kill,
+                        track_writes,
+                        rhs_cond,
+                        name_bits,
+                        lookup_local,
+                        escaped_mask,
+                        ordered_escaped_mask,
+                        param_escaped_mask,
+                        param_ordered_escaped_mask,
+                        escaped_changed,
+                        has_write,
+                    );
+                    return;
+                } else if token == Token::ASSIGN
+                    && n.get_first_child(ast)
+                        .unwrap()
+                        .is_destructuring_pattern(ast)
+                {
+                    if track_writes {
+                        *has_write = true;
+                    }
+                    if !conditional {
+                        let esc = *escaped_mask;
+                        NodeUtil::visit_lhs_nodes_in_node_readonly(ast, n, &mut |child| {
+                            if child.is_name(ast) {
+                                add_to_mask_if_local(
+                                    ast,
+                                    child,
+                                    kill,
+                                    name_bits,
+                                    lookup_local,
+                                    esc,
+                                );
+                            }
+                        });
+                    }
+                    compute_gen_kill_u128(
+                        ast,
+                        n.get_first_child(ast).unwrap(),
+                        r#gen,
+                        kill,
+                        track_writes,
                         conditional,
                         name_bits,
                         lookup_local,
@@ -810,7 +884,94 @@ fn compute_gen_kill_u128(
                         param_escaped_mask,
                         param_ordered_escaped_mask,
                         escaped_changed,
+                        has_write,
                     );
+                    compute_gen_kill_u128(
+                        ast,
+                        n.get_second_child(ast).unwrap(),
+                        r#gen,
+                        kill,
+                        track_writes,
+                        conditional,
+                        name_bits,
+                        lookup_local,
+                        escaped_mask,
+                        ordered_escaped_mask,
+                        param_escaped_mask,
+                        param_ordered_escaped_mask,
+                        escaped_changed,
+                        has_write,
+                    );
+                    return;
+                } else if matches!(
+                    token,
+                    Token::ASSIGN_AND | Token::ASSIGN_OR | Token::ASSIGN_COALESCE
+                ) {
+                    if let Some(first) = n.get_first_child(ast) {
+                        compute_gen_kill_u128(
+                            ast,
+                            first,
+                            r#gen,
+                            kill,
+                            track_writes,
+                            conditional,
+                            name_bits,
+                            lookup_local,
+                            escaped_mask,
+                            ordered_escaped_mask,
+                            param_escaped_mask,
+                            param_ordered_escaped_mask,
+                            escaped_changed,
+                            has_write,
+                        );
+                        let mut child = first.get_next(ast);
+                        while let Some(c) = child {
+                            child = c.get_next(ast);
+                            compute_gen_kill_u128(
+                                ast,
+                                c,
+                                r#gen,
+                                kill,
+                                track_writes,
+                                true,
+                                name_bits,
+                                lookup_local,
+                                escaped_mask,
+                                ordered_escaped_mask,
+                                param_escaped_mask,
+                                param_ordered_escaped_mask,
+                                escaped_changed,
+                                has_write,
+                            );
+                        }
+                    }
+                    return;
+                } else {
+                    let mut child = n.get_first_child(ast);
+                    while let Some(c) = child {
+                        child = c.get_next(ast);
+                        if child.is_none() {
+                            n = c;
+                            continue 'descend;
+                        }
+                        compute_gen_kill_u128(
+                            ast,
+                            c,
+                            r#gen,
+                            kill,
+                            track_writes,
+                            conditional,
+                            name_bits,
+                            lookup_local,
+                            escaped_mask,
+                            ordered_escaped_mask,
+                            param_escaped_mask,
+                            param_ordered_escaped_mask,
+                            escaped_changed,
+                            has_write,
+                        );
+                    }
+                    return;
                 }
             }
         }
@@ -893,7 +1054,7 @@ impl PreparedLiveness {
             };
             if local {
                 let idx = scope_variables[&var.get_name(compiler)];
-                name_bits |= 1u64 << (name.hash_code() as u32 & 63);
+                name_bits |= 1u64 << (name.hash_bits_u32() & 63);
                 local_var_indices.insert(name.clone(), idx);
                 if is_escaped(var) {
                     escaped_bits.set(idx);
@@ -969,7 +1130,7 @@ impl PreparedLiveness {
         let mut escaped_bits = BitSet::new(ordered_vars.len() as i32);
         for (name, &var) in &all_vars_in_fn {
             let idx = scope_variables[name];
-            name_bits |= 1u64 << (name.hash_code() as u32 & 63);
+            name_bits |= 1u64 << (name.hash_bits_u32() & 63);
             local_var_indices.insert(name.clone(), idx);
             if escaped.contains(&var) {
                 escaped_bits.set(idx);
@@ -1030,11 +1191,12 @@ impl PreparedLiveness {
                 param_escaped_mask,
                 param_ordered_escaped_mask,
             } = FunctionMasks::new(ast, function, vars, escaped, escape_params_immediately)?;
+            let lookup = FastLocalLookup::new(&vars.all);
             let (cfg, in_bits, out_bits, final_ordered_escaped) = run_liveness_u128(
                 ast,
                 cfg,
                 name_bits,
-                &|name| vars.all.get(name).map(|&idx| idx as u32),
+                &|name| lookup.get(name),
                 escaped_mask,
                 ordered_escaped_mask,
                 param_escaped_mask,

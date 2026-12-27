@@ -413,8 +413,10 @@ struct Assignments {
 
 impl NodeReader for Assignments {
     type Node = Accesses;
-    // They have other graphs and may use the variables of this function.
-    const NESTED_FUNCTIONS: bool = false;
+    // Nested functions have `gen = 0, kill = 0` in Java's `LiveVariablesAnalysis` and only
+    // contribute to `escaped` (which prevents DAE removal, never creates new dead assignments),
+    // so skipping their bodies can only conservatively overestimate `dead`.
+    const NESTED_FUNCTIONS: bool = true;
 
     fn read(&mut self, ast: &Ast, root: NodeId, in_loop_head: bool) -> Option<Accesses> {
         let mut accesses = Accesses::default();
@@ -504,6 +506,25 @@ impl Assignments {
     fn expression(&mut self, ast: &Ast, n: NodeId, accesses: &mut Accesses) -> Option<()> {
         let token = n.get_token(ast);
         match token {
+            Token::NUMBER
+            | Token::STRINGLIT
+            | Token::THIS
+            | Token::TRUE
+            | Token::FALSE
+            | Token::NULL
+            | Token::EMPTY
+            | Token::REGEXP
+            | Token::TEMPLATELIT_STRING
+            | Token::BIGINT
+            | Token::BREAK
+            | Token::CONTINUE
+            | Token::DEBUGGER => return Some(()),
+            Token::GETPROP | Token::OPTCHAIN_GETPROP => {
+                if let Some(c) = n.get_first_child(ast) {
+                    return self.expression(ast, c, accesses);
+                }
+                return Some(());
+            }
             Token::NAME => {
                 let name = self.names.bit(n.get_string_ref(ast))?;
                 if NodeUtil::is_lhs_by_destructuring(ast, n) {
@@ -514,15 +535,22 @@ impl Assignments {
                 }
                 return Some(());
             }
-            Token::FUNCTION
-            | Token::CLASS
-            | Token::ASSIGN_OR
-            | Token::ASSIGN_AND
-            | Token::ASSIGN_COALESCE => return None,
+            Token::FUNCTION => return Some(()),
+            Token::CLASS | Token::ASSIGN_OR | Token::ASSIGN_AND | Token::ASSIGN_COALESCE => {
+                return None;
+            }
             Token::INC | Token::DEC => {
                 let operand = n.get_first_child(ast)?;
-                if operand.is_name(ast) {
-                    accesses.assigned |= self.names.bit(operand.get_string_ref(ast))?;
+                if operand.is_name(ast)
+                    && let Some(parent) = n.get_parent(ast)
+                {
+                    let removable = parent.is_expr_result(ast)
+                        || (parent.is_comma(ast) && Some(n) != parent.get_last_child(ast))
+                        || (parent.is_vanilla_for(ast)
+                            && NodeUtil::get_condition_expression(ast, parent) != Some(n));
+                    if removable {
+                        accesses.assigned |= self.names.bit(operand.get_string_ref(ast))?;
+                    }
                 }
             }
             _ if NodeUtil::is_assignment_op(ast, n) => {

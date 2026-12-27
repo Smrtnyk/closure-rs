@@ -196,6 +196,11 @@ impl ControlFlowAnalysis {
         should_traverse_functions: bool,
         edge_annotations: bool,
     ) -> ControlFlowGraph<NodeId> {
+        if !should_traverse_functions
+            && let Some(cfg) = Self::try_compute_linear_function_cfg(ast, root, edge_annotations)
+        {
+            return cfg;
+        }
         let mut cfa = Self::new(
             ast,
             can_continue_after_errors,
@@ -205,6 +210,50 @@ impl ControlFlowAnalysis {
         );
         cfa.compute_cfg_ast(ast, root);
         cfa.cfg
+    }
+
+    /// Rust-only (performance divergence): fast O(k) CFG construction for linear functions matching
+    /// `linear_function`, emitting the exact same `DiGraphNode` IDs, edge order, and priorities as
+    /// `compute_cfg_ast` without running `traverse_ast`, `ast_position`, `BinaryHeap`, or TLS size
+    /// lookups.
+    fn try_compute_linear_function_cfg(
+        ast: &Ast,
+        root: NodeId,
+        edge_annotations: bool,
+    ) -> Option<ControlFlowGraph<NodeId>> {
+        let (body, statements) = Self::linear_function(ast, root)?;
+        let k = statements.len();
+        let mut cfg = ControlFlowGraph::new_ast(root, edge_annotations, k + 3, k + 2);
+        let implicit_return = cfg.get_implicit_return();
+        let entry = cfg.get_entry();
+        if k == 0 {
+            let body_gn = cfg.graph.create_node(Some(body));
+            cfg.graph
+                .connect_nodes(body_gn, Branch::UNCOND, implicit_return);
+            cfg.graph.connect_nodes(entry, Branch::UNCOND, body_gn);
+            entry.set_priority(&mut cfg, 1);
+            body_gn.set_priority(&mut cfg, 2);
+            implicit_return.set_priority(&mut cfg, 3);
+        } else {
+            let first_gn = cfg.graph.create_node(Some(statements[0]));
+            let mut prev_gn = first_gn;
+            for (i, &stmt) in statements.iter().enumerate().skip(1) {
+                let next_gn = cfg.graph.create_node(Some(stmt));
+                cfg.graph.connect_nodes(prev_gn, Branch::UNCOND, next_gn);
+                prev_gn.set_priority(&mut cfg, 2 + i as i32);
+                prev_gn = next_gn;
+            }
+            cfg.graph
+                .connect_nodes(prev_gn, Branch::UNCOND, implicit_return);
+            prev_gn.set_priority(&mut cfg, 2 + k as i32);
+            let body_gn = cfg.graph.create_node(Some(body));
+            cfg.graph.connect_nodes(body_gn, Branch::UNCOND, first_gn);
+            cfg.graph.connect_nodes(entry, Branch::UNCOND, body_gn);
+            entry.set_priority(&mut cfg, 1);
+            body_gn.set_priority(&mut cfg, 2);
+            implicit_return.set_priority(&mut cfg, 3 + k as i32);
+        }
+        Some(cfg)
     }
     // port: ControlFlowAnalysis#builder
     pub fn builder() -> Builder {

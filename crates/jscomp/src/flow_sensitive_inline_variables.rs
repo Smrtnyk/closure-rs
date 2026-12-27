@@ -1357,28 +1357,46 @@ impl FlowSensitiveInlineVariables {
         if !root.is_root(&compiler.ast) {
             return Self::collect_candidates(compiler, root);
         }
-        let mut raw_units = Vec::new();
+        let mut scripts = Vec::new();
+        let mut total_chars = 0usize;
         let mut script = root.get_first_child(&compiler.ast);
         while let Some(s) = script {
             if !s.is_script(&compiler.ast) {
-                raw_units.push(s);
+                let ch = s.get_length(&compiler.ast).max(0) as usize;
+                total_chars = total_chars.saturating_add(ch);
+                scripts.push((s, false, ch));
             } else if !Self::is_extern_script(compiler, s) {
-                raw_units.extend(crate::parallel_parse::statement_units(&compiler.ast, s));
+                let ch = s.get_length(&compiler.ast).max(0) as usize;
+                total_chars = total_chars.saturating_add(ch);
+                scripts.push((s, true, ch));
             }
             script = s.get_next(&compiler.ast);
         }
-        let raw_len = raw_units.len();
-        let total_chars: usize = raw_units
-            .iter()
-            .map(|&stmt| stmt.get_length(&compiler.ast).max(0) as usize)
-            .sum();
-        let mut units = Vec::with_capacity(raw_len);
-        for stmt in raw_units {
-            let stmt_chars = stmt.get_length(&compiler.ast).max(0) as usize;
-            if should_split_cached_iife(stmt_chars, raw_len, total_chars) {
-                Self::push_split_units(&compiler.ast, stmt, 0, &mut units);
+        // Rust-only (performance divergence): on multi-script compilations (32+ non-extern
+        // scripts), cache non-dominant scripts as whole-script `UnitCache` entries instead of
+        // exploding them into tens of thousands of individual statement entries.
+        let many_scripts = scripts.len() >= 32;
+        let mut units = Vec::with_capacity(scripts.len());
+        for (s, is_script, ch) in scripts {
+            if is_script {
+                if many_scripts && ch.saturating_mul(8) < total_chars {
+                    if s.get_first_child(&compiler.ast).is_some() {
+                        units.push(FsivWalkUnit::Cached(s));
+                    }
+                } else {
+                    let stmts = crate::parallel_parse::statement_units(&compiler.ast, s);
+                    let raw_len = stmts.len();
+                    for stmt in stmts {
+                        let stmt_chars = stmt.get_length(&compiler.ast).max(0) as usize;
+                        if should_split_cached_iife(stmt_chars, raw_len, total_chars) {
+                            Self::push_split_units(&compiler.ast, stmt, 0, &mut units);
+                        } else {
+                            units.push(FsivWalkUnit::Cached(stmt));
+                        }
+                    }
+                }
             } else {
-                units.push(FsivWalkUnit::Cached(stmt));
+                units.push(FsivWalkUnit::Cached(s));
             }
         }
         UnitStamps::refresh(compiler, root);
@@ -1626,7 +1644,18 @@ enum FsivWalkUnit {
 enum FsivPlan {
     TooManyVars,
     Clean,
+    /// Zero inlines, but at least one candidate had an outer-scope RHS reference so clean-cache
+    /// recording is skipped (preserving exact `rejected_by_outer` semantics).
+    CleanUncached,
     Apply(Vec<(NodeId, NodeId)>),
+    /// Single-candidate inline whose RHS references outer-scope/global names that only need a
+    /// `usage_scope.has_slot` check on the main thread (avoiding CFG/MustDef/MaybeUse re-runs).
+    ApplyIfVisible {
+        def: NodeId,
+        use_: NodeId,
+        usage_scope_root: NodeId,
+        outer_names: Vec<JsString>,
+    },
     NeedsSerial,
 }
 
@@ -1646,40 +1675,68 @@ fn is_same_or_ancestor_within(ast: &Ast, anc: NodeId, desc: NodeId, stop_at: Nod
     }
 }
 
-/// Returns whether every non-empty `NAME` in `rhs` (including inside nested `FUNCTION`s) is
-/// declared in `usage_scope_root` or an ancestor scope of it inside `fn_node`.
-fn rhs_names_locally_visible(
+/// Collects non-empty `NAME`s in `rhs` (including inside nested `FUNCTION`s) that are NOT
+/// guaranteed visible in `usage_scope_root` from `fn_node`'s own declarations (or implicit
+/// `arguments` of a non-arrow `fn_node`). Returns an empty `Vec` when all names are locally visible.
+fn collect_outer_rhs_names(
     ast: &Ast,
     vars: &FunctionVars,
     fn_node: NodeId,
+    is_non_arrow_fn: bool,
     usage_scope_root: NodeId,
     rhs: NodeId,
-) -> bool {
-    !NodeUtil::has(
-        ast,
-        rhs,
-        &|ast: &Ast, input: NodeId| {
-            if input.is_name(ast) {
-                let name = input.get_string_ref(ast);
-                if !name.is_empty() {
-                    let visible = vars.ordered.iter().any(|v| {
-                        v.name == *name
-                            && is_same_or_ancestor_within(
-                                ast,
-                                vars.scopes[v.scope],
-                                usage_scope_root,
-                                fn_node,
-                            )
-                    });
-                    if !visible {
-                        return true;
-                    }
+) -> Vec<JsString> {
+    fn walk(
+        ast: &Ast,
+        vars: &FunctionVars,
+        fn_node: NodeId,
+        is_non_arrow_fn: bool,
+        usage_scope_root: NodeId,
+        n: NodeId,
+        out: &mut Vec<JsString>,
+    ) {
+        if n.is_name(ast) {
+            let name = n.get_string_ref(ast);
+            if !name.is_empty() && !(is_non_arrow_fn && *name == "arguments") {
+                let visible = vars.ordered.iter().any(|v| {
+                    v.name == *name
+                        && is_same_or_ancestor_within(
+                            ast,
+                            vars.scopes[v.scope],
+                            usage_scope_root,
+                            fn_node,
+                        )
+                });
+                if !visible && !out.iter().any(|existing| existing == name) {
+                    out.push(name.clone());
                 }
             }
-            false
-        },
-        &|_: &Ast, _: NodeId| true,
-    )
+        }
+        let mut child = n.get_first_child(ast);
+        while let Some(c) = child {
+            walk(
+                ast,
+                vars,
+                fn_node,
+                is_non_arrow_fn,
+                usage_scope_root,
+                c,
+                out,
+            );
+            child = c.get_next(ast);
+        }
+    }
+    let mut out = Vec::new();
+    walk(
+        ast,
+        vars,
+        fn_node,
+        is_non_arrow_fn,
+        usage_scope_root,
+        rhs,
+        &mut out,
+    );
+    out
 }
 
 /// Rust-only (performance divergence): whether the analysis of `fn_node` can find anything to
@@ -1706,55 +1763,166 @@ struct CandidateScreen<'a> {
     names: Vec<ScreenedName<'a>>,
     /// A bit for the hash of each name.
     mask: u64,
+    /// Declared local names of `fn_node` (params + local `var`/`let`/`const`/`function`/`catch`
+    /// bindings) so `EXPR_RESULT` assignments to undeclared outer/global names are ignored.
+    declared_mask: u64,
+    declared_names: Vec<(&'a JsString, Option<u32>)>,
+    /// Deferred `EXPR_RESULT` assignments checked against `declared_names` once all declarations
+    /// (including hoisted `var`/`function` below the assignment) have been collected.
+    expr_assigns: Vec<(NodeId, NodeId, NodeId)>,
     /// Whether the walk is in a part of a loop's head whose reads the analysis passes over.
     in_ignored_head: bool,
 }
 
 struct ScreenedName<'a> {
     name: &'a JsString,
+    pool_id: Option<u32>,
     /// The statement of its definition that is the child of a statement list.
     definition: Option<NodeId>,
     /// Whether the walk is past `definition` in its list.
     after_definition: bool,
+    /// Whether the walk is still in the uninterrupted straight-line run immediately following
+    /// `definition` in its `BLOCK` (no branches/jumps/loops/switches/try in between).
+    in_straight_line: bool,
     /// Writes, and names whose role is not looked into.
     writes: u32,
     reads_outside_loops: u32,
     reads_after_definition: u32,
+    reads_in_straight_line: u32,
 }
 
 static USE_SCREEN: LazyLock<bool> =
     LazyLock::new(|| std::env::var("CLOSURE_RS_FSIV_SCREEN").as_deref() != Ok("off"));
 
+/// Outcome of `CandidateScreen::screen`: either definitively clean, or a conservative keep
+/// (optionally narrowed to the exact set of candidate variable names that survived screening).
+enum ScreenOutcome<'a> {
+    Clean,
+    KeepAll,
+    KeepNames(Vec<&'a JsString>),
+}
+
 impl<'a> CandidateScreen<'a> {
+    #[cfg(test)]
     fn may_have_candidate(ast: &'a Ast, ast_analyzer: &'a AstAnalyzer, fn_node: NodeId) -> bool {
+        !matches!(
+            Self::screen(ast, ast_analyzer, fn_node),
+            ScreenOutcome::Clean
+        )
+    }
+
+    fn screen(ast: &'a Ast, ast_analyzer: &'a AstAnalyzer, fn_node: NodeId) -> ScreenOutcome<'a> {
         let Some(body) = fn_node.get_last_child(ast) else {
-            return true;
+            return ScreenOutcome::KeepAll;
         };
+        let body_toks = body.subtree_tokens(ast);
+        if !body_toks.may_have_declaration() && !body_toks.may_have_assignment() {
+            return ScreenOutcome::Clean;
+        }
         let mut screen = Self {
             ast,
             ast_analyzer,
             names: Vec::new(),
             mask: 0,
+            declared_mask: 0,
+            declared_names: Vec::new(),
+            expr_assigns: Vec::new(),
             in_ignored_head: false,
         };
+        if let Some(fn_name) = fn_node.get_first_child(ast) {
+            if !fn_name.get_string_ref(ast).is_empty()
+                && NodeUtil::is_function_expression(ast, fn_node)
+            {
+                screen.add_declared(fn_name);
+            }
+            if let Some(params) = fn_name.get_next(ast) {
+                NodeUtil::visit_lhs_nodes_in_node_readonly(ast, params, &mut |lhs| {
+                    if lhs.is_name(ast) {
+                        screen.add_declared(lhs);
+                    }
+                });
+            }
+        }
         if !screen.find_definitions(body) {
-            return true;
+            return ScreenOutcome::KeepAll;
+        }
+        let expr_assigns = std::mem::take(&mut screen.expr_assigns);
+        for (name_node, value, stmt) in expr_assigns {
+            if screen.is_declared(name_node.get_string_ref(ast)) {
+                screen.add_definition(name_node, value, stmt);
+            }
         }
         if screen.names.is_empty() {
-            return false;
+            return ScreenOutcome::Clean;
         }
         screen.walk(body, false);
-        let mut two_uses = false;
+        let mut surviving: Vec<&'a JsString> = Vec::new();
+        let mut graph_checked_surviving: Vec<&'a JsString> = Vec::new();
         for name in &screen.names {
             if name.reads_outside_loops == 0 {
                 continue;
             }
-            if name.writes != 1 || name.reads_after_definition < 2 {
-                return true;
+            if name.writes != 1 {
+                surviving.push(name.name);
+                continue;
             }
-            two_uses = true;
+            if name.reads_in_straight_line >= 2 {
+                // Guaranteed >= 2 reaching uses on the uninterrupted straight-line path from the
+                // sole definition (even if earlier statements in the function had returns/switches).
+                continue;
+            }
+            if name.reads_after_definition < 2 {
+                surviving.push(name.name);
+                continue;
+            }
+            graph_checked_surviving.push(name.name);
         }
-        two_uses && !needs_no_graph(ast, fn_node)
+        if !graph_checked_surviving.is_empty() && !needs_no_graph(ast, fn_node) {
+            surviving.extend(graph_checked_surviving);
+        }
+        if surviving.is_empty() {
+            ScreenOutcome::Clean
+        } else {
+            ScreenOutcome::KeepNames(surviving)
+        }
+    }
+
+    #[inline]
+    fn add_declared(&mut self, name_node: NodeId) {
+        let name = name_node.get_string_ref(self.ast);
+        if name.is_empty() {
+            return;
+        }
+        let bit = Self::bit(name);
+        let pid = name.interned_pool_id();
+        if self.declared_mask & bit != 0
+            && self
+                .declared_names
+                .iter()
+                .any(|&(k, k_pid)| match (k_pid, pid) {
+                    (Some(a), Some(b)) => a == b,
+                    _ => k == name,
+                })
+        {
+            return;
+        }
+        self.declared_mask |= bit;
+        self.declared_names.push((name, pid));
+    }
+
+    #[inline]
+    fn is_declared(&self, name: &JsString) -> bool {
+        let bit = Self::bit(name);
+        if self.declared_mask & bit == 0 {
+            return false;
+        }
+        let pid = name.interned_pool_id();
+        self.declared_names
+            .iter()
+            .any(|&(k, k_pid)| match (k_pid, pid) {
+                (Some(a), Some(b)) => a == b,
+                _ => k == name,
+            })
     }
 
     /// Finds the definitions that could be inlined in the statement `n` and the statements in it.
@@ -1775,18 +1943,45 @@ impl<'a> CandidateScreen<'a> {
             | Token::CASE
             | Token::DEFAULT_CASE
             | Token::TRY
-            | Token::CATCH
             | Token::LABEL
-            | Token::WITH => n.children(ast).all(|child| {
-                !(child.is_function(ast) && NodeUtil::is_loop_structure(ast, n))
-                    && self.find_definitions(child)
-            }),
+            | Token::WITH => {
+                let toks = n.subtree_tokens(ast);
+                if !toks.may_have_declaration()
+                    && !toks.may_have_assignment()
+                    && !toks.may_have_function_or_class()
+                {
+                    return true;
+                }
+                n.children(ast).all(|child| {
+                    !(child.is_function(ast) && NodeUtil::is_loop_structure(ast, n))
+                        && self.find_definitions(child)
+                })
+            }
+            Token::CATCH => {
+                NodeUtil::visit_lhs_nodes_in_node_readonly(ast, n, &mut |lhs| {
+                    if lhs.is_name(ast) {
+                        self.add_declared(lhs);
+                    }
+                });
+                if let Some(block) = n.get_second_child(ast) {
+                    self.find_definitions(block)
+                } else {
+                    true
+                }
+            }
             Token::VAR | Token::LET | Token::CONST => {
-                for name in n.children(ast) {
-                    if name.is_name(ast)
-                        && let Some(value) = name.get_last_child(ast)
-                    {
-                        self.add_definition(name, value, n);
+                for child in n.children(ast) {
+                    if child.is_name(ast) {
+                        self.add_declared(child);
+                        if let Some(value) = child.get_last_child(ast) {
+                            self.add_definition(child, value, n);
+                        }
+                    } else {
+                        NodeUtil::visit_lhs_nodes_in_node_readonly(ast, child, &mut |lhs| {
+                            if lhs.is_name(ast) {
+                                self.add_declared(lhs);
+                            }
+                        });
                     }
                 }
                 true
@@ -1798,12 +1993,19 @@ impl<'a> CandidateScreen<'a> {
                     && name.is_name(ast)
                     && let Some(value) = assign.get_last_child(ast)
                 {
-                    self.add_definition(name, value, n);
+                    self.expr_assigns.push((name, value, n));
                 }
                 true
             }
-            Token::FUNCTION
-            | Token::RETURN
+            Token::FUNCTION => {
+                if NodeUtil::is_function_declaration(ast, n)
+                    && let Some(fn_name) = n.get_first_child(ast)
+                {
+                    self.add_declared(fn_name);
+                }
+                true
+            }
+            Token::RETURN
             | Token::THROW
             | Token::BREAK
             | Token::CONTINUE
@@ -1838,22 +2040,33 @@ impl<'a> CandidateScreen<'a> {
             return;
         }
         let name = name.get_string_ref(ast);
+        let pool_id = name.interned_pool_id();
         let in_list = statement
             .get_parent(ast)
             .is_some_and(|parent| parent.is_block(ast));
         self.mask |= Self::bit(name);
-        if let Some(known) = self.names.iter_mut().find(|known| known.name == name) {
+        if let Some(known) = self
+            .names
+            .iter_mut()
+            .find(|known| match (known.pool_id, pool_id) {
+                (Some(a), Some(b)) => a == b,
+                _ => known.name == name,
+            })
+        {
             // Two definitions.
             known.definition = None;
             return;
         }
         self.names.push(ScreenedName {
             name,
+            pool_id,
             definition: in_list.then_some(statement),
             after_definition: false,
+            in_straight_line: false,
             writes: 0,
             reads_outside_loops: 0,
             reads_after_definition: 0,
+            reads_in_straight_line: 0,
         });
     }
 
@@ -1867,6 +2080,24 @@ impl<'a> CandidateScreen<'a> {
         let ast = self.ast;
         let token = n.get_token(ast);
         match token {
+            Token::NUMBER
+            | Token::STRINGLIT
+            | Token::THIS
+            | Token::TRUE
+            | Token::FALSE
+            | Token::NULL
+            | Token::EMPTY
+            | Token::REGEXP
+            | Token::TEMPLATELIT_STRING
+            | Token::BIGINT
+            | Token::BREAK
+            | Token::CONTINUE
+            | Token::DEBUGGER => (),
+            Token::GETPROP | Token::OPTCHAIN_GETPROP => {
+                if let Some(c) = n.get_first_child(ast) {
+                    self.walk(c, in_loop);
+                }
+            }
             Token::NAME => {
                 if let Some(value) = n.get_first_child(ast) {
                     self.walk(value, in_loop);
@@ -1881,14 +2112,53 @@ impl<'a> CandidateScreen<'a> {
             Token::BLOCK => {
                 let mut passed = false;
                 for statement in n.children(ast) {
+                    let st_tok = statement.get_token(ast);
+                    let straight_continues = match st_tok {
+                        Token::FUNCTION => true,
+                        Token::EXPR_RESULT
+                        | Token::VAR
+                        | Token::LET
+                        | Token::CONST
+                        | Token::EMPTY
+                        | Token::DEBUGGER => !statement.children(ast).any(|c| c.is_try(ast)),
+                        _ => false,
+                    };
+                    let straight_terminal = matches!(st_tok, Token::RETURN | Token::THROW)
+                        && !statement.children(ast).any(|c| c.is_try(ast));
+                    // If this statement is NOT straight-line (and not a terminal RETURN/THROW
+                    // whose expression runs before exiting), terminate active straight-line runs
+                    // BEFORE walking this statement.
+                    if passed && !straight_continues && !straight_terminal {
+                        for name in &mut self.names {
+                            if name.in_straight_line
+                                && name
+                                    .definition
+                                    .is_some_and(|st| st.get_parent(ast) == Some(n))
+                            {
+                                name.in_straight_line = false;
+                            }
+                        }
+                    }
                     self.walk(statement, in_loop);
+                    if passed && straight_terminal {
+                        for name in &mut self.names {
+                            if name.in_straight_line
+                                && name
+                                    .definition
+                                    .is_some_and(|st| st.get_parent(ast) == Some(n))
+                            {
+                                name.in_straight_line = false;
+                            }
+                        }
+                    }
                     if matches!(
-                        statement.get_token(ast),
+                        st_tok,
                         Token::VAR | Token::LET | Token::CONST | Token::EXPR_RESULT
                     ) {
                         for name in &mut self.names {
                             if name.definition == Some(statement) {
                                 name.after_definition = true;
+                                name.in_straight_line = straight_continues;
                                 passed = true;
                             }
                         }
@@ -1901,6 +2171,7 @@ impl<'a> CandidateScreen<'a> {
                             .is_some_and(|statement| statement.get_parent(ast) == Some(n))
                         {
                             name.after_definition = false;
+                            name.in_straight_line = false;
                         }
                     }
                 }
@@ -1935,7 +2206,15 @@ impl<'a> CandidateScreen<'a> {
         if self.mask & Self::bit(name) == 0 {
             return;
         }
-        let Some(known) = self.names.iter_mut().find(|known| known.name == name) else {
+        let pool_id = name.interned_pool_id();
+        let Some(known) = self
+            .names
+            .iter_mut()
+            .find(|known| match (known.pool_id, pool_id) {
+                (Some(a), Some(b)) => a == b,
+                _ => known.name == name,
+            })
+        else {
             return;
         };
         let parent = n.get_parent(ast).expect("a name in a function");
@@ -1968,6 +2247,9 @@ impl<'a> CandidateScreen<'a> {
                     known.writes += 1;
                 } else if known.after_definition && !self.in_ignored_head {
                     known.reads_after_definition += 1;
+                    if known.in_straight_line {
+                        known.reads_in_straight_line += 1;
+                    }
                 }
             }
         }
@@ -1983,12 +2265,15 @@ fn analyze_function_readonly(
     body: NodeId,
     analysis: InlineAnalysis,
 ) -> FsivPlan {
-    if matches!(analysis, InlineAnalysis::DeferUses)
-        && *USE_SCREEN
-        && !CandidateScreen::may_have_candidate(ast, ast_analyzer, fn_node)
-    {
-        return FsivPlan::Clean;
-    }
+    let screened_names = if matches!(analysis, InlineAnalysis::DeferUses) && *USE_SCREEN {
+        match CandidateScreen::screen(ast, ast_analyzer, fn_node) {
+            ScreenOutcome::Clean => return FsivPlan::Clean,
+            ScreenOutcome::KeepAll => None,
+            ScreenOutcome::KeepNames(names) => Some(names),
+        }
+    } else {
+        None
+    };
     let vars = match FunctionVars::collect_for_fsiv(ast, fn_node) {
         Some(CollectedVars::Vars(vars)) => vars,
         Some(CollectedVars::TooManyVars) => return FsivPlan::TooManyVars,
@@ -1997,6 +2282,12 @@ fn analyze_function_readonly(
     let escaped = vars.escaped(convention);
     let mut catch_slots = DenseVarSet::default();
     let mut exported_slots = DenseVarSet::default();
+    let mut escaped_slots = DenseVarSet::default();
+    for &idx in &escaped {
+        if let Some(slot) = vars.all.get_index_of(&vars.ordered[idx].name) {
+            escaped_slots.insert(slot);
+        }
+    }
     for (slot, (name, &index)) in vars.all.iter().enumerate() {
         let scope_root = vars.scope_root(index);
         // port: AbstractScope#isCatchScope
@@ -2010,6 +2301,18 @@ fn analyze_function_readonly(
         }
         if convention.is_exported(name, /* local= */ true) {
             exported_slots.insert(slot);
+        }
+    }
+    if let Some(names) = screened_names {
+        let any_eligible = names.iter().any(|&name| {
+            vars.all.get_index_of(name).is_some_and(|slot| {
+                !escaped_slots.contains(slot)
+                    && !catch_slots.contains(slot)
+                    && !exported_slots.contains(slot)
+            })
+        });
+        if !any_eligible {
+            return FsivPlan::Clean;
         }
     }
     let prepared = PreparedMustDef::from_function_vars(&vars, &escaped);
@@ -2068,37 +2371,77 @@ fn analyze_function_readonly(
         reaching_uses.ensure(ast, &prepared);
     }
 
+    let is_non_arrow_fn = !fn_node.is_arrow_function(ast);
     let mut applied: Vec<(NodeId, NodeId)> = Vec::new();
-    let mut applied_cfg_nodes: LookupSet<NodeId> = LookupSet::default();
-    let mut applied_has_const_or_fn_rhs = false;
+    let mut deferred_outer: Option<(NodeId, NodeId, NodeId, Vec<JsString>)> = None;
+    let mut saw_outer_rejected = false;
+    let mut applied_def_cfg_nodes: LookupSet<NodeId> = LookupSet::default();
+    let mut applied_use_cfg_nodes: LookupSet<NodeId> = LookupSet::default();
+    let mut applied_rhs_name_bits: u64 = 0;
+    let mut applied_rhs_names: Vec<&JsString> = Vec::new();
+    let mut applied_has_fn_rhs = false;
     let mut applied_vars_with_deps = DenseVarSet::default();
 
     for c in candidates {
-        if !applied.is_empty() {
-            // Once an earlier candidate inlines, any later candidate that could also pass
-            // `has_single_use` must not interact with an earlier inline; otherwise fall back
-            // to the serial mutating loop.
-            if c.def_cfg_node.is_function(ast) {
-                continue;
-            }
-            if !reaching_uses.has_single_use_slot(c.var_slot, c.def_cfg_node) {
-                continue;
-            }
-            if applied_has_const_or_fn_rhs
-                || applied_cfg_nodes.contains(&c.def_cfg_node)
-                || applied_cfg_nodes.contains(&c.use_cfg_node)
-                || c.def_depends.intersects(&applied_vars_with_deps)
-            {
-                return FsivPlan::NeedsSerial;
-            }
-        }
-
         if c.def_cfg_node.is_function(ast) {
             continue;
         }
         if NodeUtil::is_within_loop(ast, c.use_) {
             continue;
         }
+        let has_prior_edit = !applied.is_empty() || deferred_outer.is_some();
+        if has_prior_edit {
+            // Cheap, mutation-invariant rejections first (safe whenever `def_cfg_node` was not
+            // modified by an earlier edit).
+            if !applied_def_cfg_nodes.contains(&c.def_cfg_node)
+                && !applied_use_cfg_nodes.contains(&c.def_cfg_node)
+            {
+                let Some(def) = find_definition_in_cfg_node(ast, c.var_name, c.def_cfg_node) else {
+                    continue;
+                };
+                if def.is_assign(ast)
+                    && !NodeUtil::is_expr_assign(ast, def.get_parent(ast).unwrap())
+                {
+                    continue;
+                }
+                let rhs = def.get_last_child(ast).unwrap();
+                if Candidate::forbidden_rhs_node(ast, rhs)
+                    || NodeUtil::has(ast, rhs, &Candidate::forbidden_rhs_node, &|ast, n| {
+                        !n.is_function(ast)
+                    })
+                {
+                    continue;
+                }
+                if !(ast_analyzer.uses_types_for_local_optimization()
+                    && subtree_has_uncolored_jstype(ast, rhs))
+                {
+                    let mut cx = TypedAstAnalyzerContext {
+                        ast,
+                        type_registry: None,
+                    };
+                    if ast_analyzer.may_have_side_effects(&mut cx, rhs) {
+                        continue;
+                    }
+                }
+            }
+            if !reaching_uses.has_single_use_slot(c.var_slot, c.def_cfg_node) {
+                continue;
+            }
+            let var_in_applied_rhs = (applied_rhs_name_bits & CandidateScreen::bit(c.var_name))
+                != 0
+                && applied_rhs_names.contains(&c.var_name);
+            if deferred_outer.is_some()
+                || applied_has_fn_rhs
+                || applied_def_cfg_nodes.contains(&c.def_cfg_node)
+                || applied_def_cfg_nodes.contains(&c.use_cfg_node)
+                || applied_use_cfg_nodes.contains(&c.def_cfg_node)
+                || var_in_applied_rhs
+                || c.def_depends.intersects(&applied_vars_with_deps)
+            {
+                return FsivPlan::NeedsSerial;
+            }
+        }
+
         let Some(def) = find_definition_in_cfg_node(ast, c.var_name, c.def_cfg_node) else {
             continue;
         };
@@ -2166,9 +2509,8 @@ fn analyze_function_readonly(
 
         let var_idx = prepared.slot_ordered_index(c.var_slot);
         let usage_scope_root = vars.scope_root(var_idx);
-        if !rhs_names_locally_visible(ast, &vars, fn_node, usage_scope_root, rhs) {
-            return FsivPlan::NeedsSerial;
-        }
+        let outer_names =
+            collect_outer_rhs_names(ast, &vars, fn_node, is_non_arrow_fn, usage_scope_root, rhs);
 
         if NodeUtil::is_statement_block(ast, c.def_cfg_node.get_parent(ast).unwrap())
             && c.def_cfg_node.get_next(ast) != Some(c.use_cfg_node)
@@ -2200,25 +2542,80 @@ fn analyze_function_readonly(
                 return FsivPlan::NeedsSerial;
             }
             if has_se {
+                // Serial `can_inline` runs `is_rhs_safe_to_inline` before `CheckPathsBetweenNodes`,
+                // so a candidate with outer-scope names may set `rejected_by_outer_scope = true`
+                // even though the path check would also reject it.
+                if !outer_names.is_empty() {
+                    saw_outer_rejected = true;
+                }
                 continue;
             }
         }
 
-        applied.push((def, c.use_));
-        applied_cfg_nodes.insert(c.def_cfg_node);
-        applied_cfg_nodes.insert(c.use_cfg_node);
-        if def.get_parent(ast).unwrap().is_const(ast)
-            || NodeUtil::has(ast, rhs, &|ast, n| n.is_function(ast), &|_, _| true)
-        {
-            applied_has_const_or_fn_rhs = true;
+        if !outer_names.is_empty() {
+            if !applied.is_empty() || saw_outer_rejected {
+                return FsivPlan::NeedsSerial;
+            }
+            deferred_outer = Some((def, c.use_, usage_scope_root, outer_names));
+            applied_def_cfg_nodes.insert(c.def_cfg_node);
+            applied_use_cfg_nodes.insert(c.use_cfg_node);
+            continue;
         }
+
+        applied.push((def, c.use_));
+        applied_def_cfg_nodes.insert(c.def_cfg_node);
+        applied_use_cfg_nodes.insert(c.use_cfg_node);
+        fn collect_rhs_names<'a>(
+            ast: &'a Ast,
+            n: NodeId,
+            bits: &mut u64,
+            names: &mut Vec<&'a JsString>,
+            has_fn: &mut bool,
+        ) {
+            match n.get_token(ast) {
+                Token::FUNCTION => *has_fn = true,
+                Token::NAME => {
+                    let s = n.get_string_ref(ast);
+                    if !s.is_empty() {
+                        *bits |= CandidateScreen::bit(s);
+                        names.push(s);
+                    }
+                }
+                _ => {}
+            }
+            let mut c = n.get_first_child(ast);
+            while let Some(child) = c {
+                collect_rhs_names(ast, child, bits, names, has_fn);
+                c = child.get_next(ast);
+            }
+        }
+        collect_rhs_names(
+            ast,
+            rhs,
+            &mut applied_rhs_name_bits,
+            &mut applied_rhs_names,
+            &mut applied_has_fn_rhs,
+        );
         if !c.def_depends.is_empty() {
             applied_vars_with_deps.insert(c.var_slot);
         }
     }
 
-    if applied.is_empty() {
-        FsivPlan::Clean
+    if let Some((def, use_, usage_scope_root, outer_names)) = deferred_outer {
+        FsivPlan::ApplyIfVisible {
+            def,
+            use_,
+            usage_scope_root,
+            outer_names,
+        }
+    } else if applied.is_empty() {
+        if saw_outer_rejected {
+            FsivPlan::CleanUncached
+        } else {
+            FsivPlan::Clean
+        }
+    } else if saw_outer_rejected {
+        FsivPlan::NeedsSerial
     } else {
         FsivPlan::Apply(applied)
     }
@@ -2440,7 +2837,7 @@ impl CompilerPass for FlowSensitiveInlineVariables {
                         < block_scope.get_var_count(compiler);
                     if too_many {
                         check_state!(
-                            !matches!(plan, FsivPlan::Apply(_)),
+                            !matches!(plan, FsivPlan::Apply(_) | FsivPlan::ApplyIfVisible { .. }),
                             "CLOSURE_RS_FSIV_PARALLEL=verify: expected TooManyVars for %s",
                             fn_node.to_string(&compiler.ast)
                         );
@@ -2473,10 +2870,45 @@ impl CompilerPass for FlowSensitiveInlineVariables {
                                 rejected_by_outer
                             );
                         }
+                        FsivPlan::CleanUncached => {
+                            check_state!(
+                                !did_inline && recorded.is_empty(),
+                                "CLOSURE_RS_FSIV_PARALLEL=verify: worker marked %s CleanUncached but serial did_inline=%s",
+                                fn_node.to_string(&compiler.ast),
+                                did_inline
+                            );
+                        }
                         FsivPlan::Apply(planned) => {
                             check_state!(
                                 recorded == planned && !rejected_by_outer,
                                 "CLOSURE_RS_FSIV_PARALLEL=verify: worker plan differed from serial inlines for %s",
+                                fn_node.to_string(&compiler.ast)
+                            );
+                        }
+                        FsivPlan::ApplyIfVisible {
+                            def,
+                            use_,
+                            usage_scope_root,
+                            outer_names,
+                        } => {
+                            let usage_scope = ensure_ancestor_scope(
+                                compiler,
+                                &mut scope_creator,
+                                &mut scope_memo,
+                                global_scope_root,
+                                usage_scope_root,
+                            );
+                            let all_visible = outer_names
+                                .iter()
+                                .all(|name| usage_scope.has_slot(compiler, name.clone()));
+                            let expected: Vec<(NodeId, NodeId)> = if all_visible {
+                                vec![(def, use_)]
+                            } else {
+                                Vec::new()
+                            };
+                            check_state!(
+                                recorded == expected && rejected_by_outer == !all_visible,
+                                "CLOSURE_RS_FSIV_PARALLEL=verify: ApplyIfVisible differed from serial for %s",
                                 fn_node.to_string(&compiler.ast)
                             );
                         }
@@ -2504,6 +2936,7 @@ impl CompilerPass for FlowSensitiveInlineVariables {
                     FsivPlan::Clean => {
                         FlowInlineCleanCache::record(compiler, fn_node, &start_stamp, true);
                     }
+                    FsivPlan::CleanUncached => {}
                     FsivPlan::Apply(edits) => {
                         for (def, use_) in edits {
                             Candidate::inline_variable_nodes(compiler, def, use_);
@@ -2516,6 +2949,43 @@ impl CompilerPass for FlowSensitiveInlineVariables {
                             false,
                             &verify_clean,
                         );
+                    }
+                    FsivPlan::ApplyIfVisible {
+                        def,
+                        use_,
+                        usage_scope_root,
+                        outer_names,
+                    } => {
+                        let usage_scope = ensure_ancestor_scope(
+                            compiler,
+                            &mut scope_creator,
+                            &mut scope_memo,
+                            global_scope_root,
+                            usage_scope_root,
+                        );
+                        let all_visible = outer_names
+                            .iter()
+                            .all(|name| usage_scope.has_slot(compiler, name.clone()));
+                        if all_visible {
+                            Candidate::inline_variable_nodes(compiler, def, use_);
+                            Self::after_work(
+                                compiler,
+                                fn_node,
+                                &start_stamp,
+                                true,
+                                false,
+                                &verify_clean,
+                            );
+                        } else {
+                            Self::after_work(
+                                compiler,
+                                fn_node,
+                                &start_stamp,
+                                false,
+                                true,
+                                &verify_clean,
+                            );
+                        }
                     }
                     FsivPlan::NeedsSerial => {
                         let fn_scope = ensure_ancestor_scope(

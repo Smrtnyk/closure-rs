@@ -582,19 +582,60 @@ impl DeadAssignmentsElimination {
     ) -> Vec<(NodeId, NodeId)> {
         use crate::unit_cache::UnitStamps;
         let change_cutoff = compiler.scope_change_cutoff();
-        let raw_units = crate::parallel_parse::statement_units(&compiler.ast, root);
-        let raw_units_len = raw_units.len();
-        let total_chars: usize = raw_units
-            .iter()
-            .map(|&stmt| stmt.get_length(&compiler.ast).max(0) as usize)
-            .sum();
-        let mut units = Vec::with_capacity(raw_units_len);
-        for stmt in raw_units {
-            let stmt_chars = stmt.get_length(&compiler.ast).max(0) as usize;
-            if should_split_cached_iife(stmt_chars, raw_units_len, total_chars) {
-                Self::push_split_units(&compiler.ast, stmt, 0, &mut units);
-            } else {
-                units.push(stmt);
+        // Rust-only (performance divergence): when the compilation has many scripts (e.g.
+        // multi-file projects with 32+ scripts), cache non-dominant scripts as whole-script units
+        // instead of exploding them into tens of thousands of individual statement entries in
+        // `UnitCache`. Dominant scripts (or single-script bundles) still split into statements /
+        // IIFE sub-units for fine-grained invalidation and parallelism.
+        let mut units = Vec::new();
+        if root.is_root(&compiler.ast) {
+            let mut scripts = Vec::new();
+            let mut total_chars = 0usize;
+            let mut child = root.get_first_child(&compiler.ast);
+            while let Some(c) = child {
+                let ch = c.get_length(&compiler.ast).max(0) as usize;
+                total_chars = total_chars.saturating_add(ch);
+                scripts.push((c, ch));
+                child = c.get_next(&compiler.ast);
+            }
+            let many_scripts = scripts.len() >= 32;
+            for (c, ch) in scripts {
+                if c.is_script(&compiler.ast) {
+                    if many_scripts && ch.saturating_mul(8) < total_chars {
+                        if c.get_first_child(&compiler.ast).is_some() {
+                            units.push(c);
+                        }
+                    } else {
+                        let stmts = crate::parallel_parse::statement_units(&compiler.ast, c);
+                        let raw_len = stmts.len();
+                        for stmt in stmts {
+                            let stmt_chars = stmt.get_length(&compiler.ast).max(0) as usize;
+                            if should_split_cached_iife(stmt_chars, raw_len, total_chars) {
+                                Self::push_split_units(&compiler.ast, stmt, 0, &mut units);
+                            } else {
+                                units.push(stmt);
+                            }
+                        }
+                    }
+                } else {
+                    units.push(c);
+                }
+            }
+        } else {
+            let raw_units = crate::parallel_parse::statement_units(&compiler.ast, root);
+            let raw_units_len = raw_units.len();
+            let total_chars: usize = raw_units
+                .iter()
+                .map(|&stmt| stmt.get_length(&compiler.ast).max(0) as usize)
+                .sum();
+            units.reserve(raw_units_len);
+            for stmt in raw_units {
+                let stmt_chars = stmt.get_length(&compiler.ast).max(0) as usize;
+                if should_split_cached_iife(stmt_chars, raw_units_len, total_chars) {
+                    Self::push_split_units(&compiler.ast, stmt, 0, &mut units);
+                } else {
+                    units.push(stmt);
+                }
             }
         }
         UnitStamps::refresh(compiler, root);
@@ -1299,7 +1340,7 @@ impl DeadAssignmentsElimination {
     ) -> DaePlan {
         let mut name_bits = 0u64;
         for name in vars.all.keys() {
-            name_bits |= 1u64 << (name.hash_code() as u32 & 63);
+            name_bits |= 1u64 << (name.hash_bits_u32() & 63);
         }
 
         #[allow(clippy::too_many_arguments)]
@@ -1405,7 +1446,7 @@ impl DeadAssignmentsElimination {
                     return Ok(());
                 }
                 let name = lhs.get_string_ref(ast);
-                if (name_bits & (1u64 << (name.hash_code() as u32 & 63))) == 0 {
+                if (name_bits & (1u64 << (name.hash_bits_u32() & 63))) == 0 {
                     return Ok(());
                 }
                 let Some(&idx) = vars.all.get(name) else {
@@ -1617,7 +1658,7 @@ impl CompilerPass for DeadAssignmentsElimination {
             candidates.len(),
             64,
             work_chars,
-            100_000,
+            250_000,
             8,
         );
         let mut plans: Vec<DaePlan> = (0..candidates.len())
