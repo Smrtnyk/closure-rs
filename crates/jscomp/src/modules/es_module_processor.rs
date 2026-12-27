@@ -79,6 +79,75 @@ static FAST_MUTABLE_EXPORTS_MODE: LazyLock<FastMutableExportsMode> =
 /// (The scopes of class fields are no hoist scopes, so an assignment there counts as one of the
 /// module.) The name may be that of another variable, which only the traversal with its scopes can
 /// tell.
+fn may_have_mutable_local_export_exports(
+    ast: &closure_rhino::node::Ast,
+    root: NodeId,
+    local_exports: &[Export],
+) -> bool {
+    let mut small: [&JsString; 4] = [&EMPTY_JS_STRING; 4];
+    let mut small_len = 0usize;
+    let mut large: Option<LookupSet<&JsString>> = None;
+    for e in local_exports {
+        let Some(name) = e.local_name() else {
+            continue;
+        };
+        // Anonymous default export (`*default*`) cannot match any JS `NAME` node.
+        if *name == Export::DEFAULT_EXPORT_NAME {
+            continue;
+        }
+        if let Some(set) = &mut large {
+            set.insert(name);
+        } else if small[..small_len].contains(&name) {
+            continue;
+        } else if small_len < small.len() {
+            small[small_len] = name;
+            small_len += 1;
+        } else {
+            let mut set = LookupSet::with_capacity(local_exports.len());
+            for &s in &small {
+                set.insert(s);
+            }
+            set.insert(name);
+            large = Some(set);
+        }
+    }
+    if small_len == 0 && large.is_none() {
+        return false;
+    }
+    static NAMES: TokenSet = TokenSet::of(&[Token::NAME]);
+    let mut found = false;
+    match large {
+        Some(ref set) => {
+            root.skim_subtree(ast, &NAMES, |n, _| {
+                if set.contains(n.get_string_ref(ast))
+                    && NodeUtil::is_l_value(ast, n)
+                    && is_in_inner_hoist_scope(ast, root, n)
+                {
+                    found = true;
+                }
+                !found
+            });
+        }
+        None => {
+            let slice = &small[..small_len];
+            root.skim_subtree(ast, &NAMES, |n, _| {
+                let s = n.get_string_ref(ast);
+                if slice.contains(&s)
+                    && NodeUtil::is_l_value(ast, n)
+                    && is_in_inner_hoist_scope(ast, root, n)
+                {
+                    found = true;
+                }
+                !found
+            });
+        }
+    }
+    found
+}
+
+static EMPTY_JS_STRING: LazyLock<JsString> = LazyLock::new(|| JsString::from(""));
+
+#[cfg(test)]
 fn may_have_mutable_local_export(
     ast: &closure_rhino::node::Ast,
     root: NodeId,
@@ -87,11 +156,12 @@ fn may_have_mutable_local_export(
     static NAMES: TokenSet = TokenSet::of(&[Token::NAME]);
     let mut found = false;
     root.skim_subtree(ast, &NAMES, |n, _| {
-        // Below a name there may be its initial value.
-        found = found
-            || NodeUtil::is_l_value(ast, n)
-                && names.contains(n.get_string_ref(ast))
-                && is_in_inner_hoist_scope(ast, root, n);
+        if names.contains(n.get_string_ref(ast))
+            && NodeUtil::is_l_value(ast, n)
+            && is_in_inner_hoist_scope(ast, root, n)
+        {
+            found = true;
+        }
         !found
     });
     found
@@ -392,13 +462,8 @@ impl UnresolvedModuleBuilder {
         // no local exports, or when the fast `&Ast` pre-scan proves no exported local name is
         // assigned inside any function or class static block.
         if !local_exports.is_empty() {
-            let may_mutate = *FAST_MUTABLE_EXPORTS_MODE == FastMutableExportsMode::Off || {
-                let names = local_exports
-                    .iter()
-                    .filter_map(Export::local_name)
-                    .collect();
-                may_have_mutable_local_export(&compiler.ast, self.root, &names)
-            };
+            let may_mutate = *FAST_MUTABLE_EXPORTS_MODE == FastMutableExportsMode::Off
+                || may_have_mutable_local_export_exports(&compiler.ast, self.root, &local_exports);
             match *FAST_MUTABLE_EXPORTS_MODE {
                 FastMutableExportsMode::Off | FastMutableExportsMode::On => {
                     if may_mutate {
@@ -624,6 +689,12 @@ impl UnresolvedEsModule {
         module_request_resolver: &mut dyn ModuleRequestResolver,
         name: &JsString,
     ) -> ResolveExportResult {
+        if let Some(b) = Self::this(module_request_resolver, this)
+            .resolved_imports
+            .get(name)
+        {
+            return b.clone();
+        }
         Self::resolve_import_with_sets(
             this,
             compiler,
@@ -768,6 +839,18 @@ impl UnresolvedEsModule {
 
         visited.insert(this);
         let f = Self::fields(module_request_resolver, this);
+
+        // Rust-only (performance divergence): fast-path the common single-local-export module
+        // without allocating a `BTreeSet`.
+        if f.indirect_exports.is_empty() && f.star_exports.is_empty() && f.local_exports.len() <= 1
+        {
+            let mut set =
+                IndexSet::with_capacity_and_hasher(f.local_exports.len(), Default::default());
+            if let Some(e) = f.local_exports.first() {
+                set.insert(e.export_name().unwrap().clone());
+            }
+            return Arc::new(set);
+        }
 
         // exports are in Array.prototype.sort() order.
         let mut exported_names: BTreeSet<JsString> = BTreeSet::new();
@@ -1048,9 +1131,47 @@ impl ModuleProcessor for EsModuleProcessor {
         script: Option<NodeId>,
     ) -> UnresolvedModule {
         let script = script.unwrap();
+        let path = path.unwrap();
         self.metadata = Some(metadata.clone());
-        self.current_module_builder = Some(UnresolvedModuleBuilder::new(path.unwrap(), script));
-        NodeTraversal::traverse(compiler, script, self);
+        self.current_module_builder = Some(UnresolvedModuleBuilder::new(path.clone(), script));
+        // Rust-only (performance divergence): `EsModuleProcessor` only visits `EXPORT` and
+        // `IMPORT` children of `MODULE_BODY` directly under `script`, so walk them directly
+        // without `NodeTraversal` setup or per-specifier `t.get_input().get_path()` mutex locks.
+        let input_path = script
+            .get_input_id(compiler)
+            .and_then(|id| compiler.get_input(&id))
+            .map_or(path, |inp| inp.get_path(compiler));
+        if script.is_script(compiler)
+            && compiler
+                .get_options()
+                .get_synthetic_block_start_marker()
+                .is_none()
+        {
+            let mut child = script.get_first_child(compiler);
+            while let Some(c) = child {
+                let next = c.get_next(compiler);
+                match c.get_token(compiler) {
+                    Token::MODULE_BODY => {
+                        let mut stmt = c.get_first_child(compiler);
+                        while let Some(s) = stmt {
+                            let next_s = s.get_next(compiler);
+                            match s.get_token(compiler) {
+                                Token::EXPORT => self.visit_export_direct(compiler, s, &input_path),
+                                Token::IMPORT => self.visit_import_direct(compiler, s, &input_path),
+                                _ => {}
+                            }
+                            stmt = next_s;
+                        }
+                    }
+                    Token::EXPORT => self.visit_export_direct(compiler, c, &input_path),
+                    Token::IMPORT => self.visit_import_direct(compiler, c, &input_path),
+                    _ => {}
+                }
+                child = next;
+            }
+        } else {
+            NodeTraversal::traverse(compiler, script, self);
+        }
         let m = self
             .current_module_builder
             .take()
@@ -1080,6 +1201,238 @@ impl EsModuleProcessor {
     fn input_path(t: &mut NodeTraversal<'_>) -> ModulePath {
         let input = t.get_input().unwrap().clone();
         input.get_path(t.get_compiler())
+    }
+
+    fn visit_export_direct(
+        &mut self,
+        compiler: &mut AbstractCompiler,
+        export: NodeId,
+        module_path: &ModulePath,
+    ) {
+        if export.get_boolean_prop(compiler, closure_rhino::node::Prop::EXPORT_ALL_FROM) {
+            let module_request = export
+                .get_second_child(compiler)
+                .unwrap()
+                .get_string(compiler);
+            let metadata = self.metadata();
+            self.builder().add_export(
+                Export::builder()
+                    .export_name(None)
+                    .module_request(Some(module_request))
+                    .import_name(Some(JsString::from("*")))
+                    .local_name(None)
+                    .module_path(Some(module_path.clone()))
+                    .export_node(Some(export))
+                    .module_metadata(metadata)
+                    .build(),
+            );
+        } else if export.get_boolean_prop(compiler, closure_rhino::node::Prop::EXPORT_DEFAULT) {
+            let child = export.get_first_child(compiler).unwrap();
+            let mut name = JsString::from(Export::DEFAULT_EXPORT_NAME);
+            if child.is_function(compiler) || child.is_class(compiler) {
+                let maybe_name = NodeUtil::get_name(compiler, child);
+                if let Some(maybe_name) = maybe_name.filter(|n| !n.is_empty()) {
+                    name = maybe_name;
+                }
+            }
+            let metadata = self.metadata();
+            if !self.builder().add_export(
+                Export::builder()
+                    .export_name(Some(JsString::from(Export::DEFAULT)))
+                    .module_request(None)
+                    .import_name(None)
+                    .local_name(Some(name))
+                    .module_path(Some(module_path.clone()))
+                    .export_node(Some(export))
+                    .module_metadata(metadata)
+                    .build(),
+            ) {
+                compiler.report(JSError::make(
+                    compiler,
+                    export,
+                    &DUPLICATE_EXPORT,
+                    &[Export::DEFAULT],
+                ));
+            }
+        } else if export.has_two_children(compiler) {
+            let module_request = export
+                .get_second_child(compiler)
+                .unwrap()
+                .get_string(compiler);
+            let mut child = export.get_first_first_child(compiler);
+            while let Some(c) = child {
+                let import_name = c.get_first_child(compiler).unwrap().get_string(compiler);
+                let exported_name = c.get_last_child(compiler).unwrap().get_string(compiler);
+                let name_node = c.get_first_child(compiler);
+                let metadata = self.metadata();
+                if !self.builder().add_export(
+                    Export::builder()
+                        .export_name(Some(exported_name.clone()))
+                        .module_request(Some(module_request.clone()))
+                        .import_name(Some(import_name))
+                        .local_name(None)
+                        .module_path(Some(module_path.clone()))
+                        .export_node(Some(export))
+                        .name_node(name_node)
+                        .module_metadata(metadata)
+                        .build(),
+                ) {
+                    compiler.report(JSError::make(
+                        compiler,
+                        export,
+                        &DUPLICATE_EXPORT,
+                        &[&exported_name.to_string()],
+                    ));
+                }
+                child = c.get_next(compiler);
+            }
+        } else if export
+            .get_first_child(compiler)
+            .unwrap()
+            .is_export_specs(compiler)
+        {
+            let mut child = export.get_first_first_child(compiler);
+            while let Some(c) = child {
+                let local_name = c.get_first_child(compiler).unwrap().get_string(compiler);
+                let exported_name = c.get_last_child(compiler).unwrap().get_string(compiler);
+                let name_node = c.get_first_child(compiler);
+                let metadata = self.metadata();
+                if !self.builder().add_export(
+                    Export::builder()
+                        .export_name(Some(exported_name.clone()))
+                        .module_request(None)
+                        .import_name(None)
+                        .local_name(Some(local_name))
+                        .module_path(Some(module_path.clone()))
+                        .export_node(Some(export))
+                        .name_node(name_node)
+                        .module_metadata(metadata)
+                        .build(),
+                ) {
+                    compiler.report(JSError::make(
+                        compiler,
+                        export,
+                        &DUPLICATE_EXPORT,
+                        &[&exported_name.to_string()],
+                    ));
+                }
+                child = c.get_next(compiler);
+            }
+        } else {
+            let declaration = export.get_first_child(compiler).unwrap();
+            if NodeUtil::is_name_declaration(compiler, Some(declaration)) {
+                let mut lhs_nodes: Vec<NodeId> = Vec::new();
+                NodeUtil::visit_lhs_nodes_in_node(compiler, declaration, &mut |_, lhs| {
+                    lhs_nodes.push(lhs)
+                });
+                for lhs in lhs_nodes {
+                    check_state!(lhs.is_name(compiler));
+                    let name = lhs.get_string(compiler);
+                    let metadata = self.metadata();
+                    if !self.builder().add_export(
+                        Export::builder()
+                            .export_name(Some(name.clone()))
+                            .module_request(None)
+                            .import_name(None)
+                            .local_name(Some(name.clone()))
+                            .module_path(Some(module_path.clone()))
+                            .export_node(Some(export))
+                            .name_node(Some(lhs))
+                            .module_metadata(metadata)
+                            .build(),
+                    ) {
+                        compiler.report(JSError::make(
+                            compiler,
+                            export,
+                            &DUPLICATE_EXPORT,
+                            &[&name.to_string()],
+                        ));
+                    }
+                }
+            } else {
+                check_state!(declaration.is_function(compiler) || declaration.is_class(compiler));
+                let name_node = declaration.get_first_child(compiler).unwrap();
+                let name = name_node.get_string(compiler);
+                let metadata = self.metadata();
+                if !self.builder().add_export(
+                    Export::builder()
+                        .export_name(Some(name.clone()))
+                        .module_request(None)
+                        .import_name(None)
+                        .local_name(Some(name.clone()))
+                        .module_path(Some(module_path.clone()))
+                        .export_node(Some(export))
+                        .name_node(Some(name_node))
+                        .module_metadata(metadata)
+                        .build(),
+                ) {
+                    compiler.report(JSError::make(
+                        compiler,
+                        export,
+                        &DUPLICATE_EXPORT,
+                        &[&name.to_string()],
+                    ));
+                }
+            }
+        }
+    }
+
+    fn visit_import_direct(
+        &mut self,
+        compiler: &AbstractCompiler,
+        import_node: NodeId,
+        module_path: &ModulePath,
+    ) {
+        let module_request = import_node
+            .get_last_child(compiler)
+            .unwrap()
+            .get_string(compiler);
+        let first = import_node.get_first_child(compiler).unwrap();
+        if first.is_name(compiler) {
+            let local_name = first.get_string(compiler);
+            self.builder().add_import(
+                Import::builder()
+                    .module_request(module_request.clone())
+                    .import_name(Export::DEFAULT)
+                    .local_name(local_name)
+                    .module_path(module_path.clone())
+                    .import_node(import_node)
+                    .name_node(first)
+                    .build(),
+            );
+        }
+        let second = import_node.get_second_child(compiler).unwrap();
+        if second.is_import_specs(compiler) {
+            let mut child = second.get_first_child(compiler);
+            while let Some(c) = child {
+                let import_name = c.get_first_child(compiler).unwrap().get_string(compiler);
+                let local_name = c.get_last_child(compiler).unwrap().get_string(compiler);
+                let name_node = c.get_second_child(compiler).unwrap();
+                self.builder().add_import(
+                    Import::builder()
+                        .module_request(module_request.clone())
+                        .import_name(import_name)
+                        .local_name(local_name)
+                        .module_path(module_path.clone())
+                        .import_node(import_node)
+                        .name_node(name_node)
+                        .build(),
+                );
+                child = c.get_next(compiler);
+            }
+        } else if second.is_import_star(compiler) {
+            let local_name = second.get_string(compiler);
+            self.builder().add_import(
+                Import::builder()
+                    .module_request(module_request)
+                    .import_name("*")
+                    .local_name(local_name)
+                    .import_node(import_node)
+                    .module_path(module_path.clone())
+                    .name_node(second)
+                    .build(),
+            );
+        }
     }
 
     // port: EsModuleProcessor#visitExportAllFrom

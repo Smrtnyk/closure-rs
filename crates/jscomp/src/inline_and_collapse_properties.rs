@@ -30,7 +30,7 @@ use crate::{
     compiler::Compiler,
     compiler_options::{ChunkOutputType, PropertyCollapseLevel},
     compiler_pass::CompilerPass,
-    convert_chunks_to_es_modules::ConvertChunksToESModules,
+    convert_chunks_to_es_modules::{ConvertChunksToESModules, DYNAMIC_IMPORT_CALLBACK_FN},
     deps::module_loader::ResolutionMode,
     destructuring_global_name_extractor::DestructuringGlobalNameExtractor,
     diagnostic_type::DiagnosticType,
@@ -43,8 +43,7 @@ use crate::{
     js_chunk::JSChunk,
     js_error::JSError,
     node_traversal::{
-        AbstractPostOrderCallback, AbstractPostOrderCallbackInterface, ExternsSkippingCallback,
-        NodeTraversal,
+        AbstractPostOrderCallbackInterface, Callback, ExternsSkippingCallback, NodeTraversal,
     },
     node_util::NodeUtil,
     process_common_js_modules::ProcessCommonJSModules,
@@ -55,7 +54,7 @@ use crate::{
     syntactic_scope_creator::SyntacticScopeCreator,
     var::VarId,
 };
-use closure_rhino::fast_hash::{IndexMap, IndexSet, LookupSet};
+use closure_rhino::fast_hash::{IndexMap, IndexSet, LookupMap, LookupSet};
 use closure_rhino::{
     check_argument, check_not_null, check_state,
     ir::IR,
@@ -363,15 +362,35 @@ impl InlineAndCollapseProperties {
             }
         }
 
-        let mut stack = vec![root];
-        while let Some(n) = stack.pop() {
+        fn scan_node(
+            ast: &Ast,
+            n: NodeId,
+            check_goog: bool,
+            roots: &mut IndexSet<JsString>,
+            module_export_roots: &mut IndexSet<JsString>,
+        ) -> Option<()> {
             let tok = n.get_token(ast);
-            if tok == Token::MODULE_BODY
-                || (check_goog
-                    && tok == Token::BLOCK
-                    && NodeUtil::is_bundled_goog_module_scope_root(ast, n))
-            {
-                return None;
+            match tok {
+                Token::NUMBER
+                | Token::STRINGLIT
+                | Token::TRUE
+                | Token::FALSE
+                | Token::NULL
+                | Token::EMPTY
+                | Token::REGEXP
+                | Token::TEMPLATELIT_STRING
+                | Token::BIGINT
+                | Token::BREAK
+                | Token::CONTINUE
+                | Token::DEBUGGER
+                | Token::THIS => return Some(()),
+                Token::MODULE_BODY => return None,
+                Token::BLOCK
+                    if check_goog && NodeUtil::is_bundled_goog_module_scope_root(ast, n) =>
+                {
+                    return None;
+                }
+                _ => {}
             }
             if n.get_boolean_prop(ast, Prop::MODULE_EXPORT) {
                 let r = extract_root_name(ast, n)?;
@@ -390,25 +409,31 @@ impl InlineAndCollapseProperties {
             }
             let mut child = n.get_first_child(ast);
             while let Some(c) = child {
-                stack.push(c);
+                scan_node(ast, c, check_goog, roots, module_export_roots)?;
                 child = c.get_next(ast);
             }
+            Some(())
         }
+        scan_node(ast, root, check_goog, &mut roots, &mut module_export_roots)?;
 
         if !module_export_roots.is_empty() {
             // Preserve `append_prop_for_alias` collision checks (`name_map.contains_key("a$b")`)
             // by including any global variable whose name starts with `<module_export_root>$`.
-            let prefixes: Vec<JsString> = module_export_roots
-                .iter()
-                .map(|r| r.concat(&JsString::from("$")))
-                .collect();
+            let root_slices: closure_rhino::fast_hash::LookupSet<&[u16]> =
+                module_export_roots.iter().map(|r| r.as_units()).collect();
             let mut scope_creator = SyntacticScopeCreator::new();
             let global_scope = scope_creator.create_scope(compiler, root, None);
             for var in global_scope.get_all_symbols(compiler) {
                 let name = var.get_name(compiler);
-                if name.index_of_char(u16::from(b'$')) >= 0
-                    && prefixes.iter().any(|p| name.starts_with(p.clone()))
-                {
+                let units = name.as_units();
+                let mut matched = false;
+                for (i, &u) in units.iter().enumerate() {
+                    if u == b'$' as u16 && root_slices.contains(&units[..i]) {
+                        matched = true;
+                        break;
+                    }
+                }
+                if matched {
                     roots.insert(name);
                 }
             }
@@ -429,7 +454,6 @@ impl InlineAndCollapseProperties {
         )
         .process(compiler, externs, root);
         AggressiveInlineAliases::new().process(self, compiler, externs, root);
-
         CollapseProperties::new().process(self, compiler, externs, root);
     }
 
@@ -471,7 +495,14 @@ impl CompilerPass for InlineAndCollapseProperties {
         )));
         // NOTE: decisionsLog will be a do-nothing proxy object unless the compiler
         // was given an option telling it to generate log files and where to put them.
-        self.decisions_log = Some(log_file.clone());
+        // Rust-only (performance divergence): leave `self.decisions_log` as `None` when logging
+        // is disabled so neither `GlobalNamespace` nor `CollapseProperties` locks the `Mutex`
+        // on every symbol/property.
+        let is_logging = log_file
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_logging();
+        self.decisions_log = is_logging.then(|| log_file.clone());
         self.ast_factory = Some(Rc::new(compiler.create_ast_factory()));
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             match check_not_null!(property_collapse_level) {
@@ -578,7 +609,11 @@ struct AggressiveInlineAliases {
     code_changed: bool,
     ast_factory: Option<Rc<AstFactory>>,
     /// Rust-only (performance divergence): see `alias_references`.
-    alias_refs_memo: IndexMap<VarId, KeptAliasReferences>,
+    alias_refs_memo: LookupMap<VarId, KeptAliasReferences>,
+    /// Rust-only (performance divergence): named function/class expressions whose inner name had
+    /// no replaceable property accesses at the recorded `DeepFunctionStamp`, avoiding redundant
+    /// `ReferenceCollector` traversals across outer `while self.code_changed` iterations.
+    checked_inner_names: LookupMap<NodeId, DeepFunctionStamp>,
 }
 
 /// Rust-only (performance divergence): the references `inlineAliasIfPossible` collected for an
@@ -615,7 +650,8 @@ impl AggressiveInlineAliases {
         Self {
             code_changed: true,
             ast_factory: None,
-            alias_refs_memo: IndexMap::default(),
+            alias_refs_memo: LookupMap::default(),
+            checked_inner_names: LookupMap::default(),
         }
     }
 
@@ -713,27 +749,74 @@ impl AggressiveInlineAliases {
     ) {
         self.ast_factory = outer.ast_factory.clone();
         // Rust-only (performance divergence): `RewriteSimpleDestructuringAliases` only rewrites
-        // `CONST` statements with a `DESTRUCTURING_LHS` child; skip the full-AST traversal when
-        // no live `DESTRUCTURING_LHS` under a `CONST` exists under `root`.
-        let has_const_destructuring = compiler.has_seen_token(Token::DESTRUCTURING_LHS)
+        // `CONST` statements passing `is_simple_destructuring_alias`; skip the full-AST traversal
+        // completely when no live candidate exists, and otherwise pre-pass the exact `CONST`
+        // `NodeId`s per script so `Focused::mark_script` marks them directly without rescanning
+        // each script's subtree.
+        type PremarkedByScript = LookupMap<NodeId, Vec<NodeId>>;
+        let matching: Option<(Vec<NodeId>, Option<PremarkedByScript>)> = if compiler
+            .has_seen_token(Token::DESTRUCTURING_LHS)
             && compiler.has_seen_token(Token::CONST)
-            && compiler
+        {
+            compiler
                 .ast
                 .with_token_candidates(&[Token::DESTRUCTURING_LHS], |ast, nodes| {
-                    nodes.iter().any(|&n| {
-                        n.is_destructuring_lhs(ast)
-                            && n.get_parent(ast).is_some_and(|p| p.is_const(ast))
-                            && n.is_descendant_of(ast, root)
-                    })
-                });
-        if has_const_destructuring {
-            NodeTraversal::traverse(
-                compiler,
-                root,
-                &mut Focused::new(&mut RewriteSimpleDestructuringAliases::callback(
-                    self.ast_factory.clone().unwrap(),
-                )),
+                    if root.is_root(ast) {
+                        let mut by_script: LookupMap<NodeId, Vec<NodeId>> = LookupMap::default();
+                        for &n in nodes {
+                            if n.is_destructuring_lhs(ast)
+                                && let Some(p) = n.get_parent(ast)
+                                && p.is_const(ast)
+                                && p.has_parent(ast)
+                                && n.is_descendant_of(ast, root)
+                                && RewriteSimpleDestructuringAliases::is_simple_destructuring_alias(
+                                    ast, p,
+                                )
+                            {
+                                if let Some(sc) = NodeUtil::get_enclosing_script(ast, p) {
+                                    by_script.entry(sc).or_default().push(p);
+                                } else {
+                                    return Some((vec![root], None));
+                                }
+                            }
+                        }
+                        if by_script.is_empty() {
+                            None
+                        } else {
+                            let mut ordered = Vec::with_capacity(by_script.len());
+                            let mut cur = root.get_first_child(ast);
+                            while let Some(c) = cur {
+                                if by_script.contains_key(&c) {
+                                    ordered.push(c);
+                                }
+                                cur = c.get_next(ast);
+                            }
+                            Some((ordered, Some(by_script)))
+                        }
+                    } else {
+                        let any = nodes.iter().any(|&n| {
+                            n.is_destructuring_lhs(ast)
+                                && n.get_parent(ast).is_some_and(|p| {
+                                    p.is_const(ast)
+                                        && p.has_parent(ast)
+                                        && n.is_descendant_of(ast, root)
+                                        && RewriteSimpleDestructuringAliases::is_simple_destructuring_alias(ast, p)
+                                })
+                        });
+                        any.then(|| (vec![root], None))
+                    }
+                })
+        } else {
+            None
+        };
+        if let Some((targets, premarked)) = matching {
+            let mut cb = RewriteSimpleDestructuringAliases::new(
+                self.ast_factory.clone().unwrap(),
+                premarked,
             );
+            for target in targets {
+                NodeTraversal::traverse(compiler, target, &mut Focused::new(&mut cb));
+            }
         }
 
         // Building the `GlobalNamespace` dominates the cost of this pass, so it is built once and
@@ -865,7 +948,38 @@ impl AggressiveInlineAliases {
             // no inner name to require inlining
             return;
         };
+        // Rust-only (performance divergence): skip `SyntacticScopeCreator` + `ReferenceCollector`
+        // when this inner-named function was already checked at the current `DeepFunctionStamp`,
+        // or when a fast `skim_subtree` proves no `NAME == inner_name` appears under a normal
+        // `GETPROP`/`GETELEM` inside `value_node`.
+        if let Some(&stamp) = self.checked_inner_names.get(&value_node)
+            && SyntacticScopeCache::deep_function_stamp_is_current(compiler, value_node, stamp)
+        {
+            return;
+        }
         let inner_name = inner_name_node.get_string(compiler);
+        let has_get_usage = {
+            static NAMES: TokenSet = TokenSet::of(&[Token::NAME]);
+            let ast: &Ast = &compiler.ast;
+            let mut found = false;
+            value_node.skim_subtree(ast, &NAMES, |n, _| {
+                if n != inner_name_node
+                    && n.get_string_ref(ast) == &inner_name
+                    && n.get_parent(ast)
+                        .is_some_and(|p| NodeUtil::is_normal_get(ast, p))
+                {
+                    found = true;
+                    return false;
+                }
+                true
+            });
+            found
+        };
+        if !has_get_usage {
+            let stamp = SyntacticScopeCache::deep_function_stamp(compiler, value_node);
+            self.checked_inner_names.insert(value_node, stamp);
+            return;
+        }
         let mut syntactic_scope_creator = SyntacticScopeCreator::new();
         let inner_scope = syntactic_scope_creator.create_scope(
             compiler,
@@ -910,6 +1024,10 @@ impl AggressiveInlineAliases {
                     inner_name_ref,
                 ));
             }
+        }
+        if new_nodes.is_empty() {
+            let stamp = SyntacticScopeCache::deep_function_stamp(compiler, value_node);
+            self.checked_inner_names.insert(value_node, stamp);
         }
         namespace.scan_new_nodes(compiler, &new_nodes);
     }
@@ -1804,13 +1922,18 @@ fn describe_references(
 /// qualified.name.x;
 struct RewriteSimpleDestructuringAliases {
     ast_factory: Rc<AstFactory>,
+    /// Rust-only (performance divergence): pre-collected simple destructuring alias `CONST` nodes
+    /// per script so `FocusedCallback::mark_script` marks them directly without rescanning.
+    premarked: Option<LookupMap<NodeId, Vec<NodeId>>>,
 }
 
 impl RewriteSimpleDestructuringAliases {
-    /// Rust-only: the `AbstractPostOrderCallback` instance.
     // port: InlineAndCollapseProperties.RewriteSimpleDestructuringAliases#RewriteSimpleDestructuringAliases
-    fn callback(ast_factory: Rc<AstFactory>) -> AbstractPostOrderCallback<Self> {
-        AbstractPostOrderCallback::new(RewriteSimpleDestructuringAliases { ast_factory })
+    fn new(ast_factory: Rc<AstFactory>, premarked: Option<LookupMap<NodeId, Vec<NodeId>>>) -> Self {
+        Self {
+            ast_factory,
+            premarked,
+        }
     }
 
     // port: InlineAndCollapseProperties.RewriteSimpleDestructuringAliases#isSimpleDestructuringAlias
@@ -1927,10 +2050,18 @@ impl RewriteSimpleDestructuringAliases {
     }
 }
 
-impl FocusedCallback for AbstractPostOrderCallback<RewriteSimpleDestructuringAliases> {
+impl FocusedCallback for RewriteSimpleDestructuringAliases {
     /// Rust-only (performance divergence): `visit` acts on simple aliases only, and what it makes
     /// of one is no simple alias and is not in another one.
     fn mark_script(&mut self, ast: &Ast, script: NodeId, marks: &mut PathMarks) {
+        if let Some(premarked) = &self.premarked {
+            if let Some(nodes) = premarked.get(&script) {
+                for &n in nodes {
+                    marks.mark_path(ast, n);
+                }
+            }
+            return;
+        }
         static CONSTS: TokenSet = TokenSet::of(&[Token::CONST]);
         script.skim_subtree(ast, &CONSTS, |n, _| {
             if n.get_first_child(ast)
@@ -1944,7 +2075,16 @@ impl FocusedCallback for AbstractPostOrderCallback<RewriteSimpleDestructuringAli
     }
 }
 
-impl AbstractPostOrderCallbackInterface for RewriteSimpleDestructuringAliases {
+impl Callback for RewriteSimpleDestructuringAliases {
+    fn should_traverse(
+        &mut self,
+        _node_traversal: &mut NodeTraversal<'_>,
+        _n: NodeId,
+        _parent: Option<NodeId>,
+    ) -> bool {
+        true
+    }
+
     // port: InlineAndCollapseProperties.RewriteSimpleDestructuringAliases#visit
     fn visit(&mut self, t: &mut NodeTraversal<'_>, n: NodeId, _parent: Option<NodeId>) {
         if !Self::is_simple_destructuring_alias(t, n) {
@@ -2857,11 +2997,6 @@ struct CollapseProperties {
     decisions_log: Option<DecisionsLog>,
     ast_factory: Option<Rc<AstFactory>>,
 
-    /// Maps names (e.g. "a.b.c") to nodes in the global namespace tree
-    ///
-    /// Rust: a copy of the namespace's name index; collapsing adds no names to it.
-    name_map: IndexMap<JsString, Name>,
-
     dynamically_imported_modules: IndexSet<JsString>,
 }
 
@@ -2874,7 +3009,6 @@ impl CollapseProperties {
             module_resolution_mode: None,
             decisions_log: None,
             ast_factory: None,
-            name_map: IndexMap::<_, _>::default(),
             dynamically_imported_modules: IndexSet::<_>::default(),
         }
     }
@@ -2894,26 +3028,31 @@ impl CollapseProperties {
         self.decisions_log = outer.decisions_log.clone();
         self.ast_factory = outer.ast_factory.clone();
 
-        if self.property_collapse_level == Some(PropertyCollapseLevel::MODULE_EXPORT)
-            || self.chunk_output_type == Some(ChunkOutputType::ES_MODULES)
+        let namespace = check_not_null!(outer.namespace.as_mut(), "namespace was not initialized");
+        let all_names: Vec<Name> = namespace
+            .get_name_index(compiler)
+            .values()
+            .copied()
+            .collect();
+        let global_names: Vec<Name> = namespace.get_name_forest(compiler).to_vec();
+
+        if !all_names.is_empty()
+            && (self.property_collapse_level == Some(PropertyCollapseLevel::MODULE_EXPORT)
+                || self.chunk_output_type == Some(ChunkOutputType::ES_MODULES))
         {
-            NodeTraversal::traverse(
+            // Rust-only (performance divergence): replace full-AST `NodeTraversal` with a
+            // guarded `skim_visits` over `CALL` (and `GETPROP` only when CommonJS Webpack
+            // rewriting is active), avoiding a wasted walk on SIMPLE / non-dynamic-import builds.
+            find_dynamically_imported_modules(
                 compiler,
                 root,
-                &mut crate::node_traversal::AbstractPostOrderCallback::new(
-                    FindDynamicallyImportedModules::new(
-                        self.have_modules_been_rewritten,
-                        self.module_resolution_mode,
-                        &mut self.dynamically_imported_modules,
-                    ),
-                ),
+                self.have_modules_been_rewritten,
+                self.module_resolution_mode,
+                &mut self.dynamically_imported_modules,
             );
         }
 
-        let namespace = check_not_null!(outer.namespace.as_mut(), "namespace was not initialized");
-        self.name_map = namespace.get_name_index(compiler).clone();
-        let global_names: Vec<Name> = namespace.get_name_forest(compiler).to_vec();
-        let escaped = self.check_namespaces(compiler, namespace);
+        let escaped = self.check_namespaces(compiler, namespace, &all_names);
         for name in global_names {
             let base_name = name.get_base_name(namespace);
             self.flatten_references_to_collapsible_descendant_names(
@@ -3029,6 +3168,7 @@ impl CollapseProperties {
         &self,
         compiler: &mut AbstractCompiler,
         namespace: &GlobalNamespace,
+        all_names: &[Name],
     ) -> IndexSet<Name> {
         let mut escaped: IndexSet<Name> = IndexSet::<_>::default();
         let mut dynamically_imported_module_refs: IndexSet<JsString> =
@@ -3037,7 +3177,7 @@ impl CollapseProperties {
             // When the output chunk type is ES_MODULES, properties of the module namespace
             // must not be collapsed as they are referenced off the namespace object. The
             // namespace objects escape via the dynamic import expression.
-            for &name in self.name_map.values() {
+            for &name in all_names {
                 // Test if the name is a rewritten module namespace variable and if so mark it as
                 // escaped to prevent any property collapsing.
                 //
@@ -3093,7 +3233,7 @@ impl CollapseProperties {
             }
         }
 
-        for &name in self.name_map.values() {
+        for &name in all_names {
             if !dynamically_imported_module_refs.is_empty()
                 && dynamically_imported_module_refs.contains(&name.get_full_name(namespace))
             {
@@ -3216,7 +3356,8 @@ impl CollapseProperties {
         }
 
         for p in props {
-            let prop_alias = self.append_prop_for_alias(&alias, p.get_base_name(namespace));
+            let prop_alias =
+                self.append_prop_for_alias(compiler, namespace, &alias, p.get_base_name(namespace));
             let inlinability = p.can_collapse_or_inline(namespace, compiler);
 
             let is_allowed_to_collapse = self.property_collapse_level
@@ -3658,7 +3799,8 @@ impl CollapseProperties {
         self.log_decision_for_name(namespace, n, "collapsing descendants");
         let props: Vec<Name> = n.props(namespace).unwrap().to_vec();
         for p in props {
-            let prop_alias = self.append_prop_for_alias(&alias, p.get_base_name(namespace));
+            let prop_alias =
+                self.append_prop_for_alias(compiler, namespace, &alias, p.get_base_name(namespace));
             self.collapse_declaration_of_name_and_descendants(
                 compiler, namespace, p, prop_alias, escaped,
             );
@@ -4341,14 +4483,14 @@ impl CollapseProperties {
             let q_name = objlit_name
                 .get_full_name(namespace)
                 .concat_with_separator(u16::from(b'.'), &prop_name);
-            let p = self.name_map.get(&q_name).copied();
+            let p = namespace.get_own_slot(compiler, &q_name);
             if let Some(p) = p
                 && !self.can_collapse(compiler, namespace, p)
             {
                 continue;
             }
 
-            let prop_alias = self.append_prop_for_alias(&alias, prop_name);
+            let prop_alias = self.append_prop_for_alias(compiler, namespace, &alias, prop_name);
             let mut ref_node = None;
             let is_constant_name = self.should_add_constant_name(compiler, Some(key), &prop_alias);
             if discard_keys {
@@ -4427,7 +4569,7 @@ impl CollapseProperties {
     fn add_stubs_for_undeclared_properties(
         &self,
         compiler: &mut AbstractCompiler,
-        namespace: &GlobalNamespace,
+        namespace: &mut GlobalNamespace,
         n: Name,
         alias: JsString,
         parent: NodeId,
@@ -4444,10 +4586,10 @@ impl CollapseProperties {
             parent.to_string(compiler)
         );
         let mut add_after = add_after;
-        let Some(props) = n.props(namespace) else {
+        let Some(props) = n.props(namespace).map(<[Name]>::to_vec) else {
             return;
         };
-        for &p in props {
+        for p in props {
             if !p.needs_to_be_stubbed(namespace) {
                 continue;
             }
@@ -4455,7 +4597,8 @@ impl CollapseProperties {
             // Determine if this is a constant var by checking the first
             // reference to it. Don't check the declaration, as it might be null.
             let const_prop_node = p.get_first_ref(namespace).get_node(namespace).unwrap();
-            let prop_alias = self.append_prop_for_alias(&alias, p.get_base_name(namespace));
+            let prop_alias =
+                self.append_prop_for_alias(compiler, namespace, &alias, p.get_base_name(namespace));
             let name_node = self.ast_factory.as_ref().unwrap().create_name(
                 compiler,
                 prop_alias.clone(),
@@ -4480,7 +4623,13 @@ impl CollapseProperties {
     }
 
     // port: InlineAndCollapseProperties.CollapseProperties#appendPropForAlias
-    fn append_prop_for_alias(&self, root: &JsString, prop: JsString) -> JsString {
+    fn append_prop_for_alias(
+        &self,
+        compiler: &mut AbstractCompiler,
+        namespace: &mut GlobalNamespace,
+        root: &JsString,
+        prop: JsString,
+    ) -> JsString {
         let mut prop = prop;
         if prop.index_of_char(u16::from(b'$')) != -1 {
             // Encode '$' in a property as '$0'. Because '0' cannot be the
@@ -4490,14 +4639,14 @@ impl CollapseProperties {
         }
         // Preserve the unsuffixed spelling when checking numbered aliases.
         let alias = root.concat_with_separator(u16::from(b'$'), &prop);
-        if !self.name_map.contains_key(&alias) {
+        if namespace.get_own_slot(compiler, &alias).is_none() {
             return alias;
         }
         let mut id = 1;
         loop {
             let result =
                 alias.concat_with_separator(u16::from(b'$'), &JsString::from(id.to_string()));
-            if !self.name_map.contains_key(&result) {
+            if namespace.get_own_slot(compiler, &result).is_none() {
                 return result;
             }
             id += 1;
@@ -4505,76 +4654,92 @@ impl CollapseProperties {
     }
 }
 
-/// Find all the module namespace objects which are referenced by a dynamic import
-struct FindDynamicallyImportedModules<'a> {
+/// Find all the module namespace objects which are referenced by a dynamic import.
+///
+/// Rust-only (performance divergence): direct guarded `skim_visits` replacing full-AST
+/// `NodeTraversal` of `FindDynamicallyImportedModules`.
+// port: InlineAndCollapseProperties.CollapseProperties.FindDynamicallyImportedModules#visit
+fn find_dynamically_imported_modules(
+    compiler: &mut AbstractCompiler,
+    root: NodeId,
     process_common_js_modules: bool,
     module_resolution_mode: Option<ResolutionMode>,
-    /// Rust: the outer `CollapseProperties#dynamicallyImportedModules` this inner class adds to.
-    dynamically_imported_modules: &'a mut IndexSet<JsString>,
-}
-
-impl<'a> FindDynamicallyImportedModules<'a> {
-    // port: InlineAndCollapseProperties.CollapseProperties.FindDynamicallyImportedModules#FindDynamicallyImportedModules
-    fn new(
-        process_common_js_modules: bool,
-        resolution_mode: Option<ResolutionMode>,
-        dynamically_imported_modules: &'a mut IndexSet<JsString>,
-    ) -> Self {
-        Self {
-            process_common_js_modules,
-            module_resolution_mode: resolution_mode,
-            dynamically_imported_modules,
+    dynamically_imported_modules: &mut IndexSet<JsString>,
+) {
+    let mut matching_calls: Vec<NodeId> = Vec::new();
+    {
+        let ast: &Ast = &compiler.ast;
+        let check_webpack =
+            process_common_js_modules && module_resolution_mode == Some(ResolutionMode::WEBPACK);
+        let check_calls = ast.has_seen_token(Token::CALL);
+        if !check_webpack && !check_calls {
+            return;
+        }
+        if !check_webpack {
+            static CALL_ONLY: TokenSet = TokenSet::of(&[Token::CALL]);
+            root.skim_visits(ast, &CALL_ONLY, &mut |n, _| {
+                if let Some(callee) = n.get_first_child(ast)
+                    && callee.is_name(ast)
+                    && callee.get_string_ref(ast) == DYNAMIC_IMPORT_CALLBACK_FN
+                {
+                    matching_calls.push(n);
+                }
+            });
+        } else {
+            static GETPROP_AND_CALL: TokenSet = TokenSet::of(&[Token::GETPROP, Token::CALL]);
+            let resolution_mode = module_resolution_mode.unwrap();
+            let mut events: Vec<(bool, NodeId)> = Vec::new();
+            root.skim_visits(ast, &GETPROP_AND_CALL, &mut |n, token| {
+                if token == Token::GETPROP {
+                    // After rewriting, CommonJS dynamic imports are of the form
+                    // __webpack_require__.e(2).then(function() { return module$mod1.default; })
+                    //
+                    // Mark the base module name as being dynamically imported.
+                    if n.is_qualified_name(ast)
+                        && n.get_parent(ast).is_some_and(|p| p.is_return(ast))
+                        && let Some(gp) = n.get_grandparent(ast)
+                        && gp.is_block(ast)
+                        && gp.has_one_child(ast)
+                        && gp.get_parent(ast).is_some_and(|ggp| ggp.is_function(ast))
+                        && let Some(potential_callback) = NodeUtil::get_enclosing_function(ast, n)
+                        && ProcessCommonJSModules::is_common_js_dynamic_import_callback(
+                            ast,
+                            NodeUtil::get_enclosing_function(ast, potential_callback),
+                            resolution_mode,
+                        )
+                    {
+                        events.push((true, n));
+                    }
+                } else if let Some(callee) = n.get_first_child(ast)
+                    && callee.is_name(ast)
+                    && callee.get_string_ref(ast) == DYNAMIC_IMPORT_CALLBACK_FN
+                {
+                    events.push((false, n));
+                }
+            });
+            for (is_getprop, n) in events {
+                if is_getprop {
+                    let q_name = n.get_qualified_name(compiler).unwrap();
+                    dynamically_imported_modules
+                        .insert(NodeUtil::get_root_of_qualified_name_string(&q_name));
+                } else if let Some(module_namespace) =
+                    ConvertChunksToESModules::get_dynamic_import_callback_module_namespace(
+                        compiler, n,
+                    )
+                {
+                    let q_name = module_namespace.get_qualified_name(compiler).unwrap();
+                    dynamically_imported_modules.insert(q_name);
+                }
+            }
+            return;
         }
     }
-}
-
-impl AbstractPostOrderCallbackInterface for FindDynamicallyImportedModules<'_> {
-    // port: InlineAndCollapseProperties.CollapseProperties.FindDynamicallyImportedModules#visit
-    fn visit(&mut self, t: &mut NodeTraversal<'_>, n: NodeId, _parent: Option<NodeId>) {
-        // After rewriting, CommonJS dynamic imports are of the form
-        // __webpack_require__.e(2).then(function() { return module$mod1.default; })
-        //
-        // Mark the base module name as being dynamically imported.
-        if self.process_common_js_modules
-            && n.is_get_prop(t)
-            && n.is_qualified_name(t)
-            && n.get_parent(t).is_some()
-            && n.get_parent(t).unwrap().is_return(t)
-            && n.get_grandparent(t).unwrap().is_block(t)
-            && n.get_grandparent(t).unwrap().has_one_child(t)
-            && n.get_grandparent(t)
-                .unwrap()
-                .get_parent(t)
-                .unwrap()
-                .is_function(t)
+    for n in matching_calls {
+        if let Some(module_namespace) =
+            ConvertChunksToESModules::get_dynamic_import_callback_module_namespace(compiler, n)
         {
-            let potential_callback = NodeUtil::get_enclosing_function(t, n);
-            // Java passes the (nullable) resolution mode through; a null mode is not WEBPACK.
-            if let Some(potential_callback) = potential_callback
-                && self
-                    .module_resolution_mode
-                    .is_some_and(|module_resolution_mode| {
-                        ProcessCommonJSModules::is_common_js_dynamic_import_callback(
-                            t,
-                            NodeUtil::get_enclosing_function(t, potential_callback),
-                            module_resolution_mode,
-                        )
-                    })
-            {
-                let q_name = n.get_qualified_name(t).unwrap();
-                self.dynamically_imported_modules
-                    .insert(NodeUtil::get_root_of_qualified_name_string(&q_name));
-            }
-        } else if ConvertChunksToESModules::is_dynamic_import_callback(t, n) {
-            let module_namespace =
-                ConvertChunksToESModules::get_dynamic_import_callback_module_namespace(
-                    t.get_compiler(),
-                    n,
-                );
-            if let Some(module_namespace) = module_namespace {
-                let q_name = module_namespace.get_qualified_name(t).unwrap();
-                self.dynamically_imported_modules.insert(q_name);
-            }
+            let q_name = module_namespace.get_qualified_name(compiler).unwrap();
+            dynamically_imported_modules.insert(q_name);
         }
     }
 }

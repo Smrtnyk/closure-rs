@@ -39,7 +39,7 @@ use crate::{
     js_error::JSError,
     js_iterables::JsIterables,
     module_import_resolver::ModuleImportResolver,
-    node_traversal::{Callback, NodeTraversal},
+    node_traversal::{Callback, NodeTraversal, is_plain_token},
     node_util::NodeUtil,
     promises::Promises,
     reverse_abstract_interpreter::ReverseAbstractInterpreter,
@@ -64,6 +64,7 @@ use closure_jstype::{
     JSTypeRegistry, TypeId,
     function_type::Parameter,
     js_type::SubtypingMode,
+    js_type_class::JSTypeClass,
     js_type_registry::{PropDefinitionKind, extern_changes::ExternTypes},
     prelude::{
         EnumElementType, EnumType, FunctionType, JSType, NamedType, ObjectType, TemplatizedType,
@@ -77,7 +78,7 @@ use closure_rhino::{
     js_type_expression::JSTypeExpression,
     jscomp_base::tri::Tri,
     jsdoc_info::JSDocInfo,
-    node::{Ast, NodeId, SnapshotUse},
+    node::{Ast, NodeId, SnapshotUse, TokenSet},
     qualified_name::QualifiedName,
     token::Token,
 };
@@ -950,7 +951,24 @@ impl TypeCheck {
             }
         } else {
             self.bundled_extern_state = None;
-            self.run_traversal(compiler, node, top_scope);
+            let may_contain_synthetic_blocks = compiler
+                .get_options_opt()
+                .is_none_or(|o| o.get_synthetic_block_start_marker().is_some());
+            if !externs && !self.debug_logging_enabled && !may_contain_synthetic_blocks {
+                match parallel_typecheck_mode() {
+                    ParallelTypeCheckMode::Off => {
+                        self.run_traversal(compiler, node, top_scope);
+                    }
+                    ParallelTypeCheckMode::On => {
+                        self.check_js_direct_or_parallel(compiler, node, top_scope, false);
+                    }
+                    ParallelTypeCheckMode::Verify => {
+                        self.check_js_verified(compiler, node, top_scope);
+                    }
+                }
+            } else {
+                self.run_traversal(compiler, node, top_scope);
+            }
         }
         let infer_js_doc_info = self.infer_js_doc_info.as_mut().unwrap();
         if externs {
@@ -1161,6 +1179,10 @@ impl TypeCheck {
         n: NodeId,
         parent: Option<NodeId>,
     ) -> bool {
+        let token = n.get_token(t);
+        if !self.debug_logging_enabled && token != Token::SCRIPT && token != Token::FUNCTION {
+            return true;
+        }
         // Start logging types if we're in debug mode and this node was annotated.
         if self.debug_logging_enabled {
             self.debug_type_logger
@@ -1169,7 +1191,7 @@ impl TypeCheck {
                 .maybe_start_logging_at(t.get_compiler(), n);
         }
 
-        if n.is_script(t) {
+        if token == Token::SCRIPT {
             if self.recorded_externs.last() == Some(&n) {
                 self.recorded_externs.pop();
                 return false;
@@ -1896,6 +1918,24 @@ impl TypeCheck {
     /// straightforward.
     // port: TypeCheck#visit
     fn visit_impl(&mut self, t: &mut NodeTraversal<'_>, n: NodeId, parent: Option<NodeId>) {
+        let ctx = TypeCheckCtx {
+            scope: t.get_typed_scope(),
+            enclosing_function: t.get_enclosing_function(),
+            in_global_scope: t.in_global_scope(),
+        };
+        self.visit_with_ctx(t.get_compiler(), ctx, n, parent);
+    }
+
+    fn visit_with_ctx(
+        &mut self,
+        compiler: &mut AbstractCompiler,
+        ctx: TypeCheckCtx,
+        n: NodeId,
+        parent: Option<NodeId>,
+    ) {
+        let token = n.get_token(compiler);
+        let existing_ty = n.get_jstype(compiler);
+
         let child_type: TypeId;
         let left_type: TypeId;
         let right_type: TypeId;
@@ -1907,7 +1947,6 @@ impl TypeCheck {
         // Rust-only (performance divergence): inline the dense `well_formed_templatized_types`
         // hit check and retain `existing_ty` so already-typed leaf tokens skip redundant
         // `ensure_typed*` / `get_typed_scope` / `get_jstype` lookups.
-        let existing_ty = n.get_jstype(t);
         if let Some(ty) = existing_ty
             && !self
                 .well_formed_templatized_types
@@ -1916,15 +1955,14 @@ impl TypeCheck {
                 .unwrap_or(false)
         {
             self.validator.expect_well_formed_templatized_type_cached(
-                t.get_compiler(),
+                compiler,
                 n,
                 &mut self.well_formed_templatized_types,
             );
         }
 
-        match n.get_token(t) {
+        match token {
             Token::CAST => {
-                let compiler = t.get_compiler();
                 let expr = n.get_first_child(compiler).unwrap();
                 let expr_type = self.get_js_type(compiler, expr);
                 let cast_type = self.get_js_type(compiler, n);
@@ -1947,10 +1985,9 @@ impl TypeCheck {
                     expr.set_jstype(compiler, Some(cast_type));
                 }
             }
-            Token::NAME => typeable = self.visit_name(t, n, parent),
+            Token::NAME => typeable = self.visit_name(compiler, ctx, n, parent, existing_ty),
             Token::COMMA => {
                 if existing_ty.is_none() {
-                    let compiler = t.get_compiler();
                     let last = n.get_last_child(compiler).unwrap();
                     let ty = self.get_js_type(compiler, last);
                     self.ensure_typed_with_type(compiler, n, Some(ty));
@@ -1958,25 +1995,23 @@ impl TypeCheck {
             }
             Token::THIS => {
                 if existing_ty.is_none() {
-                    let scope = t.get_typed_scope();
-                    let compiler = t.get_compiler();
-                    let ty = scope.get_type_of_this(compiler);
+                    let ty = ctx.scope.get_type_of_this(compiler);
                     self.ensure_typed_with_type(compiler, n, ty);
                 }
             }
             Token::NULL => {
                 if existing_ty.is_none() {
-                    self.ensure_typed_native(t.get_compiler(), n, NULL_TYPE);
+                    self.ensure_typed_native(compiler, n, NULL_TYPE);
                 }
             }
             Token::NUMBER => {
                 if existing_ty.is_none() {
-                    self.ensure_typed_native(t.get_compiler(), n, NUMBER_TYPE);
+                    self.ensure_typed_native(compiler, n, NUMBER_TYPE);
                 }
             }
             Token::BIGINT => {
                 if existing_ty.is_none() {
-                    self.ensure_typed_native(t.get_compiler(), n, BIGINT_TYPE);
+                    self.ensure_typed_native(compiler, n, BIGINT_TYPE);
                 }
             }
             Token::GETTER_DEF | Token::SETTER_DEF => {
@@ -1984,51 +2019,51 @@ impl TypeCheck {
             }
             Token::ARRAYLIT => {
                 if existing_ty.is_none() {
-                    self.ensure_typed_native(t.get_compiler(), n, ARRAY_TYPE);
+                    self.ensure_typed_native(compiler, n, ARRAY_TYPE);
                 }
             }
             Token::REGEXP => {
                 if existing_ty.is_none() {
-                    self.ensure_typed_native(t.get_compiler(), n, REGEXP_TYPE);
+                    self.ensure_typed_native(compiler, n, REGEXP_TYPE);
                 }
             }
             Token::GETPROP => {
-                self.visit_get_prop(t, n);
+                self.visit_get_prop(compiler, ctx, n, existing_ty);
                 let parent = parent.unwrap();
-                typeable = !(parent.is_assign(t) && parent.get_first_child(t) == Some(n));
+                typeable =
+                    !(parent.is_assign(compiler) && parent.get_first_child(compiler) == Some(n));
             }
-            Token::OPTCHAIN_GETPROP => self.visit_opt_chain_get_prop(t.get_compiler(), n),
-            Token::OPTCHAIN_GETELEM => self.visit_opt_chain_get_elem(t.get_compiler(), n),
+            Token::OPTCHAIN_GETPROP => self.visit_opt_chain_get_prop(compiler, n),
+            Token::OPTCHAIN_GETELEM => self.visit_opt_chain_get_elem(compiler, n),
             Token::GETELEM => {
-                self.visit_get_elem(t.get_compiler(), n);
+                self.visit_get_elem(compiler, n);
                 // The type of GETELEM is always unknown, so no point counting that.
                 // If that unknown leaks elsewhere (say by an assignment to another
                 // variable), then it will be counted.
                 typeable = false;
             }
             Token::VAR | Token::LET | Token::CONST => {
-                self.visit_var(t, n);
+                self.visit_var(compiler, ctx, n);
                 typeable = false;
             }
-            Token::NEW => self.visit_new(t.get_compiler(), n),
+            Token::NEW => self.visit_new(compiler, n),
             Token::OPTCHAIN_CALL => {
                 // We reuse the `visitCall` functionality for OptChain call nodes because we don't
                 // report an error for regular calls when the callee is null or undefined. However,
                 // we make sure `typeable` isn't explicitly unset as OptChain nodes are always typed
                 // during inference.
-                self.visit_call(t, n)
+                self.visit_call(compiler, ctx, n)
             }
             Token::CALL => {
-                self.visit_call(t, n);
-                typeable = !parent.unwrap().is_expr_result(t);
+                self.visit_call(compiler, ctx, n);
+                typeable = !parent.unwrap().is_expr_result(compiler);
             }
             Token::RETURN => {
-                self.visit_return(t, n);
+                self.visit_return(compiler, ctx, n);
                 typeable = false;
             }
-            Token::YIELD => self.visit_yield(t, n),
+            Token::YIELD => self.visit_yield(compiler, ctx, n),
             Token::DEC | Token::INC => {
-                let compiler = t.get_compiler();
                 left = n.get_first_child(compiler).unwrap();
                 self.check_prop_creation(compiler, left);
                 let n_type = self.get_js_type(compiler, n);
@@ -2060,23 +2095,22 @@ impl TypeCheck {
             }
             Token::VOID => {
                 if existing_ty.is_none() {
-                    self.ensure_typed_native(t.get_compiler(), n, VOID_TYPE);
+                    self.ensure_typed_native(compiler, n, VOID_TYPE);
                 }
             }
             Token::STRINGLIT | Token::TYPEOF | Token::TEMPLATELIT | Token::TEMPLATELIT_STRING => {
                 if existing_ty.is_none() {
-                    self.ensure_typed_native(t.get_compiler(), n, STRING_TYPE);
+                    self.ensure_typed_native(compiler, n, STRING_TYPE);
                 }
             }
             Token::TAGGED_TEMPLATELIT => {
-                self.visit_tagged_template_lit(t.get_compiler(), n);
-                self.ensure_typed(t.get_compiler(), n);
+                self.visit_tagged_template_lit(compiler, n);
+                self.ensure_typed(compiler, n);
             }
-            Token::BITNOT => self.visit_bitwise_not(t.get_compiler(), n),
-            Token::POS => self.visit_unary_plus(t.get_compiler(), n),
-            Token::NEG => self.visit_unary_minus(t.get_compiler(), n),
+            Token::BITNOT => self.visit_bitwise_not(compiler, n),
+            Token::POS => self.visit_unary_plus(compiler, n),
+            Token::NEG => self.visit_unary_minus(compiler, n),
             Token::EQ | Token::NE | Token::SHEQ | Token::SHNE => {
-                let compiler = t.get_compiler();
                 left = n.get_first_child(compiler).unwrap();
                 right = n.get_last_child(compiler).unwrap();
 
@@ -2165,9 +2199,8 @@ impl TypeCheck {
                 }
             }
             Token::LT | Token::LE | Token::GT | Token::GE => {
-                let left_side = n.get_first_child(t).unwrap();
-                let right_side = n.get_last_child(t).unwrap();
-                let compiler = t.get_compiler();
+                let left_side = n.get_first_child(compiler).unwrap();
+                let right_side = n.get_last_child(compiler).unwrap();
                 left_type = self.get_js_type(compiler, left_side);
                 right_type = self.get_js_type(compiler, right_side);
                 // Rust-only (performance divergence): `number` and `unknown` are always valid
@@ -2236,20 +2269,21 @@ impl TypeCheck {
                             self.validator
                                 .expect_string(compiler, left_side, left_type, message);
                             let string_type = self.get_native_type(compiler, STRING_TYPE);
-                            self.validator.expect_not_null_or_undefined(
-                                t,
+                            self.validator.expect_not_null_or_undefined_in_scope(
+                                compiler,
+                                ctx.in_global_scope,
                                 left_side,
                                 left_type,
                                 message,
                                 string_type,
                             );
                             message = "right side of comparison";
-                            let compiler = t.get_compiler();
                             self.validator
                                 .expect_string(compiler, right_side, right_type, message);
                             let string_type = self.get_native_type(compiler, STRING_TYPE);
-                            self.validator.expect_not_null_or_undefined(
-                                t,
+                            self.validator.expect_not_null_or_undefined_in_scope(
+                                compiler,
+                                ctx.in_global_scope,
                                 right_side,
                                 right_type,
                                 message,
@@ -2258,10 +2292,9 @@ impl TypeCheck {
                         }
                     }
                 }
-                self.ensure_typed_native(t.get_compiler(), n, BOOLEAN_TYPE);
+                self.ensure_typed_native(compiler, n, BOOLEAN_TYPE);
             }
             Token::IN => {
-                let compiler = t.get_compiler();
                 left = n.get_first_child(compiler).unwrap();
                 right = n.get_last_child(compiler).unwrap();
                 right_type = self.get_js_type(compiler, right);
@@ -2290,7 +2323,6 @@ impl TypeCheck {
                 self.ensure_typed_native(compiler, n, BOOLEAN_TYPE);
             }
             Token::INSTANCEOF => {
-                let compiler = t.get_compiler();
                 left = n.get_first_child(compiler).unwrap();
                 right = n.get_last_child(compiler).unwrap();
                 let right_js_type = self.get_js_type(compiler, right);
@@ -2314,7 +2346,7 @@ impl TypeCheck {
                 self.ensure_typed_native(compiler, n, BOOLEAN_TYPE);
             }
             Token::ASSIGN | Token::ASSIGN_OR | Token::ASSIGN_AND | Token::ASSIGN_COALESCE => {
-                self.visit_assign(t, n);
+                self.visit_assign(compiler, ctx, n);
                 typeable = false;
             }
             Token::ASSIGN_LSH
@@ -2329,7 +2361,6 @@ impl TypeCheck {
             | Token::ASSIGN_ADD
             | Token::ASSIGN_MUL
             | Token::ASSIGN_EXPONENT => {
-                let compiler = t.get_compiler();
                 let first = n.get_first_child(compiler).unwrap();
                 self.check_prop_creation(compiler, first);
                 let op = n.get_token(compiler);
@@ -2347,17 +2378,15 @@ impl TypeCheck {
             | Token::ADD
             | Token::MUL
             | Token::EXPONENT => {
-                let compiler = t.get_compiler();
                 let op = n.get_token(compiler);
                 self.visit_binary_operator(compiler, op, n);
             }
             Token::TRUE | Token::FALSE | Token::NOT | Token::DELPROP => {
                 if existing_ty.is_none() {
-                    self.ensure_typed_native(t.get_compiler(), n, BOOLEAN_TYPE);
+                    self.ensure_typed_native(compiler, n, BOOLEAN_TYPE);
                 }
             }
             Token::CASE => {
-                let compiler = t.get_compiler();
                 let switch_condition = parent.unwrap().get_previous(compiler).unwrap();
                 let switch_condition_type = self.get_js_type(compiler, switch_condition);
                 let first = n.get_first_child(compiler).unwrap();
@@ -2371,7 +2400,6 @@ impl TypeCheck {
                 typeable = false;
             }
             Token::WITH => {
-                let compiler = t.get_compiler();
                 let child = n.get_first_child(compiler).unwrap();
                 child_type = self.get_js_type(compiler, child);
                 self.validator.expect_object(
@@ -2382,9 +2410,9 @@ impl TypeCheck {
                 );
                 typeable = false;
             }
-            Token::FUNCTION => self.visit_function(t.get_compiler(), n),
-            Token::CLASS => self.visit_class(t.get_compiler(), n),
-            Token::MODULE_BODY => self.visit_module_body(t, n),
+            Token::FUNCTION => self.visit_function(compiler, n),
+            Token::CLASS => self.visit_class(compiler, n),
+            Token::MODULE_BODY => self.visit_module_body(compiler, n),
             // These nodes have no interesting type behavior.
             // These nodes require data flow analysis.
             Token::PARAM_LIST
@@ -2424,9 +2452,8 @@ impl TypeCheck {
             | Token::ITER_REST
             | Token::OBJECT_REST
             | Token::DESTRUCTURING_LHS => typeable = false,
-            Token::DYNAMIC_IMPORT => self.visit_dynamic_import(t, n),
+            Token::DYNAMIC_IMPORT => self.visit_dynamic_import(compiler, ctx, n),
             Token::ARRAY_PATTERN => {
-                let compiler = t.get_compiler();
                 self.ensure_typed(compiler, n);
                 let ty = self.get_js_type(compiler, n);
                 self.validator.expect_autoboxes_to_iterable(
@@ -2436,13 +2463,14 @@ impl TypeCheck {
                     "array pattern destructuring requires an Iterable",
                 );
             }
-            Token::OBJECT_PATTERN => self.visit_object_pattern(t.get_compiler(), n),
+            Token::OBJECT_PATTERN => self.visit_object_pattern(compiler, n),
             Token::DEFAULT_VALUE => {
-                let first = n.get_first_child(t).unwrap();
-                let second = n.get_second_child(t).unwrap();
-                let second_type = self.get_js_type(t.get_compiler(), second);
+                let first = n.get_first_child(compiler).unwrap();
+                let second = n.get_second_child(compiler).unwrap();
+                let second_type = self.get_js_type(compiler, second);
                 self.check_can_assign_to_with_scope(
-                    t,
+                    compiler,
+                    ctx,
                     n,
                     first,
                     second_type,
@@ -2453,7 +2481,6 @@ impl TypeCheck {
                 // Every other usage of a destructuring pattern is checked while visiting the
                 // pattern, but default values are different because they are a conditional
                 // assignment and the pattern is not given the default value's type
-                let compiler = t.get_compiler();
                 let lhs = n.get_first_child(compiler).unwrap();
                 let rhs = n.get_second_child(compiler).unwrap();
                 if lhs.is_array_pattern(compiler) {
@@ -2479,7 +2506,6 @@ impl TypeCheck {
                 typeable = false;
             }
             Token::CLASS_MEMBERS => {
-                let compiler = t.get_compiler();
                 let parent = parent.unwrap();
                 let parent_fn_type = {
                     let parent_type = parent.get_jstype(compiler).expect("NullPointerException");
@@ -2502,7 +2528,6 @@ impl TypeCheck {
                 typeable = false;
             }
             Token::FOR_IN => {
-                let compiler = t.get_compiler();
                 let obj = n.get_second_child(compiler).unwrap();
                 let obj_type = self.get_js_type(compiler, obj);
                 let is_struct = {
@@ -2515,7 +2540,6 @@ impl TypeCheck {
                 typeable = false;
             }
             Token::FOR_OF | Token::FOR_AWAIT_OF => {
-                let compiler = t.get_compiler();
                 let second = n.get_second_child(compiler).unwrap();
                 self.ensure_typed(compiler, second);
                 typeable = false;
@@ -2528,9 +2552,8 @@ impl TypeCheck {
             | Token::AND
             | Token::HOOK
             | Token::OR
-            | Token::COALESCE => self.ensure_typed(t.get_compiler(), n),
+            | Token::COALESCE => self.ensure_typed(compiler, n),
             Token::OBJECTLIT => {
-                let compiler = t.get_compiler();
                 // If this is an enum, then give that type to the objectlit as well.
                 let parent_type = parent.unwrap().get_jstype(compiler);
                 // Rust-only: Java's `instanceof EnumType` (the exact class, not a proxy to one).
@@ -2549,11 +2572,10 @@ impl TypeCheck {
                 }
             }
             Token::ITER_SPREAD | Token::OBJECT_SPREAD => {
-                self.check_spread(t.get_compiler(), n);
+                self.check_spread(compiler, n);
                 typeable = false;
             }
             _ => {
-                let compiler = t.get_compiler();
                 let token = n.get_token(compiler).to_string();
                 Self::report(compiler, n, &UNEXPECTED_TOKEN, &[&token]);
                 self.ensure_typed(compiler, n);
@@ -2563,17 +2585,19 @@ impl TypeCheck {
         // Visit the body of blockless arrow functions and loop initializers of for-of loops.
         // We do the for-of check here, instead of when visiting FOR_OF, in order to get the
         // correct TypedScope.
-        let n_parent = parent.unwrap_or_else(|| n.get_parent(t).unwrap());
-        match n_parent.get_token(t) {
+        let n_parent = parent.unwrap_or_else(|| n.get_parent(compiler).unwrap());
+        match n_parent.get_token(compiler) {
             Token::FUNCTION
-                if n_parent.is_arrow_function(t)
-                    && !n.is_block(t)
-                    && n_parent.get_last_child(t) == Some(n) =>
+                if n_parent.is_arrow_function(compiler)
+                    && !n.is_block(compiler)
+                    && n_parent.get_last_child(compiler) == Some(n) =>
             {
-                self.visit_implicit_return_expression(t, n);
+                self.visit_implicit_return_expression(compiler, ctx, n);
             }
-            Token::FOR_OF | Token::FOR_AWAIT_OF if n_parent.get_first_child(t) == Some(n) => {
-                self.check_for_of_types(t, n_parent);
+            Token::FOR_OF | Token::FOR_AWAIT_OF
+                if n_parent.get_first_child(compiler) == Some(n) =>
+            {
+                self.check_for_of_types(compiler, ctx, n_parent);
             }
             _ => {}
         }
@@ -2587,16 +2611,17 @@ impl TypeCheck {
                 self.debug_type_logger
                     .as_mut()
                     .unwrap()
-                    .maybe_log_type_of_node(t.get_compiler(), n);
+                    .maybe_log_type_of_node(compiler, n);
             }
-            self.do_percent_typed_accounting(t.get_compiler(), n);
+            let ty = existing_ty.or_else(|| n.get_jstype(compiler));
+            self.do_percent_typed_accounting_with_type(compiler, n, ty);
         }
 
-        if t.get_compiler()
+        if compiler
             .ast
             .node_has_any_prop(n, 1 << closure_rhino::node::Prop::JSDOC_INFO as u8)
         {
-            self.check_jsdoc_info_contains_object_with_bad_key(t.get_compiler(), n);
+            self.check_jsdoc_info_contains_object_with_bad_key(compiler, n);
         }
 
         // If this is the node which started logging types, stop logging.
@@ -2726,15 +2751,24 @@ impl TypeCheck {
 
     /// Counts the given node in the typed statistics.
     // port: TypeCheck#doPercentTypedAccounting
-    fn do_percent_typed_accounting(&mut self, compiler: &mut AbstractCompiler, n: NodeId) {
-        let type_ = n.get_jstype(compiler);
+    #[inline]
+    fn do_percent_typed_accounting_with_type(
+        &mut self,
+        compiler: &mut AbstractCompiler,
+        n: NodeId,
+        type_: Option<TypeId>,
+    ) {
         match type_ {
             None => self.null_count += 1,
             Some(type_) => {
-                let is_unknown = self.is_cached_unknown(type_) || {
-                    let (reg, ast) = compiler.get_type_registry_and_ast();
-                    type_.is_unknown_type(reg, ast)
-                };
+                let is_unknown = self.is_cached_unknown(type_)
+                    || (self.cached_number_type != Some(type_)
+                        && self.cached_string_type != Some(type_)
+                        && self.cached_boolean_type != Some(type_)
+                        && {
+                            let (reg, ast) = compiler.get_type_registry_and_ast();
+                            type_.is_unknown_type(reg, ast)
+                        });
                 if is_unknown {
                     if self.report_unknown_types
                         && !n.get_parent(compiler).unwrap().is_expr_result(compiler)
@@ -2837,21 +2871,22 @@ impl TypeCheck {
     ///
     /// `assign`: the assign node (`assign.isAssign()` is an implicit invariant)
     // port: TypeCheck#visitAssign
-    fn visit_assign(&mut self, t: &mut NodeTraversal<'_>, assign: NodeId) {
-        let info = assign.get_jsdoc_info(t);
-        let lvalue = assign.get_first_child(t).unwrap();
-        let rvalue = assign.get_last_child(t).unwrap();
+    fn visit_assign(&mut self, compiler: &mut AbstractCompiler, ctx: TypeCheckCtx, assign: NodeId) {
+        let info = assign.get_jsdoc_info(compiler);
+        let lvalue = assign.get_first_child(compiler).unwrap();
+        let rvalue = assign.get_last_child(compiler).unwrap();
 
-        let right_type = self.get_js_type(t.get_compiler(), rvalue);
+        let right_type = self.get_js_type(compiler, rvalue);
         self.check_can_assign_to_with_scope(
-            t,
+            compiler,
+            ctx,
             assign,
             lvalue,
             right_type,
             info.as_deref(),
             "assignment",
         );
-        self.ensure_typed_with_type(t.get_compiler(), assign, Some(right_type));
+        self.ensure_typed_with_type(compiler, assign, Some(right_type));
     }
 
     /// Checks that we can assign the given right type to the given lvalue or destructuring
@@ -2863,20 +2898,30 @@ impl TypeCheck {
     /// we're assigning or a destructuring pattern. `right_type`: The type we're assigning to the
     /// lvalue. `msg`: A message to report along with any type mismatch warnings.
     // port: TypeCheck#checkCanAssignToWithScope
+    #[allow(clippy::too_many_arguments)]
     fn check_can_assign_to_with_scope(
         &mut self,
-        t: &mut NodeTraversal<'_>,
+        compiler: &mut AbstractCompiler,
+        ctx: TypeCheckCtx,
         node_to_warn: NodeId,
         lvalue: NodeId,
         right_type: TypeId,
         info: Option<&JSDocInfo>,
         msg: &str,
     ) {
-        if lvalue.is_destructuring_pattern(t) {
-            self.check_destructuring_assignment(t, node_to_warn, lvalue, right_type, msg);
+        if lvalue.is_destructuring_pattern(compiler) {
+            self.check_destructuring_assignment(
+                compiler,
+                ctx,
+                node_to_warn,
+                lvalue,
+                right_type,
+                msg,
+            );
         } else {
             self.check_can_assign_to_name_getprop_or_getelem(
-                t,
+                compiler,
+                ctx,
                 node_to_warn,
                 lvalue,
                 right_type,
@@ -2891,14 +2936,15 @@ impl TypeCheck {
     // port: TypeCheck#checkDestructuringAssignment
     fn check_destructuring_assignment(
         &mut self,
-        t: &mut NodeTraversal<'_>,
+        compiler: &mut AbstractCompiler,
+        ctx: TypeCheckCtx,
         node_to_warn: NodeId,
         pattern: NodeId,
         right_type: TypeId,
         msg: &str,
     ) {
         let targets = DestructuredTarget::create_all_non_empty_targets_in_pattern(
-            t.get_compiler(),
+            compiler,
             Some(right_type),
             pattern,
         );
@@ -2906,11 +2952,12 @@ impl TypeCheck {
             // TODO(b/77597706): this is not very efficient because it re-infers the types below,
             // which we already did once in TypeInference. don't repeat the work.
             let inferred = {
-                let (reg, ast) = t.get_compiler().get_type_registry_and_ast();
+                let (reg, ast) = compiler.get_type_registry_and_ast();
                 target.infer_type(reg, ast)
             };
             self.check_can_assign_to_with_scope(
-                t,
+                compiler,
+                ctx,
                 node_to_warn,
                 target.get_node(),
                 inferred,
@@ -2929,9 +2976,11 @@ impl TypeCheck {
     /// we're assigning - a NAME, GETELEM, or GETPROP. `right_type`: The type we're assigning to
     /// the lvalue. `msg`: A message to report along with any type mismatch warnings.
     // port: TypeCheck#checkCanAssignToNameGetpropOrGetelem
+    #[allow(clippy::too_many_arguments)]
     fn check_can_assign_to_name_getprop_or_getelem(
         &mut self,
-        t: &mut NodeTraversal<'_>,
+        compiler: &mut AbstractCompiler,
+        ctx: TypeCheckCtx,
         node_to_warn: NodeId,
         lvalue: NodeId,
         right_type: TypeId,
@@ -2939,118 +2988,126 @@ impl TypeCheck {
         msg: &str,
     ) {
         check_argument!(
-            lvalue.is_name(t)
-                || lvalue.is_get_prop(t)
-                || lvalue.is_get_elem(t)
-                || lvalue.is_cast(t),
+            lvalue.is_name(compiler)
+                || lvalue.is_get_prop(compiler)
+                || lvalue.is_get_elem(compiler)
+                || lvalue.is_cast(compiler),
             "%s",
-            lvalue.to_string(t)
+            lvalue.to_string(compiler)
         );
 
         // Ensure our LHS is not readonly.
-        self.check_not_readonly_property_assignment(t.get_compiler(), lvalue);
+        self.check_not_readonly_property_assignment(compiler, lvalue);
 
-        if lvalue.is_get_prop(t) {
-            let object = lvalue.get_first_child(t).unwrap();
-            let object_js_type = self.get_js_type(t.get_compiler(), object);
-            let pname = lvalue.get_string(t);
+        if lvalue.is_get_prop(compiler) {
+            let object = lvalue.get_first_child(compiler).unwrap();
+            let object_js_type = self.get_js_type(compiler, object);
+            let object_is_proto_getprop =
+                object.is_get_prop(compiler) && object.get_string_ref(compiler) == "prototype";
 
             // the first name in this getprop refers to an interface
             // we perform checks in addition to the ones below
-            if object.is_get_prop(t) {
-                let compiler = t.get_compiler();
+            if object_is_proto_getprop {
                 let object_first = object.get_first_child(compiler).unwrap();
                 let js_type = self.get_js_type(compiler, object_first);
-                if js_type.is_interface(compiler.get_type_registry())
-                    && object.get_string_ref(compiler) == "prototype"
-                {
+                if js_type.is_interface(compiler.get_type_registry()) {
                     self.visit_interface_property_assignment(compiler, object, lvalue);
                 }
             }
 
-            self.check_enum_alias(t, info, right_type, node_to_warn);
-            self.check_prop_creation(t.get_compiler(), lvalue);
+            self.check_enum_alias(compiler, ctx, info, right_type, node_to_warn);
 
-            let compiler = t.get_compiler();
-            // Prototype assignments are special, because they actually affect
-            // the definition of a class. These are mostly validated
-            // during TypedScopeCreator, and we only look for the "dumb" cases here.
-            // object.prototype = ...;
-            if pname == "prototype" {
-                self.validator.expect_can_assign_to_prototype(
-                    compiler,
-                    object_js_type,
-                    node_to_warn,
-                    right_type,
-                );
-                return;
-            }
+            let is_proto_prop = lvalue.get_string_ref(compiler) == "prototype";
+            if !self.is_cached_unknown(object_js_type) || object_is_proto_getprop || is_proto_prop {
+                self.check_prop_creation(compiler, lvalue);
 
-            // The generic checks for 'object.property' when 'object' is known,
-            // and 'property' is declared on it.
-            // object.property = ...;
-            let object_cast_type = {
-                let (reg, ast) = compiler.get_type_registry_and_ast();
-                object_js_type
-                    .restrict_by_not_null_or_undefined(reg, ast)
-                    .to_maybe_object_type(reg)
-            };
-            let expected_property_type = self.get_property_type_if_declared(
-                compiler,
-                object_cast_type,
-                StringKey::new(pname.clone()).into(),
-            );
-
-            self.check_property_inheritance_on_assignment(
-                compiler,
-                node_to_warn,
-                object,
-                StringKey::new(pname.clone()).into(),
-                info,
-                expected_property_type,
-            );
-
-            // If we successfully found a non-unknown declared type, validate the assignment and
-            // don't do any further checks.
-            let is_unknown = self.is_cached_unknown(expected_property_type) || {
-                let (reg, ast) = compiler.get_type_registry_and_ast();
-                expected_property_type.is_unknown_type(reg, ast)
-            };
-            if !is_unknown {
-                // Rust-only (performance divergence): if the assignment is already valid on the
-                // fast path (no diagnostics or side effects), skip walking the prototype chain for
-                // `@implicitCast`.
-                let fast_ok = {
-                    let (reg, ast) = compiler.get_type_registry_and_ast();
-                    TypeValidator::can_assign_to_property_fast(
-                        reg,
-                        ast,
-                        right_type,
-                        expected_property_type,
-                    )
-                };
-                if !fast_ok && !Self::property_is_implicit_cast(compiler, object_cast_type, &pname)
-                {
-                    self.validator.expect_can_assign_to_property_of_js(
+                // Prototype assignments are special, because they actually affect
+                // the definition of a class. These are mostly validated
+                // during TypedScopeCreator, and we only look for the "dumb" cases here.
+                // object.prototype = ...;
+                if is_proto_prop {
+                    self.validator.expect_can_assign_to_prototype(
                         compiler,
+                        object_js_type,
                         node_to_warn,
                         right_type,
-                        expected_property_type,
+                    );
+                    return;
+                }
+
+                // The generic checks for 'object.property' when 'object' is known,
+                // and 'property' is declared on it.
+                // object.property = ...;
+                let pname = lvalue.get_string(compiler);
+                let object_cast_type = {
+                    let (reg, ast) = compiler.get_type_registry_and_ast();
+                    object_js_type
+                        .restrict_by_not_null_or_undefined(reg, ast)
+                        .to_maybe_object_type(reg)
+                };
+                let expected_property_type = self.get_property_type_if_declared(
+                    compiler,
+                    object_cast_type,
+                    StringKey::new(pname.clone()).into(),
+                );
+
+                if object_is_proto_getprop
+                    || object_js_type
+                        .to_maybe_function_type(compiler.get_type_registry())
+                        .is_some()
+                {
+                    self.check_property_inheritance_on_assignment(
+                        compiler,
+                        node_to_warn,
                         object,
-                        &pname,
+                        StringKey::new(pname.clone()).into(),
+                        info,
+                        expected_property_type,
                     );
                 }
-                return;
+
+                // If we successfully found a non-unknown declared type, validate the assignment and
+                // don't do any further checks.
+                let is_unknown = self.is_cached_unknown(expected_property_type) || {
+                    let (reg, ast) = compiler.get_type_registry_and_ast();
+                    expected_property_type.is_unknown_type(reg, ast)
+                };
+                if !is_unknown {
+                    // Rust-only (performance divergence): if the assignment is already valid on the
+                    // fast path (no diagnostics or side effects), skip walking the prototype chain for
+                    // `@implicitCast`.
+                    let fast_ok = {
+                        let (reg, ast) = compiler.get_type_registry_and_ast();
+                        TypeValidator::can_assign_to_property_fast(
+                            reg,
+                            ast,
+                            right_type,
+                            expected_property_type,
+                        )
+                    };
+                    if !fast_ok
+                        && !Self::property_is_implicit_cast(compiler, object_cast_type, &pname)
+                    {
+                        self.validator.expect_can_assign_to_property_of_js(
+                            compiler,
+                            node_to_warn,
+                            right_type,
+                            expected_property_type,
+                            object,
+                            &pname,
+                        );
+                    }
+                    return;
+                }
             }
-        } else if lvalue.is_get_elem(t)
+        } else if lvalue.is_get_elem(compiler)
             && lvalue
-                .get_second_child(t)
+                .get_second_child(compiler)
                 .unwrap()
-                .get_jstype(t)
+                .get_jstype(compiler)
                 .expect("NullPointerException")
-                .is_known_symbol_value_type(t.get_compiler().get_type_registry())
+                .is_known_symbol_value_type(compiler.get_type_registry())
         {
-            let compiler = t.get_compiler();
             let object = lvalue.get_first_child(compiler).unwrap();
             let object_js_type = self.get_js_type(compiler, object);
             let object_cast_type = {
@@ -3086,11 +3143,10 @@ impl TypeCheck {
         // e.g.,
         // var obj = createUnknownType();
         // /** @type {number} */ obj.foo = true;
-        let mut left_type = self.get_js_type(t.get_compiler(), lvalue);
-        if lvalue.is_qualified_name(t) {
+        let mut left_type = self.get_js_type(compiler, lvalue);
+        if lvalue.is_qualified_name(compiler) {
             // variable with inferred type case
-            let scope = t.get_typed_scope();
-            let compiler = t.get_compiler();
+            let scope = ctx.scope;
             // Rust-only (performance divergence): for `NAME` lvalues, probe `scope.get_var` by
             // reference without allocating; for `GETPROP` lvalues, consult `qualified_roots` +
             // property-suffix Bloom masks before allocating `get_qualified_name` and probing scope.
@@ -3152,7 +3208,6 @@ impl TypeCheck {
             }
         } // Fall through case for arbitrary LHS and arbitrary RHS.
 
-        let compiler = t.get_compiler();
         // Rust-only (performance divergence): skip `expect_can_assign_to` for trivially valid
         // assignments (unknown RHS/LHS, `*` LHS, or identical non-arrow/template types).
         if self.is_cached_unknown(right_type)
@@ -4122,11 +4177,20 @@ impl TypeCheck {
     /// name lookups as well as error reporting. `n`: The node being visited. Returns whether the
     /// node is typeable or not.
     // port: TypeCheck#visitName
-    fn visit_name(&mut self, t: &mut NodeTraversal<'_>, n: NodeId, parent: Option<NodeId>) -> bool {
+    fn visit_name(
+        &mut self,
+        compiler: &mut AbstractCompiler,
+        ctx: TypeCheckCtx,
+        n: NodeId,
+        parent: Option<NodeId>,
+        existing_ty: Option<TypeId>,
+    ) -> bool {
+        let parent = parent.expect("NullPointerException");
+        let parent_node_type = parent.get_token(compiler);
         // Skip empty function expression names. They don't need a type.
         let is_function_name =
-            n.get_parent(t).unwrap().is_function(t) && n.is_first_child_of(t, parent);
-        if is_function_name && n.get_string_ref(t).is_empty() {
+            parent_node_type == Token::FUNCTION && parent.get_first_child(compiler) == Some(n);
+        if is_function_name && n.get_string_ref(compiler).is_empty() {
             return false;
         }
 
@@ -4139,44 +4203,46 @@ impl TypeCheck {
         // node in an expression (which therefore needs to have a type
         // assigned for it) versus some other decorative node that we
         // can safely ignore.
-        let parent = parent.expect("NullPointerException");
-        let parent_node_type = parent.get_token(t);
         if is_function_name
-            || parent_node_type == Token::CATCH
-            || parent_node_type == Token::PARAM_LIST
-            || NodeUtil::is_name_declaration(t, Some(parent))
+            || matches!(
+                parent_node_type,
+                Token::CATCH | Token::PARAM_LIST | Token::VAR | Token::LET | Token::CONST
+            )
         {
             report_if_missing_type = false;
-        }
-
-        // Not need to type first key in for-in or for-of.
-        if NodeUtil::is_enhanced_for(t, parent) && parent.get_first_child(t) == Some(n) {
+        } else if matches!(
+            parent_node_type,
+            Token::FOR_IN | Token::FOR_OF | Token::FOR_AWAIT_OF
+        ) && parent.get_first_child(compiler) == Some(n)
+        {
+            // Not need to type first key in for-in or for-of.
             report_if_missing_type = false;
         }
 
-        let mut type_ = n.get_jstype(t);
-        if type_.is_none() {
-            type_ = Some(self.get_native_type(t.get_compiler(), UNKNOWN_TYPE));
+        if existing_ty.is_none() {
+            let mut type_ = Some(self.get_native_type(compiler, UNKNOWN_TYPE));
             // TODO(b/149843534): crash instead of defaulting to '?' when the var is null.
-            let scope = t.get_typed_scope();
-            let compiler = t.get_compiler();
             let name = n.get_string(compiler);
-            let var = scope.get_var(compiler, name);
+            let var = ctx.scope.get_var(compiler, name);
             if let Some(var) = var {
                 type_ = Some(check_not_null!(var.get_type(compiler)));
             }
+            self.ensure_typed_with_type(compiler, n, type_);
         }
-        self.ensure_typed_with_type(t.get_compiler(), n, type_);
         report_if_missing_type
     }
 
     /// Visits the loop variable of a FOR_OF and FOR_AWAIT_OF and verifies the type being
     /// assigned to it.
     // port: TypeCheck#checkForOfTypes
-    fn check_for_of_types(&mut self, t: &mut NodeTraversal<'_>, for_of: NodeId) {
-        let mut lhs = for_of.get_first_child(t).unwrap();
-        let iterable = for_of.get_second_child(t).unwrap();
-        let compiler = t.get_compiler();
+    fn check_for_of_types(
+        &mut self,
+        compiler: &mut AbstractCompiler,
+        ctx: TypeCheckCtx,
+        for_of: NodeId,
+    ) {
+        let mut lhs = for_of.get_first_child(compiler).unwrap();
+        let iterable = for_of.get_second_child(compiler).unwrap();
         let iterable_type = self.get_js_type(compiler, iterable);
 
         let actual_type: TypeId = if for_of.is_for_await_of(compiler) {
@@ -4227,7 +4293,8 @@ impl TypeCheck {
 
         let info = lhs.get_jsdoc_info(compiler);
         self.check_can_assign_to_with_scope(
-            t,
+            compiler,
+            ctx,
             for_of,
             lhs,
             actual_type,
@@ -4241,18 +4308,24 @@ impl TypeCheck {
     /// `t`: The node traversal object that supplies context, such as the scope chain to use in
     /// name lookups as well as error reporting. `n`: The node being visited.
     // port: TypeCheck#visitGetProp
-    fn visit_get_prop(&mut self, t: &mut NodeTraversal<'_>, n: NodeId) {
+    fn visit_get_prop(
+        &mut self,
+        compiler: &mut AbstractCompiler,
+        ctx: TypeCheckCtx,
+        n: NodeId,
+        existing_ty: Option<TypeId>,
+    ) {
         // obj.prop or obj.method()
         // Lots of types can appear on the left, a call to a void function can
         // never be on the left. getPropertyType will decide what is acceptable
         // and what isn't.
-        let obj_node = n.get_first_child(t).unwrap();
-        let child_type = self.get_js_type(t.get_compiler(), obj_node);
-        let child_flags = self.get_type_check_flags(t.get_compiler(), child_type);
+        let obj_node = n.get_first_child(compiler).unwrap();
+        let child_type = self.get_js_type(compiler, obj_node);
+        let child_flags = self.get_type_check_flags(compiler, child_type);
 
         if (child_flags & TC_FLAG_IS_DICT) != 0 {
             Self::report(
-                t.get_compiler(),
+                compiler,
                 n,
                 &type_validator::ILLEGAL_PROPERTY_ACCESS,
                 &["'.'", "dict"],
@@ -4261,9 +4334,10 @@ impl TypeCheck {
             let ok = if (child_flags & TC_FLAG_NOT_NULL_OR_UNDEF_OK) != 0 {
                 true
             } else {
-                let object_type = self.get_native_type(t.get_compiler(), OBJECT_TYPE);
-                self.validator.expect_not_null_or_undefined(
-                    t,
+                let object_type = self.get_native_type(compiler, OBJECT_TYPE);
+                self.validator.expect_not_null_or_undefined_in_scope(
+                    compiler,
+                    ctx.in_global_scope,
                     n,
                     child_type,
                     "No properties on this expression",
@@ -4271,11 +4345,15 @@ impl TypeCheck {
                 )
             };
             if ok {
-                let compiler = t.get_compiler();
-                let prop_type = self.get_js_type(compiler, n);
+                let prop_type = existing_ty.unwrap_or_else(|| self.get_js_type(compiler, n));
                 let (is_abstract_non_ctor, prop_equals_unknown) =
                     if self.cached_unknown_type == Some(prop_type) {
                         (false, true)
+                    } else if self.cached_number_type == Some(prop_type)
+                        || self.cached_string_type == Some(prop_type)
+                        || self.cached_boolean_type == Some(prop_type)
+                    {
+                        (false, false)
                     } else {
                         let prop_flags = self.get_type_check_flags(compiler, prop_type);
                         let is_abs = (prop_flags & TC_FLAG_IS_ABSTRACT_NON_CTOR) != 0;
@@ -4325,7 +4403,9 @@ impl TypeCheck {
                 }
             }
         }
-        self.ensure_typed(t.get_compiler(), n);
+        if existing_ty.is_none() {
+            self.ensure_typed(compiler, n);
+        }
     }
 
     /// Visits a OPTCHAIN_GETPROP node.
@@ -4521,13 +4601,28 @@ impl TypeCheck {
             prop_type.is_unknown_type(reg, ast) && prop_type.equals(reg, ast, unknown)
         };
         if prop_type_is_unknown {
-            let prop_name = prop_node.get_string(compiler);
+            let missing_props_any = self.report_missing_properties
+                && (self.inexistent_props_enabled
+                    || self.strict_missing_props_enabled
+                    || self.possible_missing_props_enabled);
             let object_type = {
                 let (reg, ast) = compiler.get_type_registry_and_ast();
                 child_type = child_type.autobox(reg, ast);
                 closure_jstype::object_type::cast(reg, Some(child_type))
             };
             if let Some(object_type) = object_type {
+                let is_enum_type = {
+                    let reg = compiler.get_type_registry();
+                    object_type.to_maybe_enum_type(reg) == Some(object_type)
+                };
+                // Rust-only (performance divergence): when all missing-property diagnostics are
+                // disabled and the receiver is not an enum (which reports INEXISTENT_ENUM_ELEMENT),
+                // `check_property_access_helper` returns immediately without side effects, so skip
+                // cloning `prop_name` and walking the prototype chain in `has_property`.
+                if !missing_props_any && !is_enum_type {
+                    return;
+                }
+                let prop_name = prop_node.get_string(compiler);
                 // We special-case object types so that checks on enums can be
                 // much stricter, and so that we can use hasProperty (which is much
                 // faster in most cases).
@@ -4541,10 +4636,6 @@ impl TypeCheck {
                             && object_type.equals(reg, ast, unknown))
                 };
                 if missing {
-                    let is_enum_type = {
-                        let reg = compiler.get_type_registry();
-                        object_type.to_maybe_enum_type(reg) == Some(object_type)
-                    };
                     if is_enum_type {
                         Self::report(
                             compiler,
@@ -4562,7 +4653,7 @@ impl TypeCheck {
                         );
                     }
                 }
-            } else {
+            } else if missing_props_any {
                 self.check_property_access_helper(compiler, child_type, prop_node, obj_node, false);
             }
         } else if self.strict_missing_props_enabled
@@ -4875,36 +4966,40 @@ impl TypeCheck {
     /// `t`: The node traversal object that supplies context, such as the scope chain to use in
     /// name lookups as well as error reporting. `n`: The node being visited.
     // port: TypeCheck#visitVar
-    fn visit_var(&mut self, t: &mut NodeTraversal<'_>, n: NodeId) {
+    fn visit_var(&mut self, compiler: &mut AbstractCompiler, ctx: TypeCheckCtx, n: NodeId) {
         // Handle var declarations in for-of loops separately from regular var declarations.
-        let n_parent = n.get_parent(t).unwrap();
-        if n_parent.is_for_of(t) || n_parent.is_for_in(t) || n_parent.is_for_await_of(t) {
+        let n_parent = n.get_parent(compiler).unwrap();
+        if n_parent.is_for_of(compiler)
+            || n_parent.is_for_in(compiler)
+            || n_parent.is_for_await_of(compiler)
+        {
             return;
         }
 
         // TODO(nicksantos): Fix this so that the doc info always shows up
         // on the NAME node. We probably want to wait for the parser
         // merge to fix this.
-        let var_info = if n.has_one_child(t) {
-            n.get_jsdoc_info(t)
+        let var_info = if n.has_one_child(compiler) {
+            n.get_jsdoc_info(compiler)
         } else {
             None
         };
-        let mut child = n.get_first_child(t);
+        let mut child = n.get_first_child(compiler);
         while let Some(c) = child {
-            if c.is_name(t) {
-                let value = c.get_first_child(t);
+            if c.is_name(compiler) {
+                let value = c.get_first_child(compiler);
 
                 if let Some(value) = value {
-                    let value_type = self.get_js_type(t.get_compiler(), value);
-                    let mut info = c.get_jsdoc_info(t);
+                    let value_type = self.get_js_type(compiler, value);
+                    let mut info = c.get_jsdoc_info(compiler);
                     if info.is_none() {
                         info = var_info.clone();
                     }
 
-                    self.check_enum_alias(t, info.as_deref(), value_type, value);
+                    self.check_enum_alias(compiler, ctx, info.as_deref(), value_type, value);
                     self.check_can_assign_to_with_scope(
-                        t,
+                        compiler,
+                        ctx,
                         value,
                         c,
                         value_type,
@@ -4913,12 +5008,17 @@ impl TypeCheck {
                     );
                 }
             } else {
-                check_state!(c.is_destructuring_lhs(t), "%s", c.to_string(t));
-                let name = c.get_first_child(t).unwrap();
-                let value = c.get_second_child(t).unwrap();
-                let value_type = self.get_js_type(t.get_compiler(), value);
+                check_state!(
+                    c.is_destructuring_lhs(compiler),
+                    "%s",
+                    c.to_string(compiler)
+                );
+                let name = c.get_first_child(compiler).unwrap();
+                let value = c.get_second_child(compiler).unwrap();
+                let value_type = self.get_js_type(compiler, value);
                 self.check_can_assign_to_with_scope(
-                    t,
+                    compiler,
+                    ctx,
                     c,
                     name,
                     value_type,
@@ -4926,7 +5026,7 @@ impl TypeCheck {
                     "initializing variable",
                 );
             }
-            child = c.get_next(t);
+            child = c.get_next(compiler);
         }
     }
 
@@ -5410,18 +5510,19 @@ impl TypeCheck {
     /// Validate class-defining calls. Because JS has no 'native' syntax for defining classes, we
     /// need to do this manually.
     // port: TypeCheck#checkCallConventions
-    fn check_call_conventions(&mut self, t: &mut NodeTraversal<'_>, n: NodeId) {
-        let relationship = {
-            let compiler = t.get_compiler();
-            compiler
-                .get_coding_convention()
-                .get_classes_defined_by_call(&compiler.ast, n)
-        };
+    fn check_call_conventions(
+        &mut self,
+        compiler: &mut AbstractCompiler,
+        ctx: TypeCheckCtx,
+        n: NodeId,
+    ) {
+        let relationship = compiler
+            .get_coding_convention()
+            .get_classes_defined_by_call(&compiler.ast, n);
         let Some(relationship) = relationship else {
             return;
         };
-        let scope = t.get_typed_scope();
-        let compiler = t.get_compiler();
+        let scope = ctx.scope;
         let super_class = Self::lookup_qualified_name(
             compiler,
             scope,
@@ -5493,16 +5594,29 @@ impl TypeCheck {
     /// `t`: The node traversal object that supplies context, such as the scope chain to use in
     /// name lookups as well as error reporting. `n`: The node being visited.
     // port: TypeCheck#visitCall
-    fn visit_call(&mut self, t: &mut NodeTraversal<'_>, n: NodeId) {
-        self.check_call_conventions(t, n);
+    fn visit_call(&mut self, compiler: &mut AbstractCompiler, ctx: TypeCheckCtx, n: NodeId) {
+        self.check_call_conventions(compiler, ctx, n);
 
-        let compiler = t.get_compiler();
         let child = n.get_first_child(compiler).unwrap();
         let child_js_type = self.get_js_type(compiler, child);
-        let (child_type, can_be_called) = {
+        if self.is_cached_unknown(child_js_type) {
+            self.ensure_typed(compiler, n);
+            return;
+        }
+        let (child_type, can_be_called, is_fn) = {
             let (reg, ast) = compiler.get_type_registry_and_ast();
-            let child_type = child_js_type.restrict_by_not_null_or_undefined(reg, ast);
-            (child_type, child_type.can_be_called(reg, ast))
+            // Rust-only (performance divergence): concrete `FunctionType` is already non-null
+            // and callable, avoiding `restrict_by_not_null_or_undefined` + `can_be_called`.
+            if child_js_type.get_type_class(reg)
+                == closure_jstype::js_type_class::JSTypeClass::FUNCTION
+            {
+                (child_js_type, true, true)
+            } else {
+                let child_type = child_js_type.restrict_by_not_null_or_undefined(reg, ast);
+                let callable = child_type.can_be_called(reg, ast);
+                let is_fn = callable && child_type.is_function_type(reg);
+                (child_type, callable, is_fn)
+            }
         };
 
         if !can_be_called {
@@ -5514,7 +5628,7 @@ impl TypeCheck {
 
         // A couple of types can be called as if they were functions.
         // If it is a function type, then validate parameters.
-        if child_type.is_function_type(compiler.get_type_registry()) {
+        if is_fn {
             let function_type = child_type
                 .to_maybe_function_type(compiler.get_type_registry())
                 .unwrap();
@@ -5784,9 +5898,13 @@ impl TypeCheck {
 
     /// Visits an arrow function expression body.
     // port: TypeCheck#visitImplicitReturnExpression
-    fn visit_implicit_return_expression(&mut self, t: &mut NodeTraversal<'_>, expr_node: NodeId) {
-        let enclosing_function = t.get_enclosing_function().unwrap();
-        let compiler = t.get_compiler();
+    fn visit_implicit_return_expression(
+        &mut self,
+        compiler: &mut AbstractCompiler,
+        ctx: TypeCheckCtx,
+        expr_node: NodeId,
+    ) {
+        let enclosing_function = ctx.enclosing_function.unwrap();
         let js_type = self.get_js_type(compiler, enclosing_function);
         if js_type.is_function_type(compiler.get_type_registry()) {
             let function_type = js_type
@@ -5824,9 +5942,8 @@ impl TypeCheck {
     /// `t`: The node traversal object that supplies context, such as the scope chain to use in
     /// name lookups as well as error reporting. `n`: The node being visited.
     // port: TypeCheck#visitReturn
-    fn visit_return(&mut self, t: &mut NodeTraversal<'_>, n: NodeId) {
-        let enclosing_function = t.get_enclosing_function().unwrap();
-        let compiler = t.get_compiler();
+    fn visit_return(&mut self, compiler: &mut AbstractCompiler, ctx: TypeCheckCtx, n: NodeId) {
+        let enclosing_function = ctx.enclosing_function.unwrap();
 
         let js_type = self.get_js_type(compiler, enclosing_function);
 
@@ -5901,9 +6018,8 @@ impl TypeCheck {
 
     /// Visits a YIELD node.
     // port: TypeCheck#visitYield
-    fn visit_yield(&mut self, t: &mut NodeTraversal<'_>, n: NodeId) {
-        let enclosing_function = t.get_enclosing_function().unwrap();
-        let compiler = t.get_compiler();
+    fn visit_yield(&mut self, compiler: &mut AbstractCompiler, ctx: TypeCheckCtx, n: NodeId) {
+        let enclosing_function = ctx.enclosing_function.unwrap();
         let js_type = self.get_js_type(compiler, enclosing_function);
 
         let mut declared_yield_type = self.get_native_type(compiler, UNKNOWN_TYPE);
@@ -6249,8 +6365,7 @@ impl TypeCheck {
 
     /// Validates the implicit assignment to the global for a legacy goog.module
     // port: TypeCheck#visitModuleBody
-    fn visit_module_body(&mut self, t: &mut NodeTraversal<'_>, module_body: NodeId) {
-        let compiler = t.get_compiler();
+    fn visit_module_body(&mut self, compiler: &mut AbstractCompiler, module_body: NodeId) {
         let associated_module = {
             let module_map = compiler.get_module_map().cloned();
             ModuleImportResolver::get_module_from_scope_root(
@@ -6317,8 +6432,12 @@ impl TypeCheck {
 
     /// Validates that a dynamic import statement has a single child of type string
     // port: TypeCheck#visitDynamicImport
-    fn visit_dynamic_import(&mut self, t: &mut NodeTraversal<'_>, dynamic_import: NodeId) {
-        let compiler = t.get_compiler();
+    fn visit_dynamic_import(
+        &mut self,
+        compiler: &mut AbstractCompiler,
+        ctx: TypeCheckCtx,
+        dynamic_import: NodeId,
+    ) {
         let promise_type = self.get_native_type(compiler, PROMISE_TYPE);
         self.ensure_typed_with_type(compiler, dynamic_import, Some(promise_type));
 
@@ -6328,8 +6447,9 @@ impl TypeCheck {
             None => self.ensure_typed_native(compiler, import_specifier, STRING_TYPE),
             Some(import_specifier_type) => {
                 let string_type = self.get_native_type(compiler, STRING_TYPE);
-                self.validator.expect_not_null_or_undefined(
-                    t,
+                self.validator.expect_not_null_or_undefined_in_scope(
+                    compiler,
+                    ctx.in_global_scope,
                     import_specifier,
                     import_specifier_type,
                     "dynamic import specifier",
@@ -6357,7 +6477,8 @@ impl TypeCheck {
     // port: TypeCheck#checkEnumAlias
     fn check_enum_alias(
         &mut self,
-        t: &mut NodeTraversal<'_>,
+        compiler: &mut AbstractCompiler,
+        ctx: TypeCheckCtx,
         decl_info: Option<&JSDocInfo>,
         value_type: TypeId,
         node_to_warn: NodeId,
@@ -6369,12 +6490,11 @@ impl TypeCheck {
             return;
         }
 
-        if !value_type.is_enum_type(t.get_compiler().get_type_registry()) {
+        if !value_type.is_enum_type(compiler.get_type_registry()) {
             return;
         }
 
-        let scope = t.get_typed_scope();
-        let compiler = t.get_compiler();
+        let scope = ctx.scope;
         let reg = compiler.get_type_registry();
         let value_enum_type = value_type.to_maybe_enum_type(reg).unwrap();
         let value_enum_primitive_type =
@@ -7026,7 +7146,40 @@ impl CompilerPass for TypeCheck {
     }
 }
 
+/// Rust-only (performance divergence): plain structural tokens that never hold a `JSType`,
+/// never receive `@type`/`@return`/`@typedef`/`@param` JSDoc from `IRFactory`, and perform no
+/// work in `TypeCheck::should_traverse` or `TypeCheck::visit`.
+static TYPE_CHECK_PASS_OVER_TOKENS: TokenSet = TokenSet::of(&[
+    Token::PARAM_LIST,
+    Token::LABEL_NAME,
+    Token::SWITCH_BODY,
+    Token::DEFAULT_CASE,
+    Token::BREAK,
+    Token::CONTINUE,
+    Token::DEBUGGER,
+    Token::TEMPLATELIT_SUB,
+    Token::ITER_REST,
+    Token::OBJECT_REST,
+    Token::DESTRUCTURING_LHS,
+    Token::IMPORT_SPEC,
+    Token::IMPORT_SPECS,
+    Token::IMPORT_STAR,
+    Token::EXPORT_SPEC,
+    Token::EXPORT_SPECS,
+]);
+
 impl Callback for TypeCheck {
+    #[inline(always)]
+    fn passes_over(&self, token: Token, parent: Token) -> bool {
+        TYPE_CHECK_PASS_OVER_TOKENS.contains(token)
+            && !self.debug_logging_enabled
+            && !matches!(
+                parent,
+                Token::FUNCTION | Token::FOR_OF | Token::FOR_AWAIT_OF
+            )
+            && is_plain_token(token)
+    }
+
     // port: TypeCheck#shouldTraverse
     fn should_traverse(
         &mut self,
@@ -7040,6 +7193,2032 @@ impl Callback for TypeCheck {
     // port: TypeCheck#visit
     fn visit(&mut self, t: &mut NodeTraversal<'_>, n: NodeId, parent: Option<NodeId>) {
         self.visit_impl(t, n, parent);
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ParallelTypeCheckMode {
+    On,
+    Off,
+    Verify,
+}
+
+fn parallel_typecheck_mode() -> ParallelTypeCheckMode {
+    static MODE: std::sync::OnceLock<ParallelTypeCheckMode> = std::sync::OnceLock::new();
+    *MODE.get_or_init(
+        || match std::env::var("CLOSURE_RS_PARALLEL_TYPECHECK").as_deref() {
+            Ok("off") => ParallelTypeCheckMode::Off,
+            Ok("verify") => ParallelTypeCheckMode::Verify,
+            _ => ParallelTypeCheckMode::On,
+        },
+    )
+}
+
+/// Rust-only (performance divergence): minimal scope context threaded through direct and parallel
+/// `TypeCheck::js` walkers without constructing a `NodeTraversal`.
+#[derive(Clone, Copy)]
+struct TypeCheckCtx {
+    scope: TypedScope,
+    enclosing_function: Option<NodeId>,
+    in_global_scope: bool,
+}
+
+#[derive(Clone, Copy)]
+enum SerialCheckAction {
+    FunctionPreorder {
+        n: NodeId,
+        outer_scope: TypedScope,
+    },
+    Visit {
+        n: NodeId,
+        parent: Option<NodeId>,
+        ctx: TypeCheckCtx,
+    },
+    SubtreeDirect {
+        n: NodeId,
+        parent: Option<NodeId>,
+        ctx: TypeCheckCtx,
+    },
+}
+
+struct ParallelCheckSlice {
+    mode: SubtypingMode,
+    nodes: Vec<(NodeId, Option<NodeId>, TypeCheckCtx)>,
+}
+
+struct ParallelCheckResult {
+    typed_count: i32,
+    unknown_count: i32,
+    actions: Vec<SerialCheckAction>,
+}
+
+/// Immutable snapshot of read-only type-check state shared across parallel workers.
+struct ParallelCheckEnv<'a> {
+    ast: &'a Ast,
+    reg: &'a JSTypeRegistry,
+    arena: &'a crate::typed_scope::TypedScopeArena,
+    memoized_scopes: &'a closure_rhino::fast_hash::IndexMap<NodeId, TypedScope>,
+    coding_convention: &'a dyn crate::coding_convention::CodingConvention,
+    fn_is_non_null_ok: bool,
+    report_unknown_types: bool,
+    report_missing_properties: bool,
+    strict_missing_props_enabled: bool,
+    possible_missing_props_enabled: bool,
+    inexistent_props_enabled: bool,
+    unknown_ty: TypeId,
+    checked_unknown_ty: TypeId,
+    all_ty: TypeId,
+    number_ty: TypeId,
+    string_ty: TypeId,
+    boolean_ty: TypeId,
+    void_ty: TypeId,
+    array_ty: TypeId,
+    readonly_array_ty: TypeId,
+    symbol_ctor_ty: TypeId,
+    bigint_ctor_ty: TypeId,
+    object_index_key: TypeId,
+}
+
+impl ParallelCheckEnv<'_> {
+    #[inline]
+    fn is_unknown_exact(&self, ty: TypeId) -> bool {
+        ty == self.unknown_ty || ty == self.checked_unknown_ty
+    }
+
+    #[inline]
+    fn is_ro_not_null_or_undef(&self, ty: TypeId, allow_union: bool, depth: u8) -> bool {
+        if depth > 6 {
+            return false;
+        }
+        match ty.get_type_class(self.reg) {
+            JSTypeClass::NUMBER
+            | JSTypeClass::STRING
+            | JSTypeClass::BOOLEAN
+            | JSTypeClass::BIGINT
+            | JSTypeClass::SYMBOL
+            | JSTypeClass::WELL_KNOWN_SYMBOL
+            | JSTypeClass::ENUM
+            | JSTypeClass::ENUM_ELEMENT
+            | JSTypeClass::INSTANCE_OBJECT
+            | JSTypeClass::PROTOTYPE_OBJECT
+            | JSTypeClass::RECORD
+            | JSTypeClass::UNKNOWN
+            | JSTypeClass::ALL
+            | JSTypeClass::NO
+            | JSTypeClass::NO_OBJECT
+            | JSTypeClass::NO_RESOLVED => true,
+            JSTypeClass::FUNCTION => self.fn_is_non_null_ok,
+            JSTypeClass::TEMPLATIZED => {
+                if let Some(ref_ty) = ty.to_maybe_templatized_type(self.reg) {
+                    let inner =
+                        closure_jstype::templatized_type::TemplatizedType::get_referenced_type(
+                            ref_ty, self.reg,
+                        );
+                    self.is_ro_not_null_or_undef(inner, allow_union, depth + 1)
+                } else {
+                    false
+                }
+            }
+            JSTypeClass::UNION if allow_union => {
+                if !ty.is_resolved(self.reg) {
+                    return false;
+                }
+                if let Some(alts) =
+                    closure_jstype::union_type::get_alternates_if_resolved(ty, self.reg)
+                {
+                    alts.iter()
+                        .all(|&alt| self.is_ro_not_null_or_undef(alt, true, depth + 1))
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        }
+    }
+
+    #[inline]
+    fn may_be_readonly_array_ro(&self, ty: TypeId) -> bool {
+        if ty == self.readonly_array_ty {
+            return true;
+        }
+        match ty.get_type_class(self.reg) {
+            JSTypeClass::TEMPLATIZED => {
+                closure_jstype::templatized_type::TemplatizedType::get_referenced_type(ty, self.reg)
+                    == self.readonly_array_ty
+            }
+            JSTypeClass::UNION | JSTypeClass::PROXY_OBJECT | JSTypeClass::NAMED => true,
+            _ => false,
+        }
+    }
+
+    fn may_have_qualified_var_ro(&self, scope: TypedScope, lvalue: NodeId) -> Option<bool> {
+        let ast = self.ast;
+        if !lvalue.is_qualified_name(ast) {
+            return Some(false);
+        }
+        let mut root = lvalue.get_first_child(ast).unwrap();
+        while root.is_get_prop(ast) {
+            root = root.get_first_child(ast).unwrap();
+        }
+        let prop_bit = crate::typed_scope::prop_name_bit(lvalue.get_string_ref(ast));
+        let use_non_empty = self.arena.non_empty_parents_valid;
+        match root.get_token(ast) {
+            Token::NAME => {
+                let root_str = root.get_string_ref(ast);
+                if crate::abstract_scope::ImplicitVar::of(root_str).is_some() {
+                    return None;
+                }
+                let mut cur = scope;
+                loop {
+                    let sd = &self.arena.scopes[cur.index()];
+                    if !sd.qualified_roots.is_empty()
+                        && (prop_bit == 0 || (sd.qualified_prop_mask & prop_bit) != 0)
+                        && sd.qualified_roots.contains(root_str)
+                    {
+                        return None;
+                    }
+                    let next = if use_non_empty {
+                        sd.non_empty_parent
+                    } else {
+                        sd.parent
+                    };
+                    match next {
+                        Some(p) => cur = p,
+                        None => return Some(false),
+                    }
+                }
+            }
+            Token::THIS => {
+                let mut cur = scope;
+                loop {
+                    let sd = &self.arena.scopes[cur.index()];
+                    if sd.has_this_qualified
+                        && (prop_bit == 0 || (sd.qualified_prop_mask & prop_bit) != 0)
+                    {
+                        return None;
+                    }
+                    let next = if use_non_empty {
+                        sd.non_empty_parent
+                    } else {
+                        sd.parent
+                    };
+                    match next {
+                        Some(p) => cur = p,
+                        None => return Some(false),
+                    }
+                }
+            }
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn check_args_ro(
+        &self,
+        first_arg: Option<NodeId>,
+        callee_ty: TypeId,
+        mode: SubtypingMode,
+    ) -> bool {
+        let ast = self.ast;
+        let params = callee_ty.get_parameters_ref(self.reg);
+        let min_arity = callee_ty.get_min_arity(self.reg) as i32;
+        let max_arity = callee_ty.get_max_arity(self.reg) as i32;
+        let mut arg_count = 0i32;
+        let mut param_idx = 0usize;
+        let mut cur_param: Option<Parameter> = None;
+        let mut arg = first_arg;
+        while let Some(a) = arg {
+            if a.is_spread(ast) {
+                return false;
+            }
+            arg_count += 1;
+            if let Some(&p) = params.get(param_idx) {
+                cur_param = Some(p);
+                param_idx += 1;
+            } else if !cur_param.as_ref().is_some_and(Parameter::is_variadic) {
+                cur_param = None;
+            }
+            if let Some(p) = cur_param {
+                let Some(arg_ty) = a.get_jstype(ast) else {
+                    return false;
+                };
+                if self.reg.is_subtype_ro(arg_ty, p.get_jstype(), mode, 0) != Some(true) {
+                    return false;
+                }
+            }
+            arg = a.get_next(ast);
+        }
+        arg_count >= min_arity && arg_count <= max_arity
+    }
+
+    #[inline]
+    fn account_typeable_ro(
+        &self,
+        ty: TypeId,
+        typed_count: &mut i32,
+        unknown_count: &mut i32,
+    ) -> bool {
+        match self.reg.is_unknown_type_ro(ty, 0) {
+            Some(true) => {
+                if self.report_unknown_types {
+                    return false;
+                }
+                *unknown_count += 1;
+                true
+            }
+            Some(false) => {
+                *typed_count += 1;
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn walk_node(
+        &self,
+        n: NodeId,
+        parent: Option<NodeId>,
+        ctx: TypeCheckCtx,
+        mode: SubtypingMode,
+        res: &mut ParallelCheckResult,
+    ) {
+        let ast = self.ast;
+        match n.get_token(ast) {
+            Token::FUNCTION => {
+                // Check FUNCTION_MASKS_VARIABLE in preorder.
+                let fn_name = n.get_first_child(ast).unwrap();
+                let fn_name_empty = fn_name.get_string_ref(ast).is_empty();
+                if !fn_name_empty {
+                    let needs_serial = match ctx
+                        .scope
+                        .get_simple_var_in_arena(self.arena, fn_name.get_string_ref(ast))
+                    {
+                        Ok(None) => false,
+                        Ok(Some(var)) => {
+                            let var_ty = self.arena.vars[var.index()].type_;
+                            let is_fn_ty = var_ty.is_some_and(|ty| {
+                                matches!(
+                                    ty.get_type_class(self.reg),
+                                    JSTypeClass::FUNCTION
+                                        | JSTypeClass::NO_OBJECT
+                                        | JSTypeClass::NO
+                                        | JSTypeClass::NO_RESOLVED
+                                )
+                            });
+                            !is_fn_ty
+                        }
+                        Err(()) => true,
+                    };
+                    if needs_serial {
+                        res.actions.push(SerialCheckAction::FunctionPreorder {
+                            n,
+                            outer_scope: ctx.scope,
+                        });
+                    }
+                }
+                let Some(fn_scope) = self.memoized_scopes.get(&n).copied() else {
+                    res.actions
+                        .push(SerialCheckAction::SubtreeDirect { n, parent, ctx });
+                    return;
+                };
+                let is_fn_decl = parent.is_some() && NodeUtil::is_function_declaration(ast, n);
+                if is_fn_decl {
+                    self.walk_node(fn_name, Some(n), ctx, mode, res);
+                }
+                let inner_ctx = TypeCheckCtx {
+                    scope: fn_scope,
+                    enclosing_function: Some(n),
+                    in_global_scope: false,
+                };
+                if !is_fn_decl {
+                    self.walk_node(fn_name, Some(n), inner_ctx, mode, res);
+                }
+                let args = fn_name.get_next(ast).unwrap();
+                let body = args.get_next(ast).unwrap();
+                self.walk_node(args, Some(n), inner_ctx, mode, res);
+                self.walk_node(body, Some(n), inner_ctx, mode, res);
+                self.visit_ro(n, parent, ctx, mode, res);
+            }
+            Token::CLASS => {
+                let class_name = n.get_first_child(ast).unwrap();
+                let extends_clause = class_name.get_next(ast).unwrap();
+                let body = extends_clause.get_next(ast).unwrap();
+                let is_class_expr = NodeUtil::is_class_expression(ast, n);
+                self.walk_node(extends_clause, Some(n), ctx, mode, res);
+                if !is_class_expr {
+                    self.walk_node(class_name, Some(n), ctx, mode, res);
+                }
+                let Some(class_scope) = self.memoized_scopes.get(&n).copied() else {
+                    res.actions
+                        .push(SerialCheckAction::SubtreeDirect { n, parent, ctx });
+                    return;
+                };
+                let inner_ctx = TypeCheckCtx {
+                    scope: class_scope,
+                    enclosing_function: ctx.enclosing_function,
+                    in_global_scope: false,
+                };
+                if is_class_expr {
+                    self.walk_node(class_name, Some(n), inner_ctx, mode, res);
+                }
+                self.walk_node(body, Some(n), inner_ctx, mode, res);
+                res.actions
+                    .push(SerialCheckAction::Visit { n, parent, ctx });
+            }
+            Token::CLASS_MEMBERS => {
+                let mut child = n.get_first_child(ast);
+                while let Some(c) = child {
+                    let next = c.get_next(ast);
+                    if c.is_computed_prop(ast) || c.is_computed_field_def(ast) {
+                        self.walk_node(c.get_first_child(ast).unwrap(), Some(c), ctx, mode, res);
+                    }
+                    child = next;
+                }
+                let mut child = n.get_first_child(ast);
+                while let Some(c) = child {
+                    let next = c.get_next(ast);
+                    match c.get_token(ast) {
+                        Token::COMPUTED_PROP => {
+                            self.walk_node(c.get_last_child(ast).unwrap(), Some(c), ctx, mode, res);
+                            self.visit_ro(c, Some(n), ctx, mode, res);
+                        }
+                        Token::COMPUTED_FIELD_DEF => {
+                            let Some(field_scope) = self.memoized_scopes.get(&c).copied() else {
+                                res.actions.push(SerialCheckAction::SubtreeDirect {
+                                    n: c,
+                                    parent: Some(n),
+                                    ctx,
+                                });
+                                child = next;
+                                continue;
+                            };
+                            let field_ctx = TypeCheckCtx {
+                                scope: field_scope,
+                                enclosing_function: ctx.enclosing_function,
+                                in_global_scope: false,
+                            };
+                            if c.has_two_children(ast) {
+                                self.walk_node(
+                                    c.get_last_child(ast).unwrap(),
+                                    Some(c),
+                                    field_ctx,
+                                    mode,
+                                    res,
+                                );
+                            }
+                            self.visit_ro(c, Some(n), field_ctx, mode, res);
+                        }
+                        Token::MEMBER_FIELD_DEF => {
+                            let Some(field_scope) = self.memoized_scopes.get(&c).copied() else {
+                                res.actions.push(SerialCheckAction::SubtreeDirect {
+                                    n: c,
+                                    parent: Some(n),
+                                    ctx,
+                                });
+                                child = next;
+                                continue;
+                            };
+                            let field_ctx = TypeCheckCtx {
+                                scope: field_scope,
+                                enclosing_function: ctx.enclosing_function,
+                                in_global_scope: false,
+                            };
+                            let mut fc = c.get_first_child(ast);
+                            while let Some(f) = fc {
+                                let fnext = f.get_next(ast);
+                                self.walk_node(f, Some(c), field_ctx, mode, res);
+                                fc = fnext;
+                            }
+                            self.visit_ro(c, Some(n), field_ctx, mode, res);
+                        }
+                        Token::BLOCK
+                        | Token::MEMBER_FUNCTION_DEF
+                        | Token::MEMBER_VARIABLE_DEF
+                        | Token::GETTER_DEF
+                        | Token::SETTER_DEF => {
+                            self.walk_node(c, Some(n), ctx, mode, res);
+                        }
+                        other => panic!("Invalid class member: {other}"),
+                    }
+                    child = next;
+                }
+                res.actions
+                    .push(SerialCheckAction::Visit { n, parent, ctx });
+            }
+            Token::MODULE_BODY => {
+                let Some(mod_scope) = self.memoized_scopes.get(&n).copied() else {
+                    res.actions
+                        .push(SerialCheckAction::SubtreeDirect { n, parent, ctx });
+                    return;
+                };
+                let inner_ctx = TypeCheckCtx {
+                    scope: mod_scope,
+                    enclosing_function: ctx.enclosing_function,
+                    in_global_scope: false,
+                };
+                let mut child = n.get_first_child(ast);
+                while let Some(c) = child {
+                    let next = c.get_next(ast);
+                    self.walk_node(c, Some(n), inner_ctx, mode, res);
+                    child = next;
+                }
+                res.actions.push(SerialCheckAction::Visit {
+                    n,
+                    parent,
+                    ctx: inner_ctx,
+                });
+            }
+            Token::BLOCK => {
+                let creates = n
+                    .get_parent(ast)
+                    .is_some_and(|p| !NodeUtil::is_switch_case(ast, p) && !p.is_catch(ast));
+                let child_ctx = if creates {
+                    let Some(block_scope) = self.memoized_scopes.get(&n).copied() else {
+                        res.actions
+                            .push(SerialCheckAction::SubtreeDirect { n, parent, ctx });
+                        return;
+                    };
+                    TypeCheckCtx {
+                        scope: block_scope,
+                        enclosing_function: ctx.enclosing_function,
+                        in_global_scope: false,
+                    }
+                } else {
+                    ctx
+                };
+                let mut child = n.get_first_child(ast);
+                while let Some(c) = child {
+                    let next = c.get_next(ast);
+                    self.walk_node(c, Some(n), child_ctx, mode, res);
+                    child = next;
+                }
+                self.visit_ro(n, parent, ctx, mode, res);
+            }
+            Token::FOR
+            | Token::FOR_IN
+            | Token::FOR_OF
+            | Token::FOR_AWAIT_OF
+            | Token::SWITCH_BODY => {
+                let Some(block_scope) = self.memoized_scopes.get(&n).copied() else {
+                    res.actions
+                        .push(SerialCheckAction::SubtreeDirect { n, parent, ctx });
+                    return;
+                };
+                let child_ctx = TypeCheckCtx {
+                    scope: block_scope,
+                    enclosing_function: ctx.enclosing_function,
+                    in_global_scope: false,
+                };
+                let mut child = n.get_first_child(ast);
+                while let Some(c) = child {
+                    let next = c.get_next(ast);
+                    self.walk_node(c, Some(n), child_ctx, mode, res);
+                    child = next;
+                }
+                self.visit_ro(n, parent, ctx, mode, res);
+            }
+            _ => {
+                let mut child = n.get_first_child(ast);
+                while let Some(c) = child {
+                    let next = c.get_next(ast);
+                    self.walk_node(c, Some(n), ctx, mode, res);
+                    child = next;
+                }
+                self.visit_ro(n, parent, ctx, mode, res);
+            }
+        }
+    }
+
+    fn visit_ro(
+        &self,
+        n: NodeId,
+        parent: Option<NodeId>,
+        ctx: TypeCheckCtx,
+        mode: SubtypingMode,
+        res: &mut ParallelCheckResult,
+    ) {
+        let ast = self.ast;
+        let existing_ty = n.get_jstype(ast);
+        if let Some(ty) = existing_ty
+            && !self.reg.is_well_formed_templatized_ro(ty, 0)
+        {
+            res.actions
+                .push(SerialCheckAction::Visit { n, parent, ctx });
+            return;
+        }
+        if ast.node_has_any_prop(n, 1 << closure_rhino::node::Prop::JSDOC_INFO as u8) {
+            res.actions
+                .push(SerialCheckAction::Visit { n, parent, ctx });
+            return;
+        }
+        let n_parent = parent.unwrap_or_else(|| n.get_parent(ast).unwrap());
+        let parent_tok = n_parent.get_token(ast);
+        match parent_tok {
+            Token::FUNCTION
+                if n_parent.is_arrow_function(ast)
+                    && !n.is_block(ast)
+                    && n_parent.get_last_child(ast) == Some(n) =>
+            {
+                res.actions
+                    .push(SerialCheckAction::Visit { n, parent, ctx });
+                return;
+            }
+            Token::FOR_OF | Token::FOR_AWAIT_OF if n_parent.get_first_child(ast) == Some(n) => {
+                res.actions
+                    .push(SerialCheckAction::Visit { n, parent, ctx });
+                return;
+            }
+            _ => {}
+        }
+
+        let token = n.get_token(ast);
+        match token {
+            Token::PARAM_LIST
+            | Token::STRING_KEY
+            | Token::MEMBER_FUNCTION_DEF
+            | Token::COMPUTED_PROP
+            | Token::MEMBER_FIELD_DEF
+            | Token::COMPUTED_FIELD_DEF
+            | Token::LABEL
+            | Token::LABEL_NAME
+            | Token::SWITCH
+            | Token::SWITCH_BODY
+            | Token::BREAK
+            | Token::CATCH
+            | Token::TRY
+            | Token::SCRIPT
+            | Token::EXPORT
+            | Token::EXPORT_SPEC
+            | Token::EXPORT_SPECS
+            | Token::IMPORT
+            | Token::IMPORT_SPEC
+            | Token::IMPORT_SPECS
+            | Token::IMPORT_STAR
+            | Token::EXPR_RESULT
+            | Token::BLOCK
+            | Token::ROOT
+            | Token::EMPTY
+            | Token::DEFAULT_CASE
+            | Token::CONTINUE
+            | Token::DEBUGGER
+            | Token::THROW
+            | Token::DO
+            | Token::IF
+            | Token::WHILE
+            | Token::FOR
+            | Token::TEMPLATELIT_SUB
+            | Token::ITER_REST
+            | Token::OBJECT_REST
+            | Token::DESTRUCTURING_LHS => {}
+            Token::NULL
+            | Token::NUMBER
+            | Token::BIGINT
+            | Token::ARRAYLIT
+            | Token::REGEXP
+            | Token::VOID
+            | Token::STRINGLIT
+            | Token::TYPEOF
+            | Token::TEMPLATELIT
+            | Token::TEMPLATELIT_STRING
+            | Token::TRUE
+            | Token::FALSE
+            | Token::NOT
+            | Token::DELPROP
+            | Token::COMMA
+            | Token::THIS
+            | Token::SUPER
+            | Token::NEW_TARGET
+            | Token::IMPORT_META
+            | Token::AWAIT
+            | Token::AND
+            | Token::HOOK
+            | Token::OR
+            | Token::COALESCE => {
+                let Some(ty) = existing_ty else {
+                    res.actions
+                        .push(SerialCheckAction::Visit { n, parent, ctx });
+                    return;
+                };
+                if !self.account_typeable_ro(ty, &mut res.typed_count, &mut res.unknown_count) {
+                    res.actions
+                        .push(SerialCheckAction::Visit { n, parent, ctx });
+                }
+            }
+            Token::FUNCTION => {
+                let Some(fn_ty) = existing_ty else {
+                    res.actions
+                        .push(SerialCheckAction::Visit { n, parent, ctx });
+                    return;
+                };
+                let ok = NodeUtil::is_es6_constructor(ast, n)
+                    || (fn_ty.get_type_class(self.reg) == JSTypeClass::FUNCTION
+                        && !fn_ty.is_constructor(self.reg)
+                        && !fn_ty.is_interface(self.reg)
+                        && !n.is_async_generator_function(ast)
+                        && !n.is_generator_function(ast)
+                        && !n.is_async_function(ast));
+                if !ok
+                    || !self.account_typeable_ro(
+                        fn_ty,
+                        &mut res.typed_count,
+                        &mut res.unknown_count,
+                    )
+                {
+                    res.actions
+                        .push(SerialCheckAction::Visit { n, parent, ctx });
+                }
+            }
+            Token::NAME => {
+                let is_function_name =
+                    parent_tok == Token::FUNCTION && n_parent.get_first_child(ast) == Some(n);
+                if is_function_name && n.get_string_ref(ast).is_empty() {
+                    return;
+                }
+                let Some(ty) = existing_ty else {
+                    res.actions
+                        .push(SerialCheckAction::Visit { n, parent, ctx });
+                    return;
+                };
+                let typeable = !(is_function_name
+                    || matches!(
+                        parent_tok,
+                        Token::CATCH | Token::PARAM_LIST | Token::VAR | Token::LET | Token::CONST
+                    )
+                    || (matches!(
+                        parent_tok,
+                        Token::FOR_IN | Token::FOR_OF | Token::FOR_AWAIT_OF
+                    ) && n_parent.get_first_child(ast) == Some(n)));
+                if typeable
+                    && !self.account_typeable_ro(ty, &mut res.typed_count, &mut res.unknown_count)
+                {
+                    res.actions
+                        .push(SerialCheckAction::Visit { n, parent, ctx });
+                }
+            }
+            Token::GETPROP => {
+                let Some(prop_ty) = existing_ty else {
+                    res.actions
+                        .push(SerialCheckAction::Visit { n, parent, ctx });
+                    return;
+                };
+                let obj_node = n.get_first_child(ast).unwrap();
+                let Some(obj_ty) = obj_node.get_jstype(ast) else {
+                    res.actions
+                        .push(SerialCheckAction::Visit { n, parent, ctx });
+                    return;
+                };
+                if self.reg.is_dict_or_struct_ro(obj_ty, true, 0) != Some(false) {
+                    res.actions
+                        .push(SerialCheckAction::Visit { n, parent, ctx });
+                    return;
+                }
+                let is_lvalue =
+                    parent_tok == Token::ASSIGN && n_parent.get_first_child(ast) == Some(n);
+                let allow_union = !self.strict_missing_props_enabled || is_lvalue;
+                if !self.is_ro_not_null_or_undef(obj_ty, allow_union, 0) {
+                    res.actions
+                        .push(SerialCheckAction::Visit { n, parent, ctx });
+                    return;
+                }
+                let prop_ok = match self.reg.is_unknown_type_ro(prop_ty, 0) {
+                    Some(false) => !prop_ty
+                        .to_maybe_function_type(self.reg)
+                        .is_some_and(|ft| ft.is_abstract(self.reg) && !ft.is_constructor(self.reg)),
+                    Some(true) if prop_ty == self.unknown_ty => {
+                        let missing_props_any = self.report_missing_properties
+                            && (self.inexistent_props_enabled
+                                || self.strict_missing_props_enabled
+                                || self.possible_missing_props_enabled);
+                        if obj_ty == self.unknown_ty {
+                            !self.strict_missing_props_enabled
+                                && !self.possible_missing_props_enabled
+                        } else if !missing_props_any
+                            && obj_ty.get_type_class(self.reg) != JSTypeClass::ENUM
+                        {
+                            true
+                        } else {
+                            matches!(
+                                self.reg
+                                    .lookup_object_prop_ro(obj_ty, n.get_string_ref(ast)),
+                                Some(Some(_))
+                            )
+                        }
+                    }
+                    _ => false,
+                };
+                if !prop_ok {
+                    res.actions
+                        .push(SerialCheckAction::Visit { n, parent, ctx });
+                    return;
+                }
+                if !is_lvalue
+                    && !self.account_typeable_ro(
+                        prop_ty,
+                        &mut res.typed_count,
+                        &mut res.unknown_count,
+                    )
+                {
+                    res.actions
+                        .push(SerialCheckAction::Visit { n, parent, ctx });
+                }
+            }
+            Token::GETELEM => {
+                if existing_ty.is_none() {
+                    res.actions
+                        .push(SerialCheckAction::Visit { n, parent, ctx });
+                    return;
+                }
+                let Some(obj_ty) = n.get_first_child(ast).unwrap().get_jstype(ast) else {
+                    res.actions
+                        .push(SerialCheckAction::Visit { n, parent, ctx });
+                    return;
+                };
+                let Some(idx_ty) = n.get_last_child(ast).unwrap().get_jstype(ast) else {
+                    res.actions
+                        .push(SerialCheckAction::Visit { n, parent, ctx });
+                    return;
+                };
+                let ok = if idx_ty.is_symbol_value_type(self.reg) {
+                    true
+                } else if self.reg.is_unknown_type_ro(obj_ty, 0) == Some(true) {
+                    idx_ty == self.string_ty
+                        || idx_ty == self.number_ty
+                        || self.reg.is_unknown_type_ro(idx_ty, 0) == Some(true)
+                } else if obj_ty
+                    .get_template_type_map(self.reg)
+                    .has_template_key(self.object_index_key)
+                {
+                    false
+                } else {
+                    let raw = match obj_ty.get_type_class(self.reg) {
+                        JSTypeClass::TEMPLATIZED => {
+                            closure_jstype::templatized_type::TemplatizedType::get_referenced_type(
+                                obj_ty, self.reg,
+                            )
+                        }
+                        _ => obj_ty,
+                    };
+                    if raw == self.array_ty {
+                        idx_ty == self.number_ty
+                            || self.reg.is_unknown_type_ro(idx_ty, 0) == Some(true)
+                    } else if self.reg.is_dict_or_struct_ro(obj_ty, false, 0) == Some(false)
+                        && matches!(
+                            raw.get_type_class(self.reg),
+                            JSTypeClass::INSTANCE_OBJECT
+                                | JSTypeClass::PROTOTYPE_OBJECT
+                                | JSTypeClass::RECORD
+                                | JSTypeClass::FUNCTION
+                                | JSTypeClass::ENUM
+                                | JSTypeClass::STRING
+                                | JSTypeClass::ALL
+                        )
+                    {
+                        idx_ty == self.string_ty
+                            || self.reg.is_unknown_type_ro(idx_ty, 0) == Some(true)
+                    } else {
+                        false
+                    }
+                };
+                if !ok {
+                    res.actions
+                        .push(SerialCheckAction::Visit { n, parent, ctx });
+                }
+            }
+            Token::ASSIGN | Token::ASSIGN_OR | Token::ASSIGN_AND | Token::ASSIGN_COALESCE => {
+                if existing_ty.is_none() {
+                    res.actions
+                        .push(SerialCheckAction::Visit { n, parent, ctx });
+                    return;
+                }
+                let lvalue = n.get_first_child(ast).unwrap();
+                let rvalue = n.get_last_child(ast).unwrap();
+                let Some(right_ty) = rvalue.get_jstype(ast) else {
+                    res.actions
+                        .push(SerialCheckAction::Visit { n, parent, ctx });
+                    return;
+                };
+                if lvalue.is_name(ast) && !lvalue.is_destructuring_pattern(ast) {
+                    if let Ok(maybe_var) = ctx
+                        .scope
+                        .get_simple_var_in_arena(self.arena, lvalue.get_string_ref(ast))
+                    {
+                        if let Some(var) = maybe_var {
+                            let vd = &self.arena.vars[var.index()];
+                            if vd.type_inferred {
+                                return;
+                            }
+                            if let Some(var_ty) = vd.type_
+                                && self.reg.is_subtype_ro(right_ty, var_ty, mode, 0) == Some(true)
+                            {
+                                return;
+                            }
+                        } else if let Some(left_ty) = lvalue.get_jstype(ast)
+                            && self.reg.is_subtype_ro(right_ty, left_ty, mode, 0) == Some(true)
+                        {
+                            return;
+                        }
+                    }
+                } else if lvalue.is_get_prop(ast) {
+                    let object = lvalue.get_first_child(ast).unwrap();
+                    let prop_name = lvalue.get_string_ref(ast);
+                    if let Some(obj_ty) = object.get_jstype(ast)
+                        && !self.may_be_readonly_array_ro(obj_ty)
+                        && !(object.is_get_prop(ast) && object.get_string_ref(ast) == "prototype")
+                        && prop_name != "prototype"
+                        && !obj_ty.is_function_type(self.reg)
+                    {
+                        if self.is_unknown_exact(obj_ty) {
+                            if self.may_have_qualified_var_ro(ctx.scope, lvalue) == Some(false)
+                                && let Some(left_ty) = lvalue.get_jstype(ast)
+                                && self.reg.is_subtype_ro(right_ty, left_ty, mode, 0) == Some(true)
+                            {
+                                return;
+                            }
+                        } else if self.reg.is_unknown_type_ro(obj_ty, 0) == Some(false)
+                            && !obj_ty.is_empty_type(self.reg)
+                            && let Some(Some((prop_ty, inferred))) =
+                                self.reg.lookup_object_prop_ro(obj_ty, prop_name)
+                        {
+                            if !inferred && self.reg.is_unknown_type_ro(prop_ty, 0) == Some(false) {
+                                if self.reg.is_subtype_ro(right_ty, prop_ty, mode, 0) == Some(true)
+                                {
+                                    return;
+                                }
+                            } else if self.may_have_qualified_var_ro(ctx.scope, lvalue)
+                                == Some(false)
+                                && let Some(left_ty) = lvalue.get_jstype(ast)
+                                && self.reg.is_subtype_ro(right_ty, left_ty, mode, 0) == Some(true)
+                            {
+                                return;
+                            }
+                        }
+                    }
+                }
+                res.actions
+                    .push(SerialCheckAction::Visit { n, parent, ctx });
+            }
+            Token::VAR | Token::LET | Token::CONST => {
+                if matches!(
+                    parent_tok,
+                    Token::FOR_OF | Token::FOR_IN | Token::FOR_AWAIT_OF
+                ) {
+                    return;
+                }
+                let mut child = n.get_first_child(ast);
+                while let Some(c) = child {
+                    if !c.is_name(ast)
+                        || ast
+                            .node_has_any_prop(c, 1 << closure_rhino::node::Prop::JSDOC_INFO as u8)
+                    {
+                        res.actions
+                            .push(SerialCheckAction::Visit { n, parent, ctx });
+                        return;
+                    }
+                    if let Some(value) = c.get_first_child(ast) {
+                        let Some(val_ty) = value.get_jstype(ast) else {
+                            res.actions
+                                .push(SerialCheckAction::Visit { n, parent, ctx });
+                            return;
+                        };
+                        let ok = match ctx
+                            .scope
+                            .get_simple_var_in_arena(self.arena, c.get_string_ref(ast))
+                        {
+                            Ok(Some(var)) => {
+                                let vd = &self.arena.vars[var.index()];
+                                vd.type_inferred
+                                    || vd.type_.is_some_and(|lt| {
+                                        self.reg.is_subtype_ro(val_ty, lt, mode, 0) == Some(true)
+                                    })
+                            }
+                            Ok(None) => c.get_jstype(ast).is_some_and(|lt| {
+                                self.reg.is_subtype_ro(val_ty, lt, mode, 0) == Some(true)
+                            }),
+                            Err(()) => false,
+                        };
+                        if !ok {
+                            res.actions
+                                .push(SerialCheckAction::Visit { n, parent, ctx });
+                            return;
+                        }
+                    }
+                    child = c.get_next(ast);
+                }
+            }
+            Token::NEW => {
+                let Some(new_ty) = existing_ty else {
+                    res.actions
+                        .push(SerialCheckAction::Visit { n, parent, ctx });
+                    return;
+                };
+                let ctor = n.get_first_child(ast).unwrap();
+                let Some(ctor_ty) = ctor.get_jstype(ast) else {
+                    res.actions
+                        .push(SerialCheckAction::Visit { n, parent, ctx });
+                    return;
+                };
+                let ok = ctor_ty.get_type_class(self.reg) == JSTypeClass::FUNCTION
+                    && ctor_ty.is_constructor(self.reg)
+                    && ctor_ty.has_instance_type(self.reg)
+                    && !ctor_ty.is_abstract(self.reg)
+                    && ctor_ty != self.symbol_ctor_ty
+                    && ctor_ty != self.bigint_ctor_ty
+                    && self.check_args_ro(ctor.get_next(ast), ctor_ty, mode);
+                if !ok
+                    || !self.account_typeable_ro(
+                        new_ty,
+                        &mut res.typed_count,
+                        &mut res.unknown_count,
+                    )
+                {
+                    res.actions
+                        .push(SerialCheckAction::Visit { n, parent, ctx });
+                }
+            }
+            Token::CALL | Token::OPTCHAIN_CALL => {
+                let Some(call_ty) = existing_ty else {
+                    res.actions
+                        .push(SerialCheckAction::Visit { n, parent, ctx });
+                    return;
+                };
+                if self
+                    .coding_convention
+                    .get_classes_defined_by_call(ast, n)
+                    .is_some()
+                {
+                    res.actions
+                        .push(SerialCheckAction::Visit { n, parent, ctx });
+                    return;
+                }
+                let child = n.get_first_child(ast).unwrap();
+                let Some(callee_ty) = child.get_jstype(ast) else {
+                    res.actions
+                        .push(SerialCheckAction::Visit { n, parent, ctx });
+                    return;
+                };
+                let ok = if self.reg.is_unknown_type_ro(callee_ty, 0) == Some(true) {
+                    true
+                } else if callee_ty.get_type_class(self.reg) == JSTypeClass::FUNCTION {
+                    let is_ctor = callee_ty.is_constructor(self.reg);
+                    let this_ok = !callee_ty.is_ordinary_function(self.reg)
+                        || NodeUtil::is_normal_or_opt_chain_get(ast, child)
+                        || callee_ty.get_type_of_this(self.reg).is_some_and(|rt| {
+                            self.reg.is_unknown_type_ro(rt, 0) == Some(true)
+                                || rt == self.all_ty
+                                || rt == self.void_ty
+                                || rt.is_native_object_type(self.reg)
+                        });
+                    !is_ctor && this_ok && self.check_args_ro(child.get_next(ast), callee_ty, mode)
+                } else {
+                    false
+                };
+                if !ok {
+                    res.actions
+                        .push(SerialCheckAction::Visit { n, parent, ctx });
+                    return;
+                }
+                let typeable = token == Token::OPTCHAIN_CALL || parent_tok != Token::EXPR_RESULT;
+                if typeable
+                    && !self.account_typeable_ro(
+                        call_ty,
+                        &mut res.typed_count,
+                        &mut res.unknown_count,
+                    )
+                {
+                    res.actions
+                        .push(SerialCheckAction::Visit { n, parent, ctx });
+                }
+            }
+            Token::EQ | Token::NE | Token::SHEQ | Token::SHNE => {
+                let Some(ty) = existing_ty else {
+                    res.actions
+                        .push(SerialCheckAction::Visit { n, parent, ctx });
+                    return;
+                };
+                let left = n.get_first_child(ast).unwrap();
+                let right = n.get_last_child(ast).unwrap();
+                if left.is_type_of(ast) || right.is_type_of(ast) {
+                    res.actions
+                        .push(SerialCheckAction::Visit { n, parent, ctx });
+                    return;
+                }
+                let (Some(lt), Some(rt)) = (left.get_jstype(ast), right.get_jstype(ast)) else {
+                    res.actions
+                        .push(SerialCheckAction::Visit { n, parent, ctx });
+                    return;
+                };
+                let indet = self.is_unknown_exact(lt)
+                    || self.is_unknown_exact(rt)
+                    || (lt == rt
+                        && (lt == self.number_ty || lt == self.string_ty || lt == self.boolean_ty));
+                if !indet
+                    || !self.account_typeable_ro(ty, &mut res.typed_count, &mut res.unknown_count)
+                {
+                    res.actions
+                        .push(SerialCheckAction::Visit { n, parent, ctx });
+                }
+            }
+            Token::LT | Token::LE | Token::GT | Token::GE => {
+                let Some(ty) = existing_ty else {
+                    res.actions
+                        .push(SerialCheckAction::Visit { n, parent, ctx });
+                    return;
+                };
+                let left = n.get_first_child(ast).unwrap();
+                let right = n.get_last_child(ast).unwrap();
+                let (Some(lt), Some(rt)) = (left.get_jstype(ast), right.get_jstype(ast)) else {
+                    res.actions
+                        .push(SerialCheckAction::Visit { n, parent, ctx });
+                    return;
+                };
+                let ok = (lt == self.number_ty || self.is_unknown_exact(lt))
+                    && (rt == self.number_ty || self.is_unknown_exact(rt));
+                if !ok
+                    || !self.account_typeable_ro(ty, &mut res.typed_count, &mut res.unknown_count)
+                {
+                    res.actions
+                        .push(SerialCheckAction::Visit { n, parent, ctx });
+                }
+            }
+            Token::ADD => {
+                let Some(ty) = existing_ty else {
+                    res.actions
+                        .push(SerialCheckAction::Visit { n, parent, ctx });
+                    return;
+                };
+                if ty.is_no_type(self.reg)
+                    || !self.account_typeable_ro(ty, &mut res.typed_count, &mut res.unknown_count)
+                {
+                    res.actions
+                        .push(SerialCheckAction::Visit { n, parent, ctx });
+                }
+            }
+            Token::SUB
+            | Token::MUL
+            | Token::DIV
+            | Token::MOD
+            | Token::EXPONENT
+            | Token::BITOR
+            | Token::BITXOR
+            | Token::BITAND
+            | Token::LSH
+            | Token::RSH
+            | Token::URSH => {
+                let Some(ty) = existing_ty else {
+                    res.actions
+                        .push(SerialCheckAction::Visit { n, parent, ctx });
+                    return;
+                };
+                let left = n.get_first_child(ast).unwrap();
+                let right = n.get_last_child(ast).unwrap();
+                let (Some(lt), Some(rt)) = (left.get_jstype(ast), right.get_jstype(ast)) else {
+                    res.actions
+                        .push(SerialCheckAction::Visit { n, parent, ctx });
+                    return;
+                };
+                let ok = ty == self.number_ty
+                    && (lt == self.number_ty || self.is_unknown_exact(lt))
+                    && (rt == self.number_ty || self.is_unknown_exact(rt));
+                if !ok
+                    || !self.account_typeable_ro(ty, &mut res.typed_count, &mut res.unknown_count)
+                {
+                    res.actions
+                        .push(SerialCheckAction::Visit { n, parent, ctx });
+                }
+            }
+            Token::INC | Token::DEC => {
+                let Some(ty) = existing_ty else {
+                    res.actions
+                        .push(SerialCheckAction::Visit { n, parent, ctx });
+                    return;
+                };
+                let left = n.get_first_child(ast).unwrap();
+                let ok = ty == self.number_ty
+                    && left.is_name(ast)
+                    && left
+                        .get_jstype(ast)
+                        .is_some_and(|lt| lt == self.number_ty || self.is_unknown_exact(lt));
+                if !ok
+                    || !self.account_typeable_ro(ty, &mut res.typed_count, &mut res.unknown_count)
+                {
+                    res.actions
+                        .push(SerialCheckAction::Visit { n, parent, ctx });
+                }
+            }
+            Token::RETURN => {
+                if let Some(enclosing_fn) = ctx.enclosing_function
+                    && !enclosing_fn.is_generator_function(ast)
+                    && !enclosing_fn.is_async_function(ast)
+                    && let Some(fn_ty) = enclosing_fn.get_jstype(ast)
+                    && fn_ty.get_type_class(self.reg) == JSTypeClass::FUNCTION
+                    && !fn_ty.is_constructor(self.reg)
+                {
+                    let ret_ty = fn_ty.get_return_type(self.reg);
+                    let actual_ty = match n.get_first_child(ast) {
+                        None => Some(self.void_ty),
+                        Some(v) => v.get_jstype(ast),
+                    };
+                    if let Some(actual_ty) = actual_ty
+                        && self.reg.is_subtype_ro(actual_ty, ret_ty, mode, 0) == Some(true)
+                    {
+                        return;
+                    }
+                }
+                res.actions
+                    .push(SerialCheckAction::Visit { n, parent, ctx });
+            }
+            _ => {
+                res.actions
+                    .push(SerialCheckAction::Visit { n, parent, ctx });
+            }
+        }
+    }
+}
+
+impl TypeCheck {
+    fn check_function_masks_variable(
+        &self,
+        compiler: &mut AbstractCompiler,
+        outer_scope: TypedScope,
+        n: NodeId,
+    ) {
+        let fn_name_node = n.get_first_child(compiler).unwrap();
+        if fn_name_node.get_string_ref(compiler).is_empty() {
+            return;
+        }
+        let name = fn_name_node.get_string(compiler);
+        let var = outer_scope.get_var(compiler, name);
+        if let Some(var) = var {
+            let outer_var_type = var.get_type(compiler);
+            if var
+                .get_scope(compiler)
+                .has_same_container_scope(compiler, outer_scope)
+                && !outer_var_type.is_some_and(|ty| Self::is_function_type_instance(compiler, ty))
+                && !TypeValidator::has_duplicate_declaration_suppression(
+                    compiler,
+                    var.get_name_node(compiler).expect("NullPointerException"),
+                )
+            {
+                let var_name = var.get_name(compiler).to_string();
+                Self::report(compiler, n, &FUNCTION_MASKS_VARIABLE, &[&var_name]);
+            }
+        }
+    }
+
+    #[inline]
+    fn scope_for_direct(
+        &mut self,
+        compiler: &mut AbstractCompiler,
+        n: NodeId,
+        parent_scope: TypedScope,
+    ) -> TypedScope {
+        if let Some(sc) = self.scope_creator.as_mut() {
+            if let Some(s) = sc.get_memoized_scope(n) {
+                return s;
+            }
+            return sc.create_scope(compiler, n, Some(parent_scope));
+        }
+        panic!("missing scope_creator in TypeCheck")
+    }
+
+    /// Rust-only (performance divergence): direct monomorphized DFS over a JS subtree matching
+    /// `NodeTraversal` + `TypeCheck` without `NodeTraversal` dispatch or scope-stack overhead.
+    fn walk_js_direct_node(
+        &mut self,
+        compiler: &mut AbstractCompiler,
+        n: NodeId,
+        parent: Option<NodeId>,
+        ctx: TypeCheckCtx,
+        cur_script: &mut Option<NodeId>,
+        cur_node: &mut Option<NodeId>,
+    ) {
+        *cur_node = Some(n);
+        match n.get_token(compiler) {
+            Token::SCRIPT => {
+                *cur_script = Some(n);
+                if NodeUtil::is_from_type_summary(compiler, n) {
+                    return;
+                }
+                self.subtyping_mode = if J2clSourceUtils::is_j2cl_source_node(compiler, n) {
+                    SubtypingMode::IGNORE_NULL_UNDEFINED
+                } else {
+                    SubtypingMode::NORMAL
+                };
+                self.validator.set_subtyping_mode(self.subtyping_mode);
+                let mut child = n.get_first_child(compiler);
+                while let Some(c) = child {
+                    let next = c.get_next(compiler);
+                    self.walk_js_direct_node(compiler, c, Some(n), ctx, cur_script, cur_node);
+                    child = next;
+                }
+                *cur_node = Some(n);
+                self.visit_with_ctx(compiler, ctx, n, parent);
+            }
+            Token::FUNCTION => {
+                self.check_function_masks_variable(compiler, ctx.scope, n);
+                let fn_name = n.get_first_child(compiler).unwrap();
+                let is_fn_decl = parent.is_some() && NodeUtil::is_function_declaration(compiler, n);
+                if is_fn_decl {
+                    self.walk_js_direct_node(compiler, fn_name, Some(n), ctx, cur_script, cur_node);
+                }
+                let fn_scope = self.scope_for_direct(compiler, n, ctx.scope);
+                let inner_ctx = TypeCheckCtx {
+                    scope: fn_scope,
+                    enclosing_function: Some(n),
+                    in_global_scope: false,
+                };
+                if !is_fn_decl {
+                    self.walk_js_direct_node(
+                        compiler,
+                        fn_name,
+                        Some(n),
+                        inner_ctx,
+                        cur_script,
+                        cur_node,
+                    );
+                }
+                let args = fn_name.get_next(compiler).unwrap();
+                let body = args.get_next(compiler).unwrap();
+                self.walk_js_direct_node(compiler, args, Some(n), inner_ctx, cur_script, cur_node);
+                self.walk_js_direct_node(compiler, body, Some(n), inner_ctx, cur_script, cur_node);
+                *cur_node = Some(n);
+                self.visit_with_ctx(compiler, ctx, n, parent);
+            }
+            Token::CLASS => {
+                let class_name = n.get_first_child(compiler).unwrap();
+                let extends_clause = class_name.get_next(compiler).unwrap();
+                let body = extends_clause.get_next(compiler).unwrap();
+                let is_class_expr = NodeUtil::is_class_expression(compiler, n);
+                self.walk_js_direct_node(
+                    compiler,
+                    extends_clause,
+                    Some(n),
+                    ctx,
+                    cur_script,
+                    cur_node,
+                );
+                if !is_class_expr {
+                    self.walk_js_direct_node(
+                        compiler,
+                        class_name,
+                        Some(n),
+                        ctx,
+                        cur_script,
+                        cur_node,
+                    );
+                }
+                let class_scope = self.scope_for_direct(compiler, n, ctx.scope);
+                let inner_ctx = TypeCheckCtx {
+                    scope: class_scope,
+                    enclosing_function: ctx.enclosing_function,
+                    in_global_scope: false,
+                };
+                if is_class_expr {
+                    self.walk_js_direct_node(
+                        compiler,
+                        class_name,
+                        Some(n),
+                        inner_ctx,
+                        cur_script,
+                        cur_node,
+                    );
+                }
+                self.walk_js_direct_node(compiler, body, Some(n), inner_ctx, cur_script, cur_node);
+                *cur_node = Some(n);
+                self.visit_with_ctx(compiler, ctx, n, parent);
+            }
+            Token::CLASS_MEMBERS => {
+                let mut child = n.get_first_child(compiler);
+                while let Some(c) = child {
+                    let next = c.get_next(compiler);
+                    if c.is_computed_prop(compiler) || c.is_computed_field_def(compiler) {
+                        self.walk_js_direct_node(
+                            compiler,
+                            c.get_first_child(compiler).unwrap(),
+                            Some(c),
+                            ctx,
+                            cur_script,
+                            cur_node,
+                        );
+                    }
+                    child = next;
+                }
+                let mut child = n.get_first_child(compiler);
+                while let Some(c) = child {
+                    let next = c.get_next(compiler);
+                    match c.get_token(compiler) {
+                        Token::COMPUTED_PROP => {
+                            self.walk_js_direct_node(
+                                compiler,
+                                c.get_last_child(compiler).unwrap(),
+                                Some(c),
+                                ctx,
+                                cur_script,
+                                cur_node,
+                            );
+                            *cur_node = Some(n);
+                            self.visit_with_ctx(compiler, ctx, c, Some(n));
+                        }
+                        Token::COMPUTED_FIELD_DEF => {
+                            let field_scope = self.scope_for_direct(compiler, c, ctx.scope);
+                            let field_ctx = TypeCheckCtx {
+                                scope: field_scope,
+                                enclosing_function: ctx.enclosing_function,
+                                in_global_scope: false,
+                            };
+                            if c.has_two_children(compiler) {
+                                self.walk_js_direct_node(
+                                    compiler,
+                                    c.get_last_child(compiler).unwrap(),
+                                    Some(c),
+                                    field_ctx,
+                                    cur_script,
+                                    cur_node,
+                                );
+                            }
+                            *cur_node = Some(n);
+                            self.visit_with_ctx(compiler, field_ctx, c, Some(n));
+                        }
+                        Token::MEMBER_FIELD_DEF => {
+                            let field_scope = self.scope_for_direct(compiler, c, ctx.scope);
+                            let field_ctx = TypeCheckCtx {
+                                scope: field_scope,
+                                enclosing_function: ctx.enclosing_function,
+                                in_global_scope: false,
+                            };
+                            let mut fc = c.get_first_child(compiler);
+                            while let Some(f) = fc {
+                                let fnext = f.get_next(compiler);
+                                self.walk_js_direct_node(
+                                    compiler,
+                                    f,
+                                    Some(c),
+                                    field_ctx,
+                                    cur_script,
+                                    cur_node,
+                                );
+                                fc = fnext;
+                            }
+                            *cur_node = Some(c);
+                            self.visit_with_ctx(compiler, field_ctx, c, Some(n));
+                        }
+                        Token::BLOCK
+                        | Token::MEMBER_FUNCTION_DEF
+                        | Token::MEMBER_VARIABLE_DEF
+                        | Token::GETTER_DEF
+                        | Token::SETTER_DEF => {
+                            self.walk_js_direct_node(
+                                compiler,
+                                c,
+                                Some(n),
+                                ctx,
+                                cur_script,
+                                cur_node,
+                            );
+                        }
+                        other => panic!("Invalid class member: {other}"),
+                    }
+                    child = next;
+                }
+                *cur_node = Some(n);
+                self.visit_with_ctx(compiler, ctx, n, parent);
+            }
+            Token::MODULE_BODY => {
+                let mod_scope = self.scope_for_direct(compiler, n, ctx.scope);
+                let inner_ctx = TypeCheckCtx {
+                    scope: mod_scope,
+                    enclosing_function: ctx.enclosing_function,
+                    in_global_scope: false,
+                };
+                let mut child = n.get_first_child(compiler);
+                while let Some(c) = child {
+                    let next = c.get_next(compiler);
+                    self.walk_js_direct_node(compiler, c, Some(n), inner_ctx, cur_script, cur_node);
+                    child = next;
+                }
+                *cur_node = Some(n);
+                self.visit_with_ctx(compiler, inner_ctx, n, parent);
+            }
+            Token::BLOCK => {
+                let creates = n.get_parent(compiler).is_some_and(|p| {
+                    !NodeUtil::is_switch_case(compiler, p) && !p.is_catch(compiler)
+                });
+                let child_ctx = if creates {
+                    let block_scope = self.scope_for_direct(compiler, n, ctx.scope);
+                    TypeCheckCtx {
+                        scope: block_scope,
+                        enclosing_function: ctx.enclosing_function,
+                        in_global_scope: false,
+                    }
+                } else {
+                    ctx
+                };
+                let mut child = n.get_first_child(compiler);
+                while let Some(c) = child {
+                    let next = c.get_next(compiler);
+                    self.walk_js_direct_node(compiler, c, Some(n), child_ctx, cur_script, cur_node);
+                    child = next;
+                }
+                *cur_node = Some(n);
+                self.visit_with_ctx(compiler, ctx, n, parent);
+            }
+            Token::FOR
+            | Token::FOR_IN
+            | Token::FOR_OF
+            | Token::FOR_AWAIT_OF
+            | Token::SWITCH_BODY => {
+                let block_scope = self.scope_for_direct(compiler, n, ctx.scope);
+                let child_ctx = TypeCheckCtx {
+                    scope: block_scope,
+                    enclosing_function: ctx.enclosing_function,
+                    in_global_scope: false,
+                };
+                let mut child = n.get_first_child(compiler);
+                while let Some(c) = child {
+                    let next = c.get_next(compiler);
+                    self.walk_js_direct_node(compiler, c, Some(n), child_ctx, cur_script, cur_node);
+                    child = next;
+                }
+                *cur_node = Some(n);
+                self.visit_with_ctx(compiler, ctx, n, parent);
+            }
+            _ => {
+                let mut child = n.get_first_child(compiler);
+                while let Some(c) = child {
+                    let next = c.get_next(compiler);
+                    self.walk_js_direct_node(compiler, c, Some(n), ctx, cur_script, cur_node);
+                    child = next;
+                }
+                *cur_node = Some(n);
+                self.visit_with_ctx(compiler, ctx, n, parent);
+            }
+        }
+    }
+
+    fn check_js_direct_or_parallel(
+        &mut self,
+        compiler: &mut AbstractCompiler,
+        js_root: NodeId,
+        top_scope: TypedScope,
+        force_parallel: bool,
+    ) {
+        let root_ctx = TypeCheckCtx {
+            scope: top_scope,
+            enclosing_function: None,
+            in_global_scope: top_scope.is_global(compiler),
+        };
+        let mut cur_script: Option<NodeId> = None;
+        let mut cur_node: Option<NodeId> = Some(js_root);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if !js_root.is_root(compiler) || self.scope_creator.is_none() {
+                self.walk_js_direct_node(
+                    compiler,
+                    js_root,
+                    None,
+                    root_ctx,
+                    &mut cur_script,
+                    &mut cur_node,
+                );
+                return;
+            }
+            let chars = crate::parallel_parse::root_source_chars(compiler, js_root);
+            let max_threads = if force_parallel {
+                2
+            } else {
+                crate::parallel_parse::parallel_thread_count_for_chars(64, 2, chars, 250_000, 6)
+            };
+            if max_threads < 2 {
+                self.walk_js_direct_node(
+                    compiler,
+                    js_root,
+                    None,
+                    root_ctx,
+                    &mut cur_script,
+                    &mut cur_node,
+                );
+                return;
+            }
+            self.check_js_parallel_inner(
+                compiler,
+                js_root,
+                top_scope,
+                root_ctx,
+                max_threads,
+                &mut cur_script,
+                &mut cur_node,
+            );
+        }));
+        if let Err(err) = result {
+            NodeTraversal::throw_unexpected_exception_at(compiler, cur_script, cur_node, err);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn check_js_parallel_inner(
+        &mut self,
+        compiler: &mut AbstractCompiler,
+        js_root: NodeId,
+        top_scope: TypedScope,
+        root_ctx: TypeCheckCtx,
+        max_threads: usize,
+        cur_script: &mut Option<NodeId>,
+        cur_node: &mut Option<NodeId>,
+    ) {
+        enum ScriptPlan {
+            SliceRange {
+                script: NodeId,
+                mode: SubtypingMode,
+                start_slice: usize,
+                end_slice: usize,
+                /// Optional post-slice visits in exact post-order (e.g. MODULE_BODY, SCRIPT).
+                post_visits: Vec<(NodeId, Option<NodeId>, TypeCheckCtx)>,
+            },
+            DirectScript(NodeId),
+        }
+
+        let mut slices: Vec<ParallelCheckSlice> = Vec::new();
+        let mut plans: Vec<ScriptPlan> = Vec::new();
+        let mut scripts: Vec<NodeId> = Vec::new();
+        let mut sc = js_root.get_first_child(compiler);
+        while let Some(s) = sc {
+            if s.is_script(compiler) && !NodeUtil::is_from_type_summary(compiler, s) {
+                scripts.push(s);
+            }
+            sc = s.get_next(compiler);
+        }
+        let target_slices = (max_threads * 4).max(8);
+        let multi_script = scripts.len() >= max_threads * 2;
+
+        for &script in &scripts {
+            let mode = if J2clSourceUtils::is_j2cl_source_node(compiler, script) {
+                SubtypingMode::IGNORE_NULL_UNDEFINED
+            } else {
+                SubtypingMode::NORMAL
+            };
+            let first = script.get_first_child(compiler);
+            let Some(first) = first else {
+                plans.push(ScriptPlan::DirectScript(script));
+                continue;
+            };
+            if multi_script {
+                let start_slice = slices.len();
+                let mut nodes = Vec::new();
+                let mut c = Some(first);
+                while let Some(ch) = c {
+                    nodes.push((ch, Some(script), root_ctx));
+                    c = ch.get_next(compiler);
+                }
+                slices.push(ParallelCheckSlice { mode, nodes });
+                plans.push(ScriptPlan::SliceRange {
+                    script,
+                    mode,
+                    start_slice,
+                    end_slice: slices.len(),
+                    post_visits: vec![(script, Some(js_root), root_ctx)],
+                });
+                continue;
+            }
+            // Single/few large scripts: split top-level statements, MODULE_BODY, or top-level IIFE.
+            let is_single_child = first.get_next(compiler).is_none();
+            if is_single_child
+                && first.is_module_body(compiler)
+                && let Some(mod_scope) = self
+                    .scope_creator
+                    .as_ref()
+                    .unwrap()
+                    .get_memoized_scope(first)
+            {
+                let mod_ctx = TypeCheckCtx {
+                    scope: mod_scope,
+                    enclosing_function: None,
+                    in_global_scope: false,
+                };
+                let stmts: Vec<NodeId> = first.children(compiler).collect();
+                let start_slice = slices.len();
+                let chunk_sz = stmts.len().div_ceil(target_slices).max(1);
+                for chunk in stmts.chunks(chunk_sz) {
+                    slices.push(ParallelCheckSlice {
+                        mode,
+                        nodes: chunk.iter().map(|&s| (s, Some(first), mod_ctx)).collect(),
+                    });
+                }
+                plans.push(ScriptPlan::SliceRange {
+                    script,
+                    mode,
+                    start_slice,
+                    end_slice: slices.len(),
+                    post_visits: vec![
+                        (first, Some(script), mod_ctx),
+                        (script, Some(js_root), root_ctx),
+                    ],
+                });
+                continue;
+            }
+            // Check for giant single-IIFE wrapper: `(function() { ... })()` (no extra call args).
+            if is_single_child
+                && first.is_expr_result(compiler)
+                && let Some(call) = first.get_first_child(compiler)
+                && call.is_call(compiler)
+                && call.has_one_child(compiler)
+                && let Some(func) = call.get_first_child(compiler)
+                && func.is_function(compiler)
+                && let Some(fn_name) = func.get_first_child(compiler)
+                && fn_name.get_string_ref(compiler).is_empty()
+                && fn_name.get_jstype(compiler).is_none()
+                && !compiler
+                    .ast
+                    .node_has_any_prop(fn_name, 1 << closure_rhino::node::Prop::JSDOC_INFO as u8)
+                && let Some(params) = fn_name.get_next(compiler)
+                && !params.has_children(compiler)
+                && params.get_jstype(compiler).is_none()
+                && !compiler
+                    .ast
+                    .node_has_any_prop(params, 1 << closure_rhino::node::Prop::JSDOC_INFO as u8)
+                && let Some(body) = params.get_next(compiler)
+                && body.is_block(compiler)
+                && body.has_children(compiler)
+            {
+                let sc_ref = self.scope_creator.as_ref().unwrap();
+                if let (Some(fn_scope), Some(body_scope)) = (
+                    sc_ref.get_memoized_scope(func),
+                    sc_ref.get_memoized_scope(body),
+                ) {
+                    let stmts: Vec<NodeId> = body.children(compiler).collect();
+                    if stmts.len() >= 16 {
+                        let fn_ctx = TypeCheckCtx {
+                            scope: fn_scope,
+                            enclosing_function: Some(func),
+                            in_global_scope: false,
+                        };
+                        let body_ctx = TypeCheckCtx {
+                            scope: body_scope,
+                            enclosing_function: Some(func),
+                            in_global_scope: false,
+                        };
+                        let start_slice = slices.len();
+                        let chunk_sz = stmts.len().div_ceil(target_slices).max(1);
+                        for chunk in stmts.chunks(chunk_sz) {
+                            slices.push(ParallelCheckSlice {
+                                mode,
+                                nodes: chunk.iter().map(|&s| (s, Some(body), body_ctx)).collect(),
+                            });
+                        }
+                        plans.push(ScriptPlan::SliceRange {
+                            script,
+                            mode,
+                            start_slice,
+                            end_slice: slices.len(),
+                            post_visits: vec![
+                                (fn_name, Some(func), fn_ctx),
+                                (params, Some(func), fn_ctx),
+                                (body, Some(func), fn_ctx),
+                                (func, Some(call), root_ctx),
+                                (call, Some(first), root_ctx),
+                                (first, Some(script), root_ctx),
+                                (script, Some(js_root), root_ctx),
+                            ],
+                        });
+                        continue;
+                    }
+                }
+            }
+            let stmts: Vec<NodeId> = script.children(compiler).collect();
+            let start_slice = slices.len();
+            if stmts.len() >= 8 {
+                let chunk_sz = stmts.len().div_ceil(target_slices).max(1);
+                for chunk in stmts.chunks(chunk_sz) {
+                    slices.push(ParallelCheckSlice {
+                        mode,
+                        nodes: chunk.iter().map(|&s| (s, Some(script), root_ctx)).collect(),
+                    });
+                }
+            } else {
+                slices.push(ParallelCheckSlice {
+                    mode,
+                    nodes: stmts
+                        .into_iter()
+                        .map(|s| (s, Some(script), root_ctx))
+                        .collect(),
+                });
+            }
+            plans.push(ScriptPlan::SliceRange {
+                script,
+                mode,
+                start_slice,
+                end_slice: slices.len(),
+                post_visits: vec![(script, Some(js_root), root_ctx)],
+            });
+        }
+
+        if slices.is_empty() {
+            self.walk_js_direct_node(compiler, js_root, None, root_ctx, cur_script, cur_node);
+            return;
+        }
+
+        let unknown_ty = self.cached_unknown_type.unwrap();
+        let checked_unknown_ty = self.cached_checked_unknown_type.unwrap();
+        let all_ty = self.cached_all_type.unwrap();
+        let number_ty = self.cached_number_type.unwrap();
+        let string_ty = self.cached_string_type.unwrap();
+        let boolean_ty = self.cached_boolean_type.unwrap();
+        let void_ty = self.get_native_type(compiler, VOID_TYPE);
+        let array_ty = self.get_native_type(compiler, ARRAY_TYPE);
+        let readonly_array_ty = self
+            .cached_readonly_array_type
+            .unwrap_or_else(|| self.get_native_type(compiler, READONLY_ARRAY_TYPE));
+        let symbol_ctor_ty = self.get_native_type(compiler, SYMBOL_OBJECT_FUNCTION_TYPE);
+        let bigint_ctor_ty = self.get_native_type(compiler, BIGINT_OBJECT_FUNCTION_TYPE);
+        let fn_proto_ty = self.get_native_type(compiler, JSTypeNative::FUNCTION_PROTOTYPE);
+        let object_index_key = compiler.get_type_registry().get_object_index_key();
+        let fn_is_non_null_ok = {
+            let (reg, ast) = compiler.get_type_registry_and_ast();
+            !fn_proto_ty.is_unknown_type(reg, ast)
+        };
+        let threads = max_threads.min(slices.len());
+
+        // Dispatch largest slices first (LPT) so huge UMD/IIFE chunks start immediately at t=0,
+        // while scattering results back by original slice index for exact deterministic order.
+        let mut dispatch_order: Vec<(usize, usize)> = slices
+            .iter()
+            .enumerate()
+            .map(|(i, s)| {
+                let weight: usize = s
+                    .nodes
+                    .iter()
+                    .map(|&(n, _, _)| n.get_length(compiler).max(1) as usize)
+                    .sum();
+                (i, weight)
+            })
+            .collect();
+        dispatch_order.sort_unstable_by_key(|a| std::cmp::Reverse(a.1));
+
+        let mut ordered_results: Vec<Option<ParallelCheckResult>> =
+            (0..slices.len()).map(|_| None).collect();
+        {
+            let coding_convention = compiler.get_coding_convention();
+            let ast = &compiler.ast;
+            let reg = compiler
+                .type_registry_if_present()
+                .expect("type registry must exist during TypeCheck");
+            let arena = compiler.typed_scope_arena();
+            let memoized_scopes = self.scope_creator.as_ref().unwrap().memoized_scopes();
+            let env = ParallelCheckEnv {
+                ast,
+                reg,
+                arena,
+                memoized_scopes,
+                coding_convention,
+                fn_is_non_null_ok,
+                report_unknown_types: self.report_unknown_types,
+                report_missing_properties: self.report_missing_properties,
+                strict_missing_props_enabled: self.strict_missing_props_enabled,
+                possible_missing_props_enabled: self.possible_missing_props_enabled,
+                inexistent_props_enabled: self.inexistent_props_enabled,
+                unknown_ty,
+                checked_unknown_ty,
+                all_ty,
+                number_ty,
+                string_ty,
+                boolean_ty,
+                void_ty,
+                array_ty,
+                readonly_array_ty,
+                symbol_ctor_ty,
+                bigint_ctor_ty,
+                object_index_key,
+            };
+            let batches = crate::parallel_parse::run_scoped_indexed(
+                "closure-typecheck",
+                threads,
+                &dispatch_order,
+                |_pos, &(orig_idx, _)| {
+                    let slice = &slices[orig_idx];
+                    let mut res = ParallelCheckResult {
+                        typed_count: 0,
+                        unknown_count: 0,
+                        actions: Vec::new(),
+                    };
+                    for &(n, parent, ctx) in &slice.nodes {
+                        env.walk_node(n, parent, ctx, slice.mode, &mut res);
+                    }
+                    Some((orig_idx, res))
+                },
+            );
+            for batch in batches {
+                for (_pos, (orig_idx, res)) in batch {
+                    ordered_results[orig_idx] = Some(res);
+                }
+            }
+        }
+
+        // Merge counts and replay serial actions in exact deterministic source order!
+        for plan in plans {
+            match plan {
+                ScriptPlan::DirectScript(script) => {
+                    self.walk_js_direct_node(
+                        compiler,
+                        script,
+                        Some(js_root),
+                        root_ctx,
+                        cur_script,
+                        cur_node,
+                    );
+                }
+                ScriptPlan::SliceRange {
+                    script,
+                    mode,
+                    start_slice,
+                    end_slice,
+                    post_visits,
+                } => {
+                    *cur_script = Some(script);
+                    self.subtyping_mode = mode;
+                    self.validator.set_subtyping_mode(mode);
+                    for slot in &mut ordered_results[start_slice..end_slice] {
+                        let res = slot.take().unwrap();
+                        self.typed_count += res.typed_count;
+                        self.unknown_count += res.unknown_count;
+                        for action in res.actions {
+                            match action {
+                                SerialCheckAction::FunctionPreorder { n, outer_scope } => {
+                                    *cur_node = Some(n);
+                                    self.check_function_masks_variable(compiler, outer_scope, n);
+                                }
+                                SerialCheckAction::Visit { n, parent, ctx } => {
+                                    *cur_node = Some(n);
+                                    self.visit_with_ctx(compiler, ctx, n, parent);
+                                }
+                                SerialCheckAction::SubtreeDirect { n, parent, ctx } => {
+                                    self.walk_js_direct_node(
+                                        compiler, n, parent, ctx, cur_script, cur_node,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    for (n, parent, ctx) in post_visits {
+                        *cur_node = Some(n);
+                        self.visit_with_ctx(compiler, ctx, n, parent);
+                    }
+                }
+            }
+        }
+        let _ = top_scope;
+        *cur_node = Some(js_root);
+        self.visit_with_ctx(compiler, root_ctx, js_root, None);
+    }
+
+    /// Rust-only (`CLOSURE_RS_PARALLEL_TYPECHECK=verify`): runs both the parallel read-only +
+    /// direct walker and the full `NodeTraversal` reference path, asserting identical diagnostics,
+    /// mismatches, `(typed_count, unknown_count, null_count)`, and per-node `JSType`s.
+    fn check_js_verified(
+        &mut self,
+        compiler: &mut AbstractCompiler,
+        js_root: NodeId,
+        top_scope: TypedScope,
+    ) {
+        fn snapshot_types(ast: &Ast, n: NodeId, out: &mut Vec<(NodeId, Option<TypeId>)>) {
+            out.push((n, n.get_jstype(ast)));
+            let mut child = n.get_first_child(ast);
+            while let Some(c) = child {
+                snapshot_types(ast, c, out);
+                child = c.get_next(ast);
+            }
+        }
+
+        let mut orig_node_types = Vec::new();
+        snapshot_types(&compiler.ast, js_root, &mut orig_node_types);
+        let orig_counts = (self.typed_count, self.unknown_count, self.null_count);
+        let orig_error_manager = compiler.get_error_manager_handle();
+        let orig_validator = Arc::clone(&self.validator);
+
+        // 1. Run parallel/direct path into an isolated error manager & validator.
+        compiler.set_error_manager(Box::new(BlackHoleErrorManager::new()));
+        let fast_validator = Arc::new(TypeValidator::new(compiler));
+        self.validator = Arc::clone(&fast_validator);
+        self.check_js_direct_or_parallel(compiler, js_root, top_scope, true);
+
+        let fast_errors = compiler.get_errors();
+        let fast_warnings = compiler.get_warnings();
+        let fast_mismatches = fast_validator.get_mismatches();
+        let fast_counts = (self.typed_count, self.unknown_count, self.null_count);
+        let fast_node_types: Vec<Option<TypeId>> = orig_node_types
+            .iter()
+            .map(|&(n, _)| n.get_jstype(&compiler.ast))
+            .collect();
+
+        // 2. Restore original node JSTypes, counts, validator, and run full NodeTraversal.
+        for &(n, orig_ty) in &orig_node_types {
+            if n.get_jstype(&compiler.ast) != orig_ty {
+                n.set_jstype(&mut compiler.ast, orig_ty);
+            }
+        }
+        (self.typed_count, self.unknown_count, self.null_count) = orig_counts;
+        self.validator = orig_validator;
+        let full_captured = Arc::new(Mutex::new(BlackHoleErrorManager::new()));
+        compiler.set_error_manager(Box::new(TeeErrorManager {
+            real: Arc::clone(&orig_error_manager),
+            captured: Arc::clone(&full_captured),
+        }));
+        let before_mismatches_len = self.validator.get_mismatches().len();
+        self.run_traversal(compiler, js_root, top_scope);
+        compiler.set_error_manager_handle(orig_error_manager);
+
+        let full_errors = full_captured.lock().unwrap().get_errors();
+        let full_warnings = full_captured.lock().unwrap().get_warnings();
+        let full_mismatches = self.validator.get_mismatches()[before_mismatches_len..].to_vec();
+        let full_counts = (self.typed_count, self.unknown_count, self.null_count);
+        let full_node_types: Vec<Option<TypeId>> = orig_node_types
+            .iter()
+            .map(|&(n, _)| n.get_jstype(&compiler.ast))
+            .collect();
+
+        assert_eq!(
+            fast_counts, full_counts,
+            "CLOSURE_RS_PARALLEL_TYPECHECK=verify: typed/unknown/null counts differ"
+        );
+        assert_eq!(
+            fast_errors, full_errors,
+            "CLOSURE_RS_PARALLEL_TYPECHECK=verify: js error diagnostics differ"
+        );
+        assert_eq!(
+            fast_warnings, full_warnings,
+            "CLOSURE_RS_PARALLEL_TYPECHECK=verify: js warning diagnostics differ"
+        );
+        let mismatch_key =
+            |compiler: &mut AbstractCompiler, list: &[crate::type_mismatch::TypeMismatch]| {
+                let (reg, ast) = compiler.get_type_registry_and_ast();
+                list.iter()
+                    .map(|m| {
+                        (
+                            m.location(),
+                            m.found().to_string(reg, ast),
+                            m.required().to_string(reg, ast),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            };
+        let fast_mm_keys = mismatch_key(compiler, &fast_mismatches);
+        let full_mm_keys = mismatch_key(compiler, &full_mismatches);
+        assert_eq!(
+            fast_mm_keys, full_mm_keys,
+            "CLOSURE_RS_PARALLEL_TYPECHECK=verify: js type mismatches differ"
+        );
+        if fast_node_types != full_node_types {
+            for (idx, (&(n, _), (&ft, &rt))) in orig_node_types
+                .iter()
+                .zip(fast_node_types.iter().zip(full_node_types.iter()))
+                .enumerate()
+            {
+                if ft != rt {
+                    panic!(
+                        "CLOSURE_RS_PARALLEL_TYPECHECK=verify: node JSType mismatch at idx={idx} node={} ({}): fast={ft:?}, full={rt:?}",
+                        n.to_string(&compiler.ast),
+                        n.get_location(&compiler.ast)
+                    );
+                }
+            }
+        }
     }
 }
 

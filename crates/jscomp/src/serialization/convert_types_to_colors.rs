@@ -34,7 +34,7 @@ use closure_rhino::fast_hash::{IndexMap, LookupMap, LookupSet};
 use closure_rhino::jscomp_colors::color::Color;
 use closure_rhino::jsdoc_info::{JSDocInfo, OptimizationTagsKey};
 use closure_rhino::jstype::TypeId;
-use closure_rhino::node::{Ast, DocConversion, NodeId, Prop, SnapshotUse};
+use closure_rhino::node::{Ast, DocConversion, NodeId, Prop, SnapshotUse, TokenSet};
 use std::cell::RefCell;
 use std::ops::Range;
 use std::rc::Rc;
@@ -506,7 +506,11 @@ impl RemoveTypes {
                             plan.collect_parallel::<false>(ast, threads)
                         };
                         for nodes in plan.loaded_nodes {
-                            Self::convert_loaded_nodes(ast, nodes, &mut jsdoc_cache);
+                            if has_types {
+                                Self::convert_loaded_nodes::<true>(ast, nodes, &mut jsdoc_cache);
+                            } else {
+                                Self::convert_loaded_nodes::<false>(ast, nodes, &mut jsdoc_cache);
+                            }
                         }
                         for hit in hits {
                             Self::apply_untyped_hit(ast, hit, &mut jsdoc_cache);
@@ -539,7 +543,7 @@ impl RemoveTypes {
                 for statement in script.children(ast).take_while(|&n| Some(n) != added) {
                     collect_docs(ast, statement, &mut before);
                 }
-                Self::convert_loaded_nodes(ast, nodes, jsdoc_cache);
+                Self::convert_loaded_nodes::<HAS_TYPES>(ast, nodes, jsdoc_cache);
                 for (n, doc) in before {
                     let expected =
                         JSDocSerializer::convert_jsdoc_info_for_optimizations(ast, doc.as_deref());
@@ -640,7 +644,7 @@ impl RemoveTypes {
                     Self::traverse_untyped_with_cache::<HAS_TYPES>(ast, script, jsdoc_cache);
                     continue;
                 };
-                Self::convert_loaded_nodes(ast, nodes, jsdoc_cache);
+                Self::convert_loaded_nodes::<HAS_TYPES>(ast, nodes, jsdoc_cache);
                 while let Some(statement) = added {
                     added = statement.get_next(ast);
                     Self::traverse_untyped_with_cache::<HAS_TYPES>(ast, statement, jsdoc_cache);
@@ -654,12 +658,14 @@ impl RemoveTypes {
     /// Rust-only (performance divergence): Java visits every node. This goes through the nodes in
     /// these slots (`loaded_script_nodes`) by position and gives those with the same tags one
     /// property list.
-    fn convert_loaded_nodes(
+    fn convert_loaded_nodes<const HAS_TYPES: bool>(
         ast: &mut Ast,
         (start, end): (u32, u32),
         jsdoc_cache: &mut LookupMap<u32, Arc<JSDocInfo>>,
     ) {
-        ast.replace_jstypes_in_range(start, end, |_, _| None);
+        if HAS_TYPES {
+            ast.replace_jstypes_in_range(start, end, |_, _| None);
+        }
         ast.convert_props_in_range(
             (start, end),
             UNTYPED_RELEVANT_MASK,
@@ -1126,26 +1132,102 @@ impl ConvertTypesToColors {
 
         let type_count = compiler.get_type_registry().type_count();
         let ast = &mut compiler.ast;
+
+        // Rust-only (performance divergence): if the extern scripts contain the exact 128
+        // unchanged bundled externs (with syntax+names+jsdoc intact), skip pushing their ~26,500
+        // property tokens during `replace_jstypes_in_postorder` and load the precomputed ~8,491
+        // unique property names directly from `typed_externs.bin` instead.
+        let precomputed_extern_props =
+            crate::typed_scope_creator::extern_ast_props().and_then(|ext_props| {
+                let recorded = ext_props.layout;
+                let expected_len = recorded.names.len();
+                let first_loaded = scripts.iter().position(|(_, l)| l.is_some())?;
+                if first_loaded + expected_len > scripts.len() {
+                    return None;
+                }
+                let mut starts = Vec::with_capacity(expected_len);
+                for i in 0..expected_len {
+                    let (script, loaded) = scripts[first_loaded + i];
+                    let ((start, end), _) = loaded?;
+                    if end - start != recorded.range_lens[i] {
+                        return None;
+                    }
+                    ast.parsed_script_record::<BundledScript>(
+                        script,
+                        SnapshotUse::SyntaxNamesAndJsDoc,
+                    )?;
+                    if script.get_source_file_name(ast).as_deref() != Some(&*recorded.names[i]) {
+                        return None;
+                    }
+                    starts.push(start);
+                }
+                Some((ext_props, first_loaded..first_loaded + expected_len, starts))
+            });
+
         let mut pending = ast.pending_colors(type_count);
-        for &(script, loaded) in &scripts {
+        for (idx, &(script, loaded)) in scripts.iter().enumerate() {
             let nodes = loaded.map_or(0..0, |((start, end), _)| start..end);
-            ast.replace_jstypes_in_postorder(
-                script,
-                &PROPERTY_TOKENS,
-                UNTYPED_RELEVANT_MASK,
-                nodes,
-                &mut pending,
-            );
+            let skip_loaded_props = precomputed_extern_props
+                .as_ref()
+                .is_some_and(|(_, range, _)| range.contains(&idx));
+            if skip_loaded_props {
+                static EMPTY_TOKENS: TokenSet = TokenSet::of(&[]);
+                ast.replace_jstypes_in_postorder(
+                    script,
+                    &EMPTY_TOKENS,
+                    UNTYPED_RELEVANT_MASK,
+                    nodes,
+                    &mut pending,
+                );
+                if let Some((_, mut added)) = loaded {
+                    let mut stack = Vec::new();
+                    while let Some(st) = added {
+                        stack.push(st);
+                        while let Some(n) = stack.pop() {
+                            if PROPERTY_TOKENS.contains(n.get_token(ast)) {
+                                pending.found.push(n);
+                            }
+                            let mut child = n.get_last_child(ast);
+                            while let Some(c) = child {
+                                stack.push(c);
+                                child = c.get_previous(ast);
+                            }
+                        }
+                        added = st.get_next(ast);
+                    }
+                }
+            } else {
+                ast.replace_jstypes_in_postorder(
+                    script,
+                    &PROPERTY_TOKENS,
+                    UNTYPED_RELEVANT_MASK,
+                    nodes,
+                    &mut pending,
+                );
+            }
         }
-        let mut properties =
-            LookupSet::with_capacity((ast.node_count() as usize / 16).clamp(256, 8192));
+        let extra_cap = (pending.found.len() / 3).clamp(256, 8192);
+        let mut properties = LookupSet::with_capacity(if precomputed_extern_props.is_some() {
+            9000 + extra_cap
+        } else {
+            (ast.node_count() as usize / 16).clamp(256, 8192)
+        });
+        if let Some((ext_props, _, starts)) = &precomputed_extern_props {
+            ext_props.collect_into(ast, starts, &mut properties);
+        }
         for &n in &pending.found {
             collect_property(&mut properties, ast, n);
         }
         if let Some((_, (types, names))) = &expected {
             assert_eq!(&pending.types, types, "CLOSURE_RS_ONE_COLOR_WALK=verify");
-            // Each of the properties is the name of one of these nodes.
-            let is_same = names.len() == properties.len()
+            let mut extern_ok = true;
+            if let Some((ext_props, _, starts)) = &precomputed_extern_props {
+                ext_props.for_each_name(ast, starts, |name| {
+                    extern_ok &= names.contains(name) && properties.contains(name);
+                });
+            }
+            let is_same = extern_ok
+                && names.len() == properties.len()
                 && pending.found.iter().all(|n| {
                     let name = n.get_string_ref(ast);
                     names.contains(name) == properties.contains(name)
@@ -1162,12 +1244,23 @@ impl ConvertTypesToColors {
         );
         let ast = &mut compiler.ast;
         ast.set_pending_colors(&pending, colors.iter());
-        let len = pending.types.iter().map(|t| t.0 as usize + 1).max();
-        let mut colors_by_type_id = vec![None; len.unwrap_or(0)];
-        for (t, color) in pending.types.iter().zip(colors) {
-            colors_by_type_id[t.0 as usize] = Some(color);
-        }
-        let mut callback = RemoveTypesAndApplyColors::from_colors(colors_by_type_id);
+        // Rust-only (performance divergence): all script nodes already received their color slots
+        // via `set_pending_colors`; skip allocating `colors_by_type_id` and `slots` when neither
+        // verification nor any `ROOT` node needs them.
+        let need_colors_table = expected.is_some()
+            || externs_and_js_root.get_jstype(ast).is_some()
+            || roots.iter().any(|&r| r.get_jstype(ast).is_some());
+        let mut callback = if need_colors_table {
+            let len = pending.types.iter().map(|t| t.0 as usize + 1).max();
+            let mut colors_by_type_id = vec![None; len.unwrap_or(0)];
+            for (t, color) in pending.types.iter().zip(colors) {
+                colors_by_type_id[t.0 as usize] = Some(color);
+            }
+            RemoveTypesAndApplyColors::from_colors(colors_by_type_id)
+        } else {
+            drop(colors);
+            RemoveTypesAndApplyColors::from_colors(Vec::new())
+        };
         for (_, loaded) in scripts {
             if let Some((nodes, _)) = loaded {
                 callback.convert_loaded_props(ast, nodes);

@@ -271,7 +271,13 @@ struct CandidateNames {
     /// script is a global variable, which the pass never splits). So the traversal of any other
     /// statement makes no scope exit split anything (`isInlinableObject` needs an object literal
     /// assigned to the variable), and splits in other statements change only their own scopes.
-    candidate_statements: LookupSet<NodeId>,
+    candidate_statements: IndexSet<NodeId>,
+    /// Rust-only (performance divergence): whether `collect_global_hoisted_names` has populated
+    /// `global_hoisted_names` (deferred lazily when `order_free` can be used).
+    global_hoisted_collected: bool,
+    /// Rust-only (performance divergence): `SCRIPT` nodes containing at least one statement in
+    /// `candidate_statements`, so `order_free` traversals skip non-candidate scripts in O(1).
+    candidate_scripts: LookupSet<NodeId>,
     /// Rust-only: under `CLOSURE_RS_IOL_NESTED_CLEAN=verify`, the functions whose `OBJECTLIT`s
     /// would have been skipped via `clean_local_fns`, verified during traversal to split nothing
     /// and assign no `OBJECTLIT` to an outer variable.
@@ -420,11 +426,49 @@ impl CandidateNames {
         }
     }
 
+    fn rebuild_candidate_scripts(&mut self, ast: &Ast) {
+        self.candidate_scripts.clear();
+        for &stmt in &self.candidate_statements {
+            if let Some(parent) = stmt.get_parent(ast)
+                && parent.is_script(ast)
+            {
+                self.candidate_scripts.insert(parent);
+            }
+        }
+    }
+
+    fn ensure_global_hoisted_names(
+        &mut self,
+        compiler: &AbstractCompiler,
+        externs: NodeId,
+        root: NodeId,
+    ) {
+        if self.global_hoisted_collected {
+            return;
+        }
+        let Some(scope_root) = externs.get_parent(compiler) else {
+            return;
+        };
+        if root.get_parent(compiler) != Some(scope_root) {
+            return;
+        }
+        let excluded = ExternsReferenceSummary::can_skip(compiler, externs).then_some(externs);
+        Self::collect_global_hoisted_names(
+            &compiler.ast,
+            scope_root,
+            excluded,
+            &mut self.global_hoisted_names,
+            &mut self.to_resolve,
+        );
+        self.global_hoisted_collected = true;
+    }
+
     fn collect(
         compiler: &mut AbstractCompiler,
         externs: NodeId,
         root: NodeId,
         use_nested_clean: bool,
+        collect_global_hoisted: bool,
     ) -> Option<Self> {
         // The global scope scans this common parent. A reference can jump to a hoisted
         // function in a sibling of either traversal root. Leave invalid roots to NodeTraversal.
@@ -579,9 +623,11 @@ impl CandidateNames {
                     .copied();
                 match entry {
                     Some(LocalFnCacheEntry::Clean(stamp)) => {
-                        if SyntacticScopeCache::deep_function_stamp_is_current(
-                            compiler, fn_node, stamp,
-                        ) {
+                        if compiler
+                            .syntactic_scope_cache
+                            .recorded_deep_stamp(fn_node)
+                            .structural_eq(stamp)
+                        {
                             clean_status.insert(fn_node, true);
                             Some(true)
                         } else {
@@ -593,7 +639,11 @@ impl CandidateNames {
                         }
                     }
                     Some(LocalFnCacheEntry::ScreenedNotClean(stamp)) => {
-                        if SyntacticScopeCache::cached_subtree_stamp(compiler, fn_node) == stamp {
+                        if compiler
+                            .syntactic_scope_cache
+                            .recorded_subtree_stamp(fn_node)
+                            == stamp
+                        {
                             clean_status.insert(fn_node, false);
                             Some(false)
                         } else {
@@ -621,9 +671,11 @@ impl CandidateNames {
                     .copied()
                 {
                     Some(stamp) => {
-                        if SyntacticScopeCache::deep_function_stamp_is_current(
-                            compiler, fn_node, stamp,
-                        ) {
+                        if compiler
+                            .syntactic_scope_cache
+                            .recorded_deep_stamp(fn_node)
+                            .structural_eq(stamp)
+                        {
                             true
                         } else {
                             compiler
@@ -727,15 +779,15 @@ impl CandidateNames {
                     .iter()
                     .map(|&f| f.get_length(&compiler.ast).max(0) as usize)
                     .sum();
-                let threads = if root_chars >= 500_000
+                let threads = if root_chars >= 2_000_000
                     && *crate::parallel_parse::PARALLEL_ANALYSIS
                         != crate::parallel_parse::ParallelAnalysisMode::Off
                 {
                     crate::parallel_parse::parallel_thread_count_for_chars(
                         to_prescreen.len(),
-                        32,
+                        128,
                         prescreen_chars,
-                        250_000,
+                        750_000,
                         8,
                     )
                 } else {
@@ -745,9 +797,19 @@ impl CandidateNames {
                 {
                     let ast: &Ast = &compiler.ast;
                     let cc = compiler.get_coding_convention();
+                    let scope_cache = &compiler.syntactic_scope_cache;
+                    let sites_cache = &compiler.function_reference_sites;
+                    let clean_subtrees = &compiler.inline_vars_clean_cache.clean_subtrees;
                     if threads < 2 {
                         for (slot, &fn_node) in results.iter_mut().zip(&to_prescreen) {
-                            *slot = screen_fn_clean(ast, cc, fn_node);
+                            *slot = screen_fn_clean(
+                                ast,
+                                cc,
+                                scope_cache,
+                                sites_cache,
+                                clean_subtrees,
+                                fn_node,
+                            );
                         }
                     } else {
                         let order = crate::function_vars::lpt_indices(to_prescreen.len(), |i| {
@@ -763,7 +825,17 @@ impl CandidateNames {
                             |_, slice| {
                                 let mut out = Vec::with_capacity(slice.len());
                                 for &idx in *slice {
-                                    out.push((idx, screen_fn_clean(ast, cc, to_prescreen[idx])));
+                                    out.push((
+                                        idx,
+                                        screen_fn_clean(
+                                            ast,
+                                            cc,
+                                            scope_cache,
+                                            sites_cache,
+                                            clean_subtrees,
+                                            to_prescreen[idx],
+                                        ),
+                                    ));
                                 }
                                 Some(out)
                             },
@@ -780,10 +852,12 @@ impl CandidateNames {
                 for (&fn_node, is_clean) in to_prescreen.iter().zip(results) {
                     let entry = if is_clean {
                         any_new_clean = true;
-                        let stamp = SyntacticScopeCache::deep_function_stamp(compiler, fn_node);
+                        let stamp = compiler.syntactic_scope_cache.recorded_deep_stamp(fn_node);
                         LocalFnCacheEntry::Clean(stamp)
                     } else {
-                        let stamp = SyntacticScopeCache::cached_subtree_stamp(compiler, fn_node);
+                        let stamp = compiler
+                            .syntactic_scope_cache
+                            .recorded_subtree_stamp(fn_node);
                         LocalFnCacheEntry::ScreenedNotClean(stamp)
                     };
                     compiler
@@ -937,13 +1011,17 @@ impl CandidateNames {
             return Some(names);
         }
 
-        Self::collect_global_hoisted_names(
-            &compiler.ast,
-            scope_root,
-            excluded,
-            &mut names.global_hoisted_names,
-            &mut names.to_resolve,
-        );
+        names.rebuild_candidate_scripts(&compiler.ast);
+        if collect_global_hoisted {
+            Self::collect_global_hoisted_names(
+                &compiler.ast,
+                scope_root,
+                excluded,
+                &mut names.global_hoisted_names,
+                &mut names.to_resolve,
+            );
+            names.global_hoisted_collected = true;
+        }
 
         Some(names)
     }
@@ -1145,17 +1223,55 @@ fn compute_non_deferrable_global_hoisted(
     // Scan each non-splitting global hoisted function for references to any global hoisted name.
     let sites_cache = &compiler.function_reference_sites;
     let scope_cache = &compiler.syntactic_scope_cache;
+    let clean_subtrees = &compiler.inline_vars_clean_cache.clean_subtrees;
+    let mut ghoist_bloom = [0u64; 64];
+    for (_, _, name) in &global_hoisted {
+        let h1 = (name.hash_code() as u32).wrapping_mul(0x9e37_79b1);
+        let h2 = h1.rotate_left(13).wrapping_mul(0x85eb_ca6b);
+        ghoist_bloom[((h1 >> 26) & 63) as usize] |= 1u64 << ((h1 >> 20) & 63);
+        ghoist_bloom[((h2 >> 26) & 63) as usize] |= 1u64 << ((h2 >> 20) & 63);
+    }
+    let lookup_global_targets = |s: &JsString| -> Option<&[usize]> {
+        let h1 = (s.hash_code() as u32).wrapping_mul(0x9e37_79b1);
+        if (ghoist_bloom[((h1 >> 26) & 63) as usize] & (1u64 << ((h1 >> 20) & 63))) == 0 {
+            return None;
+        }
+        let h2 = h1.rotate_left(13).wrapping_mul(0x85eb_ca6b);
+        if (ghoist_bloom[((h2 >> 26) & 63) as usize] & (1u64 << ((h2 >> 20) & 63))) == 0 {
+            return None;
+        }
+        name_to_global_fns.get(s).map(Vec::as_slice)
+    };
     let to_scan: Vec<usize> = (0..global_hoisted.len())
         .filter(|&i| !reachable[i])
         .collect();
     let scan_fn_targets = |i: usize| -> Vec<usize> {
         let fn_node = global_hoisted[i].1;
         let mut targets: Vec<usize> = Vec::new();
+        if let Some((first_names, absent_names)) =
+            clean_subtrees.free_names_if_structurally_current(ast, scope_cache, fn_node)
+        {
+            if let Some(fn_name) = fn_node.get_first_child(ast)
+                && fn_name.is_name(ast)
+                && let Some(s) = fn_name.string_payload(ast)
+                && let Some(idxs) = lookup_global_targets(s)
+            {
+                targets.extend_from_slice(idxs);
+            }
+            for &name in first_names.iter().chain(absent_names.iter()) {
+                if let Some(s) = name.string_payload(ast)
+                    && let Some(idxs) = lookup_global_targets(s)
+                {
+                    targets.extend_from_slice(idxs);
+                }
+            }
+            return targets;
+        }
         let mut stack: Vec<NodeId> = Vec::with_capacity(32);
         if let Some(fn_name) = fn_node.get_first_child(ast) {
             if fn_name.is_name(ast)
                 && let Some(s) = fn_name.string_payload(ast)
-                && let Some(idxs) = name_to_global_fns.get(s)
+                && let Some(idxs) = lookup_global_targets(s)
             {
                 targets.extend_from_slice(idxs);
             }
@@ -1163,16 +1279,17 @@ fn compute_non_deferrable_global_hoisted(
                 stack.push(args);
                 if let Some(body) = args.get_next(ast) {
                     if body.is_block(ast)
-                        && let Some(first_names) = sites_cache
-                            .cached_leaf_first_names(body, scope_cache.recorded_subtree_stamp(body))
+                        && let Some(sites) = sites_cache
+                            .cached_sites_with_stamp(body, scope_cache.recorded_subtree_stamp(body))
                     {
-                        for &name in first_names {
+                        for &name in &sites.first_names {
                             if let Some(s) = name.string_payload(ast)
-                                && let Some(idxs) = name_to_global_fns.get(s)
+                                && let Some(idxs) = lookup_global_targets(s)
                             {
                                 targets.extend_from_slice(idxs);
                             }
                         }
+                        sites.for_each_delegate(|d| stack.push(d));
                     } else {
                         stack.push(body);
                     }
@@ -1180,11 +1297,64 @@ fn compute_non_deferrable_global_hoisted(
             }
         }
         while let Some(n) = stack.pop() {
-            if n.is_name(ast)
-                && let Some(s) = n.string_payload(ast)
-                && let Some(idxs) = name_to_global_fns.get(s)
-            {
-                targets.extend_from_slice(idxs);
+            let tok = n.get_token(ast);
+            if tok == Token::NAME {
+                if let Some(s) = n.string_payload(ast)
+                    && let Some(idxs) = lookup_global_targets(s)
+                {
+                    targets.extend_from_slice(idxs);
+                }
+                if let Some(c) = n.get_first_child(ast) {
+                    stack.push(c);
+                }
+                continue;
+            }
+            if tok == Token::FUNCTION {
+                if let Some((first_names, absent_names)) =
+                    clean_subtrees.free_names_if_structurally_current(ast, scope_cache, n)
+                {
+                    if let Some(fn_name) = n.get_first_child(ast)
+                        && let Some(s) = fn_name.string_payload(ast)
+                        && !s.is_empty()
+                        && let Some(idxs) = lookup_global_targets(s)
+                    {
+                        targets.extend_from_slice(idxs);
+                    }
+                    for &name in first_names.iter().chain(absent_names.iter()) {
+                        if let Some(s) = name.string_payload(ast)
+                            && let Some(idxs) = lookup_global_targets(s)
+                        {
+                            targets.extend_from_slice(idxs);
+                        }
+                    }
+                    continue;
+                }
+                if let Some(fn_name) = n.get_first_child(ast)
+                    && let Some(args) = fn_name.get_next(ast)
+                    && let Some(body) = args.get_next(ast)
+                    && body.is_block(ast)
+                    && let Some(sites) = sites_cache
+                        .cached_sites_with_stamp(body, scope_cache.recorded_subtree_stamp(body))
+                {
+                    if let Some(s) = fn_name.string_payload(ast)
+                        && !s.is_empty()
+                        && let Some(idxs) = lookup_global_targets(s)
+                    {
+                        targets.extend_from_slice(idxs);
+                    }
+                    for &name in &sites.first_names {
+                        if let Some(s) = name.string_payload(ast)
+                            && let Some(idxs) = lookup_global_targets(s)
+                        {
+                            targets.extend_from_slice(idxs);
+                        }
+                    }
+                    sites.for_each_delegate(|d| stack.push(d));
+                    if args.has_children(ast) {
+                        stack.push(args);
+                    }
+                    continue;
+                }
             }
             let mut ch = n.get_first_child(ast);
             while let Some(c) = ch {
@@ -1196,7 +1366,7 @@ fn compute_non_deferrable_global_hoisted(
     };
 
     let root_chars = crate::parallel_parse::root_source_chars(ast, root);
-    let allow_parallel = root_chars >= 500_000
+    let allow_parallel = root_chars >= 2_000_000
         && *crate::parallel_parse::PARALLEL_ANALYSIS
             != crate::parallel_parse::ParallelAnalysisMode::Off;
     let mut reverse_edges: Vec<Vec<usize>> = vec![Vec::new(); global_hoisted.len()];
@@ -1207,9 +1377,9 @@ fn compute_non_deferrable_global_hoisted(
     let fn_threads = if allow_parallel {
         crate::parallel_parse::parallel_thread_count_for_chars(
             to_scan.len(),
-            64,
+            128,
             scan_chars,
-            250_000,
+            750_000,
             8,
         )
     } else {
@@ -1320,31 +1490,52 @@ fn compute_non_deferrable_global_hoisted(
                 }
                 continue;
             }
-            if tok == Token::FUNCTION
-                && let Some(fn_name) = n.get_first_child(ast)
-                && let Some(args) = fn_name.get_next(ast)
-                && let Some(body) = args.get_next(ast)
-                && body.is_block(ast)
-                && let Some(first_names) = sites_cache
-                    .cached_leaf_first_names(body, scope_cache.recorded_subtree_stamp(body))
-            {
-                if let Some(s) = fn_name.string_payload(ast)
-                    && !s.is_empty()
-                    && matches_forward_name(order_idx, s)
+            if tok == Token::FUNCTION {
+                if let Some((first_names, absent_names)) =
+                    clean_subtrees.free_names_if_structurally_current(ast, scope_cache, n)
                 {
-                    return true;
-                }
-                for &name in first_names {
-                    if let Some(s) = name.string_payload(ast)
+                    if let Some(fn_name) = n.get_first_child(ast)
+                        && let Some(s) = fn_name.string_payload(ast)
+                        && !s.is_empty()
                         && matches_forward_name(order_idx, s)
                     {
                         return true;
                     }
+                    for &name in first_names.iter().chain(absent_names.iter()) {
+                        if let Some(s) = name.string_payload(ast)
+                            && matches_forward_name(order_idx, s)
+                        {
+                            return true;
+                        }
+                    }
+                    continue;
                 }
-                if args.has_children(ast) {
-                    stack.push(args);
+                if let Some(fn_name) = n.get_first_child(ast)
+                    && let Some(args) = fn_name.get_next(ast)
+                    && let Some(body) = args.get_next(ast)
+                    && body.is_block(ast)
+                    && let Some(sites) = sites_cache
+                        .cached_sites_with_stamp(body, scope_cache.recorded_subtree_stamp(body))
+                {
+                    if let Some(s) = fn_name.string_payload(ast)
+                        && !s.is_empty()
+                        && matches_forward_name(order_idx, s)
+                    {
+                        return true;
+                    }
+                    for &name in &sites.first_names {
+                        if let Some(s) = name.string_payload(ast)
+                            && matches_forward_name(order_idx, s)
+                        {
+                            return true;
+                        }
+                    }
+                    sites.for_each_delegate(|d| stack.push(d));
+                    if args.has_children(ast) {
+                        stack.push(args);
+                    }
+                    continue;
                 }
-                continue;
             }
             let mut ch = n.get_first_child(ast);
             while let Some(c) = ch {
@@ -1361,6 +1552,14 @@ fn compute_non_deferrable_global_hoisted(
     // statements) so parallel workers balance evenly even on single-IIFE bundles.
     let mut work_items: Vec<(usize, NodeId)> = Vec::with_capacity(prefix_len);
     for (order_idx, &stmt) in all_stmts[..prefix_len].iter().enumerate() {
+        // Any global hoisted function already scanned above that is NOT in `reachable` is proven
+        // to contain zero references to any name in `non_deferrable_names`.
+        if stmt.is_function(ast)
+            && let Some(&gidx) = fn_to_idx.get(&stmt)
+            && !reachable[gidx]
+        {
+            continue;
+        }
         let len = stmt.get_length(ast).max(0) as usize;
         if len >= 16_000 {
             let mut expanded = false;
@@ -1452,9 +1651,9 @@ fn compute_non_deferrable_global_hoisted(
     let stmt_threads = if allow_parallel {
         crate::parallel_parse::parallel_thread_count_for_chars(
             work_items.len(),
-            16,
+            64,
             prefix_chars,
-            250_000,
+            750_000,
             8,
         )
     } else {
@@ -1527,9 +1726,135 @@ fn compute_non_deferrable_global_hoisted(
 /// unconditional disqualifier of `is_inlinable_object` or `is_var_inline_forbidden` (monotonically
 /// valid even when nested closures are present; the `read_props`-not-in-`written_props` check is
 /// used only for true leaf functions).
-fn screen_fn_clean(
+/// Rust-only (performance divergence): extracts every binding `NAME` from a parameter or
+/// destructuring LHS pattern into `names`, pushing any embedded default-value or computed-key
+/// expressions into `exprs` so references/object literals inside them are still scanned.
+fn extract_pattern_names(
     ast: &Ast,
+    node: NodeId,
+    names: &mut Vec<NodeId>,
+    exprs: &mut Vec<NodeId>,
+) -> bool {
+    match node.get_token(ast) {
+        Token::NAME => {
+            names.push(node);
+            true
+        }
+        Token::ITER_REST | Token::OBJECT_REST => node
+            .get_first_child(ast)
+            .is_some_and(|c| extract_pattern_names(ast, c, names, exprs)),
+        Token::DEFAULT_VALUE | Token::DESTRUCTURING_LHS => {
+            let Some(lhs) = node.get_first_child(ast) else {
+                return false;
+            };
+            if let Some(rhs) = lhs.get_next(ast) {
+                exprs.push(rhs);
+            }
+            extract_pattern_names(ast, lhs, names, exprs)
+        }
+        Token::ARRAY_PATTERN => {
+            let mut ch = node.get_first_child(ast);
+            while let Some(c) = ch {
+                if !c.is_empty(ast) && !extract_pattern_names(ast, c, names, exprs) {
+                    return false;
+                }
+                ch = c.get_next(ast);
+            }
+            true
+        }
+        Token::OBJECT_PATTERN => {
+            let mut ch = node.get_first_child(ast);
+            while let Some(c) = ch {
+                match c.get_token(ast) {
+                    Token::STRING_KEY => {
+                        let Some(target) = c.get_first_child(ast) else {
+                            return false;
+                        };
+                        if !extract_pattern_names(ast, target, names, exprs) {
+                            return false;
+                        }
+                    }
+                    Token::COMPUTED_PROP => {
+                        let Some(key_expr) = c.get_first_child(ast) else {
+                            return false;
+                        };
+                        let Some(target) = key_expr.get_next(ast) else {
+                            return false;
+                        };
+                        exprs.push(key_expr);
+                        if !extract_pattern_names(ast, target, names, exprs) {
+                            return false;
+                        }
+                    }
+                    Token::OBJECT_REST => {
+                        let Some(target) = c.get_first_child(ast) else {
+                            return false;
+                        };
+                        if !extract_pattern_names(ast, target, names, exprs) {
+                            return false;
+                        }
+                    }
+                    _ => return false,
+                }
+                ch = c.get_next(ast);
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Rust-only (performance divergence): whether `node` lies strictly inside `ancestor` (stopping
+/// at `stop_root`).
+#[inline]
+fn is_descendant_within(ast: &Ast, mut node: NodeId, ancestor: NodeId, stop_root: NodeId) -> bool {
+    while node != stop_root {
+        if node == ancestor {
+            return true;
+        }
+        let Some(p) = node.get_parent(ast) else {
+            return false;
+        };
+        node = p;
+    }
+    false
+}
+
+/// Rust-only (performance divergence): checks whether `u` (a `NAME` reference to `vs`) lies
+/// inside the value subtree of any `OBJECTLIT` assigned to `vs` (self-referential `{a: x.b}`).
+#[inline]
+fn is_self_referential_objlit_ref(ast: &Ast, u: NodeId, objlits: &[NodeId]) -> bool {
+    let mut cur = u.get_parent(ast);
+    while let Some(n) = cur {
+        if NodeUtil::is_statement_block(ast, n) {
+            break;
+        }
+        if let Some(p) = n.get_parent(ast)
+            && matches!(
+                p.get_token(ast),
+                Token::STRING_KEY | Token::MEMBER_FUNCTION_DEF
+            )
+            && let Some(gp) = p.get_parent(ast)
+            && objlits.contains(&gp)
+        {
+            return true;
+        }
+        cur = n.get_parent(ast);
+    }
+    false
+}
+
+/// Rust-only (performance divergence): conservative read-only pre-screener run in parallel across
+/// `&Ast` workers on uncached candidate functions with no remaining unscreened nested `OBJECTLIT`
+/// functions. Handles default/rest/destructuring params and decls, nested `let`/`const` blocks,
+/// self-referential `{a: x.b}`, and nested closures (tracking shadowed names and `eval`/`with`
+/// per variable so disqualifiers and `read_props`/`written_props` remain 100% sound).
+fn screen_fn_clean<'a>(
+    ast: &'a Ast,
     coding_convention: &dyn crate::coding_convention::CodingConvention,
+    scope_cache: &crate::syntactic_scope_cache::SyntacticScopeCache,
+    sites_cache: &crate::reference_collector::FunctionReferenceCache,
+    clean_subtrees: &crate::reference_collector::KeptCleanSubtrees,
     fn_node: NodeId,
 ) -> bool {
     if !fn_node.is_function(ast) {
@@ -1553,10 +1878,13 @@ fn screen_fn_clean(
         is_param: bool,
         has_var: bool,
         top_block_decls: u32,
+        nested_block_decls: u32,
+        nested_block_scope: Option<NodeId>,
         ambiguous: bool,
         has_objlit: bool,
     }
-    let mut decls: IndexMap<JsString, DeclInfo> = IndexMap::default();
+    let mut decls: IndexMap<&JsString, DeclInfo> = IndexMap::default();
+    let is_arrow = fn_node.is_arrow_function(ast);
 
     // Named function expression's inner name is scoped inside the function; mark ambiguous so we
     // never assume a same-named var is unambiguous.
@@ -1565,93 +1893,131 @@ fn screen_fn_clean(
         && !NodeUtil::is_function_declaration(ast, fn_node)
     {
         decls
-            .entry(fn_name_node.get_string(ast))
+            .entry(fn_name_node.get_string_ref(ast))
             .or_default()
             .ambiguous = true;
-    }
-    if !fn_node.is_arrow_function(ast) {
-        decls
-            .entry(JsString::from("arguments"))
-            .or_default()
-            .ambiguous = true;
-    }
-
-    let mut p = params.get_first_child(ast);
-    while let Some(param) = p {
-        if !param.is_name(ast) {
-            return false;
-        }
-        let s = param.get_string_ref(ast);
-        if CandidateNames::generated(s) {
-            return false;
-        }
-        let info = decls.entry(s.clone()).or_default();
-        if info.is_param {
-            info.ambiguous = true;
-        }
-        info.is_param = true;
-        p = param.get_next(ast);
     }
 
     let mut stack: Vec<NodeId> = Vec::with_capacity(64);
+    let mut pat_names: Vec<NodeId> = Vec::new();
+    let mut p = params.get_first_child(ast);
+    while let Some(param) = p {
+        pat_names.clear();
+        if !extract_pattern_names(ast, param, &mut pat_names, &mut stack) {
+            return false;
+        }
+        for &pn in &pat_names {
+            let s = pn.get_string_ref(ast);
+            if CandidateNames::generated(s) {
+                return false;
+            }
+            let info = decls.entry(s).or_default();
+            if info.is_param {
+                info.ambiguous = true;
+            }
+            info.is_param = true;
+        }
+        p = param.get_next(ast);
+    }
+
     let mut c = body.get_first_child(ast);
     while let Some(child) = c {
         stack.push(child);
         c = child.get_next(ast);
     }
     let mut name_nodes: Vec<NodeId> = Vec::new();
-    let mut objlit_count = 0usize;
-    let mut has_inner_fn = false;
+    let mut objlit_lhs_nodes: Vec<(NodeId, NodeId)> = Vec::new();
+    let mut inner_fns: Vec<NodeId> = Vec::new();
     while let Some(n) = stack.pop() {
         let tok = n.get_token(ast);
         match tok {
             Token::CLASS | Token::WITH | Token::IMPORT_STAR => return false,
             Token::FUNCTION => {
-                has_inner_fn = true;
+                inner_fns.push(n);
                 if NodeUtil::is_function_declaration(ast, n)
                     && let Some(fn_name) = n.get_first_child(ast)
                     && fn_name.is_name(ast)
                     && !fn_name.get_string_ref(ast).is_empty()
                 {
-                    decls.entry(fn_name.get_string(ast)).or_default().ambiguous = true;
+                    decls
+                        .entry(fn_name.get_string_ref(ast))
+                        .or_default()
+                        .ambiguous = true;
                 }
                 continue;
             }
             Token::CATCH => {
-                if let Some(catch_param) = n.get_first_child(ast) {
-                    if !catch_param.is_name(ast) && !catch_param.is_empty(ast) {
+                if let Some(catch_param) = n.get_first_child(ast)
+                    && !catch_param.is_empty(ast)
+                {
+                    pat_names.clear();
+                    if !extract_pattern_names(ast, catch_param, &mut pat_names, &mut stack) {
                         return false;
                     }
-                    if catch_param.is_name(ast) {
-                        decls
-                            .entry(catch_param.get_string(ast))
-                            .or_default()
-                            .ambiguous = true;
+                    for &cn in &pat_names {
+                        decls.entry(cn.get_string_ref(ast)).or_default().ambiguous = true;
                     }
                 }
+                // Descend only into the catch body (skip catch param pattern already handled).
+                if let Some(catch_param) = n.get_first_child(ast)
+                    && let Some(catch_body) = catch_param.get_next(ast)
+                {
+                    stack.push(catch_body);
+                }
+                continue;
             }
             Token::VAR | Token::LET | Token::CONST => {
                 let is_var = tok == Token::VAR;
-                let in_top_block = n.get_parent(ast) == Some(body);
+                let decl_parent = n.get_parent(ast);
+                let in_top_block = decl_parent == Some(body);
+                let plain_block_scope = if !is_var && !in_top_block {
+                    decl_parent.filter(|&dp| {
+                        dp.is_block(ast)
+                            && dp.get_parent(ast).is_some_and(|gp| {
+                                !matches!(
+                                    gp.get_token(ast),
+                                    Token::CASE | Token::DEFAULT_CASE | Token::CATCH | Token::TRY
+                                )
+                            })
+                    })
+                } else {
+                    None
+                };
                 let mut d = n.get_first_child(ast);
                 while let Some(dc) = d {
-                    if !dc.is_name(ast) {
-                        return false;
-                    }
-                    let s = dc.get_string_ref(ast);
-                    if CandidateNames::generated(s) {
-                        return false;
-                    }
-                    let info = decls.entry(s.clone()).or_default();
-                    if is_var {
-                        info.has_var = true;
-                    } else if in_top_block {
-                        info.top_block_decls += 1;
+                    if dc.is_name(ast) {
+                        let s = dc.get_string_ref(ast);
+                        if CandidateNames::generated(s) {
+                            return false;
+                        }
+                        let info = decls.entry(s).or_default();
+                        if is_var {
+                            info.has_var = true;
+                        } else if in_top_block {
+                            info.top_block_decls += 1;
+                        } else if let Some(bscope) = plain_block_scope {
+                            info.nested_block_decls += 1;
+                            info.nested_block_scope = Some(bscope);
+                        } else {
+                            info.ambiguous = true;
+                        }
+                        stack.push(dc);
                     } else {
-                        info.ambiguous = true;
+                        pat_names.clear();
+                        if !extract_pattern_names(ast, dc, &mut pat_names, &mut stack) {
+                            return false;
+                        }
+                        for &pn in &pat_names {
+                            let s = pn.get_string_ref(ast);
+                            if CandidateNames::generated(s) {
+                                return false;
+                            }
+                            decls.entry(s).or_default().ambiguous = true;
+                        }
                     }
                     d = dc.get_next(ast);
                 }
+                continue;
             }
             Token::OBJECTLIT => {
                 if let Some(parent) = n.get_parent(ast) {
@@ -1669,8 +2035,8 @@ fn screen_fn_clean(
                             if CandidateNames::generated(s) {
                                 return false;
                             }
-                            decls.entry(s.clone()).or_default().has_objlit = true;
-                            objlit_count += 1;
+                            decls.entry(s).or_default().has_objlit = true;
+                            objlit_lhs_nodes.push((lhs, n));
                         }
                     }
                 }
@@ -1690,52 +2056,84 @@ fn screen_fn_clean(
             child = ch.get_next(ast);
         }
     }
-    if objlit_count == 0 {
+    if objlit_lhs_nodes.is_empty() {
         return false;
     }
 
     // Verify every variable receiving an OBJECTLIT is declared unambiguously inside `fn_node`.
-    struct VarScreen {
+    struct VarScreen<'a> {
         disqualified: bool,
-        written_props: LookupSet<JsString>,
-        read_props: Vec<JsString>,
+        unknown_writes: bool,
+        decl_scope: Option<NodeId>,
+        written_props: LookupSet<&'a JsString>,
+        read_props: Vec<&'a JsString>,
+        objlits: Vec<NodeId>,
+        refs: Vec<NodeId>,
     }
-    let mut vars: IndexMap<JsString, VarScreen> = IndexMap::default();
+    let mut vars: IndexMap<&'a JsString, VarScreen<'a>> = IndexMap::default();
     for (name, info) in decls {
         if !info.has_objlit {
             continue;
         }
-        let declared_locally = info.is_param || info.has_var || info.top_block_decls == 1;
-        let shadowed = info.ambiguous
-            || info.top_block_decls > 1
-            || (info.top_block_decls > 0 && (info.has_var || info.is_param));
-        if !declared_locally || shadowed {
+        if !is_arrow && *name == "arguments" {
             return false;
         }
-        let disqualified = info.is_param || coding_convention.is_exported(&name, true);
+        let decl_scope = if !info.ambiguous
+            && info.nested_block_decls == 1
+            && !info.is_param
+            && !info.has_var
+            && info.top_block_decls == 0
+        {
+            info.nested_block_scope
+        } else {
+            let declared_locally = info.is_param || info.has_var || info.top_block_decls == 1;
+            let shadowed = info.ambiguous
+                || info.top_block_decls > 1
+                || info.nested_block_decls > 0
+                || (info.top_block_decls > 0 && (info.has_var || info.is_param));
+            if !declared_locally || shadowed {
+                return false;
+            }
+            None
+        };
+        let disqualified = info.is_param || coding_convention.is_exported(name, true);
         vars.insert(
             name,
             VarScreen {
                 disqualified,
+                unknown_writes: false,
+                decl_scope,
                 written_props: LookupSet::default(),
                 read_props: Vec::new(),
+                objlits: Vec::new(),
+                refs: Vec::new(),
             },
         );
     }
     if vars.is_empty() {
         return false;
     }
+    // For nested block `let`/`const` candidates, ensure every `OBJECTLIT` assignment to that
+    // spelling in `fn_node` lies inside its declaring block (otherwise an outer variable shares
+    // the spelling and receives an `OBJECTLIT`).
+    for &(lhs, objlit) in &objlit_lhs_nodes {
+        let s = lhs.get_string_ref(ast);
+        if let Some(vs) = vars.get_mut(s) {
+            if let Some(bscope) = vs.decl_scope
+                && !is_descendant_within(ast, lhs, bscope, fn_node)
+            {
+                return false;
+            }
+            vs.objlits.push(objlit);
+        }
+    }
 
-    for u in name_nodes {
-        let name = u.get_string_ref(ast);
-        let Some(vs) = vars.get_mut(name) else {
-            continue;
-        };
+    let check_ref = |vs: &mut VarScreen<'a>, u: NodeId| -> bool {
         if vs.disqualified {
-            continue;
+            return true;
         }
         let Some(p) = u.get_parent(ast) else {
-            continue;
+            return true;
         };
         let gp = p.get_parent(ast);
         if NodeUtil::is_normal_or_opt_chain_get_prop(ast, p) {
@@ -1744,24 +2142,22 @@ fn screen_fn_clean(
                 || gp.is_some_and(|g| g.is_del_prop(ast))
             {
                 vs.disqualified = true;
-            } else if !has_inner_fn {
-                if gp.is_some_and(|g| NodeUtil::is_name_decl_or_simple_assign_lhs(ast, p, g)) {
-                    vs.written_props.insert(p.get_string(ast));
-                } else {
-                    vs.read_props.push(p.get_string(ast));
-                }
+            } else if gp.is_some_and(|g| NodeUtil::is_name_decl_or_simple_assign_lhs(ast, p, g)) {
+                vs.written_props.insert(p.get_string_ref(ast));
+            } else {
+                vs.read_props.push(p.get_string_ref(ast));
             }
-            continue;
+            return true;
         }
         if !InliningBehavior::is_var_or_assign_expr_lhs_ast(ast, u) {
             vs.disqualified = true;
-            continue;
+            return true;
         }
         if NodeUtil::is_name_declaration(ast, Some(p))
             && gp.is_some_and(|g| NodeUtil::is_any_for(ast, g))
         {
             vs.disqualified = true;
-            continue;
+            return true;
         }
         let val = if NodeUtil::is_name_declaration(ast, Some(p)) {
             u.get_first_child(ast)
@@ -1771,7 +2167,7 @@ fn screen_fn_clean(
         if let Some(val) = val {
             if !val.is_object_lit(ast) {
                 vs.disqualified = true;
-                continue;
+                return true;
             }
             let mut kc = val.get_first_child(ast);
             while let Some(k) = kc {
@@ -1784,20 +2180,360 @@ fn screen_fn_clean(
                         break;
                     }
                     Token::MEMBER_FUNCTION_DEF | Token::STRING_KEY => {
-                        if !has_inner_fn {
-                            vs.written_props.insert(k.get_string(ast));
-                        }
+                        vs.written_props.insert(k.get_string_ref(ast));
                     }
                     _ => return false,
                 }
                 kc = k.get_next(ast);
             }
         }
+        true
+    };
+
+    for u in name_nodes {
+        let name = u.get_string_ref(ast);
+        let Some(vs) = vars.get_mut(name) else {
+            continue;
+        };
+        if let Some(bscope) = vs.decl_scope
+            && !is_descendant_within(ast, u, bscope, fn_node)
+        {
+            continue;
+        }
+        if !vs.disqualified {
+            vs.refs.push(u);
+            if !check_ref(vs, u) {
+                return false;
+            }
+        }
+    }
+
+    // Check self-referential `{a: x.b}` within `fn_node`'s own body.
+    for vs in vars.values_mut() {
+        if !vs.disqualified && !vs.objlits.is_empty() {
+            for &u in &vs.refs {
+                if is_self_referential_objlit_ref(ast, u, &vs.objlits) {
+                    vs.disqualified = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    // Inspect nested functions for any candidate variable not yet disqualified.
+    if !inner_fns.is_empty() && vars.values().any(|vs| !vs.disqualified) {
+        const MAX_INNER_NODES: usize = 4096;
+        let mut inner_nodes_visited: usize = 0;
+        let mut inner_stack: Vec<NodeId> = Vec::with_capacity(64);
+        let mut inner_pat: Vec<NodeId> = Vec::new();
+        let mut inner_exprs: Vec<NodeId> = Vec::new();
+        let mut inner_names: Vec<NodeId> = Vec::new();
+        let mut shadowed: Vec<bool> = vec![false; vars.len()];
+        let mut fn_queue: Vec<NodeId> = inner_fns;
+        while let Some(ifn) = fn_queue.pop() {
+            if !vars.values().any(|vs| !vs.disqualified) {
+                break;
+            }
+            // Fast O(free_names) skip via `CleanSubtreeCache`: if `ifn` is structurally current
+            // and none of its free/absent names is `"eval"`, generated, or in `vars`, then neither
+            // `ifn` nor any deeper function inside it can reference any candidate variable.
+            if let Some((first_names, absent_names)) =
+                clean_subtrees.free_names_if_structurally_current(ast, scope_cache, ifn)
+            {
+                let touches_candidate = first_names.iter().chain(absent_names.iter()).any(|&nm| {
+                    let s = nm.get_string_ref(ast);
+                    *s == "eval" || CandidateNames::generated(s) || vars.contains_key(s)
+                });
+                if !touches_candidate {
+                    continue;
+                }
+            }
+            if inner_nodes_visited >= MAX_INNER_NODES {
+                for vs in vars.values_mut() {
+                    vs.unknown_writes = true;
+                }
+                break;
+            }
+            shadowed.fill(false);
+            inner_names.clear();
+            inner_stack.clear();
+            let mut unsafe_inner = false;
+            // Collect all declarations inside `ifn` (stopping at deeper nested functions, which
+            // are queued separately unless `ifn` itself shadows a variable) so we know with 100%
+            // certainty whether each outer candidate variable is unshadowed in `ifn`.
+            let Some(ifn_name) = ifn.get_first_child(ast) else {
+                for vs in vars.values_mut() {
+                    vs.unknown_writes = true;
+                }
+                continue;
+            };
+            let Some(ifn_params) = ifn_name.get_next(ast) else {
+                for vs in vars.values_mut() {
+                    vs.unknown_writes = true;
+                }
+                continue;
+            };
+            let Some(ifn_body) = ifn_params.get_next(ast) else {
+                for vs in vars.values_mut() {
+                    vs.unknown_writes = true;
+                }
+                continue;
+            };
+            // Fast O(first_names) skip via `FunctionReferenceCache`: if `ifn` has simple
+            // non-shadowing params, does not shadow via function-expression name or nested
+            // function declarations, and its cached body sites mention none of `vars` / `"eval"` /
+            // generated names, skip walking `ifn_body` (queuing any nested functions directly).
+            if ifn_body.is_block(ast)
+                && let Some(sites) = sites_cache
+                    .cached_sites_with_stamp(ifn_body, scope_cache.recorded_subtree_stamp(ifn_body))
+            {
+                let fn_expr_shadows = ifn_name.is_name(ast)
+                    && !ifn_name.get_string_ref(ast).is_empty()
+                    && !NodeUtil::is_function_declaration(ast, ifn)
+                    && vars.contains_key(ifn_name.get_string_ref(ast));
+                let simple_non_shadowing_params = !fn_expr_shadows && {
+                    let mut ok = true;
+                    let mut ip = ifn_params.get_first_child(ast);
+                    while let Some(param) = ip {
+                        if !param.is_name(ast)
+                            || param.has_children(ast)
+                            || vars.contains_key(param.get_string_ref(ast))
+                        {
+                            ok = false;
+                            break;
+                        }
+                        ip = param.get_next(ast);
+                    }
+                    ok
+                };
+                if simple_non_shadowing_params
+                    && !sites.first_names.iter().any(|&nm| {
+                        let s = nm.get_string_ref(ast);
+                        *s == "eval" || CandidateNames::generated(s) || vars.contains_key(s)
+                    })
+                {
+                    if !sites.has_delegates {
+                        continue;
+                    }
+                    let mut delegate_shadows = false;
+                    let mut has_non_fn = false;
+                    sites.for_each_delegate(|d| {
+                        if !d.is_function(ast) {
+                            has_non_fn = true;
+                        } else if NodeUtil::is_function_declaration(ast, d)
+                            && let Some(dn) = d.get_first_child(ast)
+                            && dn.is_name(ast)
+                            && vars.contains_key(dn.get_string_ref(ast))
+                        {
+                            delegate_shadows = true;
+                        }
+                    });
+                    if !delegate_shadows {
+                        if has_non_fn {
+                            for vs in vars.values_mut() {
+                                vs.unknown_writes = true;
+                            }
+                        } else {
+                            sites.for_each_delegate(|d| fn_queue.push(d));
+                        }
+                        continue;
+                    }
+                }
+            }
+            if ifn_name.is_name(ast)
+                && !ifn_name.get_string_ref(ast).is_empty()
+                && !NodeUtil::is_function_declaration(ast, ifn)
+                && let Some(idx) = vars.get_index_of(ifn_name.get_string_ref(ast))
+            {
+                shadowed[idx] = true;
+            }
+            let mut ip = ifn_params.get_first_child(ast);
+            while let Some(param) = ip {
+                inner_pat.clear();
+                inner_exprs.clear();
+                if !extract_pattern_names(ast, param, &mut inner_pat, &mut inner_exprs) {
+                    unsafe_inner = true;
+                    break;
+                }
+                for &pn in &inner_pat {
+                    if let Some(idx) = vars.get_index_of(pn.get_string_ref(ast)) {
+                        shadowed[idx] = true;
+                    }
+                }
+                inner_stack.extend_from_slice(&inner_exprs);
+                ip = param.get_next(ast);
+            }
+            if !unsafe_inner {
+                if ifn_body.is_block(ast) {
+                    let mut ic = ifn_body.get_first_child(ast);
+                    while let Some(ch) = ic {
+                        inner_stack.push(ch);
+                        ic = ch.get_next(ast);
+                    }
+                } else {
+                    inner_stack.push(ifn_body);
+                }
+            }
+            let mut deeper_fns: Vec<NodeId> = Vec::new();
+            while !unsafe_inner && let Some(n) = inner_stack.pop() {
+                inner_nodes_visited += 1;
+                if inner_nodes_visited > MAX_INNER_NODES {
+                    unsafe_inner = true;
+                    break;
+                }
+                match n.get_token(ast) {
+                    Token::WITH | Token::CLASS | Token::IMPORT_STAR => {
+                        unsafe_inner = true;
+                        break;
+                    }
+                    Token::FUNCTION => {
+                        if NodeUtil::is_function_declaration(ast, n)
+                            && let Some(fn_nm) = n.get_first_child(ast)
+                            && fn_nm.is_name(ast)
+                            && let Some(idx) = vars.get_index_of(fn_nm.get_string_ref(ast))
+                        {
+                            shadowed[idx] = true;
+                            vars[idx].unknown_writes = true;
+                        }
+                        deeper_fns.push(n);
+                        continue;
+                    }
+                    Token::CATCH => {
+                        if let Some(cp) = n.get_first_child(ast) {
+                            if !cp.is_empty(ast) {
+                                inner_pat.clear();
+                                inner_exprs.clear();
+                                if !extract_pattern_names(ast, cp, &mut inner_pat, &mut inner_exprs)
+                                {
+                                    unsafe_inner = true;
+                                    break;
+                                }
+                                for &cn in &inner_pat {
+                                    if let Some(idx) = vars.get_index_of(cn.get_string_ref(ast)) {
+                                        shadowed[idx] = true;
+                                        vars[idx].unknown_writes = true;
+                                    }
+                                }
+                                inner_stack.extend_from_slice(&inner_exprs);
+                            }
+                            if let Some(cb) = cp.get_next(ast) {
+                                inner_stack.push(cb);
+                            }
+                        }
+                        continue;
+                    }
+                    Token::VAR | Token::LET | Token::CONST => {
+                        let is_var = n.is_var(ast);
+                        let mut d = n.get_first_child(ast);
+                        while let Some(dc) = d {
+                            if dc.is_name(ast) {
+                                if let Some(idx) = vars.get_index_of(dc.get_string_ref(ast)) {
+                                    shadowed[idx] = true;
+                                    if !is_var {
+                                        vars[idx].unknown_writes = true;
+                                    }
+                                }
+                                if let Some(init) = dc.get_first_child(ast) {
+                                    inner_stack.push(init);
+                                }
+                            } else {
+                                inner_pat.clear();
+                                inner_exprs.clear();
+                                if !extract_pattern_names(ast, dc, &mut inner_pat, &mut inner_exprs)
+                                {
+                                    unsafe_inner = true;
+                                    break;
+                                }
+                                for &pn in &inner_pat {
+                                    if let Some(idx) = vars.get_index_of(pn.get_string_ref(ast)) {
+                                        shadowed[idx] = true;
+                                        if !is_var {
+                                            vars[idx].unknown_writes = true;
+                                        }
+                                    }
+                                }
+                                inner_stack.extend_from_slice(&inner_exprs);
+                            }
+                            d = dc.get_next(ast);
+                        }
+                        continue;
+                    }
+                    Token::NAME => {
+                        let s = n.get_string_ref(ast);
+                        if *s == "eval" || CandidateNames::generated(s) {
+                            unsafe_inner = true;
+                            break;
+                        }
+                        if vars.contains_key(s) {
+                            inner_names.push(n);
+                        }
+                    }
+                    _ => {}
+                }
+                let mut ch = n.get_first_child(ast);
+                while let Some(child) = ch {
+                    inner_stack.push(child);
+                    ch = child.get_next(ast);
+                }
+            }
+            if unsafe_inner {
+                for vs in vars.values_mut() {
+                    vs.unknown_writes = true;
+                }
+                continue;
+            }
+            // If `ifn` does not shadow ALL non-disqualified vars, queue deeper nested functions
+            // (and if `ifn` shadowed some var `k` via `let`/`const`, `vars[k].unknown_writes` is
+            // already marked true; if shadowed via `var`/param, deeper nested functions inside
+            // `ifn` see `ifn`'s `var`, NOT `fn_node`'s!).
+            let any_shadowed_non_disq = shadowed
+                .iter()
+                .enumerate()
+                .any(|(idx, &sh)| sh && !vars[idx].disqualified);
+            if !deeper_fns.is_empty() {
+                if any_shadowed_non_disq {
+                    // Conservatively mark vars that are NOT shadowed in `ifn` as `unknown_writes`
+                    // if we skip `deeper_fns`, OR only skip if ALL non-disq are shadowed.
+                    if vars
+                        .values()
+                        .enumerate()
+                        .all(|(idx, vs)| vs.disqualified || shadowed[idx])
+                    {
+                        // Every remaining candidate var is shadowed by `ifn` itself; deeper fns
+                        // cannot refer to `fn_node`'s candidate vars.
+                    } else {
+                        for (idx, vs) in vars.values_mut().enumerate() {
+                            if !vs.disqualified && !shadowed[idx] {
+                                vs.unknown_writes = true;
+                            }
+                        }
+                    }
+                } else {
+                    fn_queue.extend(deeper_fns);
+                }
+            }
+            for u in &inner_names {
+                let Some((idx, _, vs)) = vars.get_full_mut(u.get_string_ref(ast)) else {
+                    continue;
+                };
+                if shadowed[idx] || vs.disqualified {
+                    continue;
+                }
+                if let Some(bscope) = vs.decl_scope
+                    && !is_descendant_within(ast, ifn, bscope, fn_node)
+                {
+                    continue;
+                }
+                if !check_ref(vs, *u) {
+                    return false;
+                }
+            }
+        }
     }
 
     vars.into_values().all(|vs| {
         vs.disqualified
-            || (!has_inner_fn
+            || (!vs.unknown_writes
                 && vs
                     .read_props
                     .iter()
@@ -1824,7 +2560,7 @@ impl CompilerPass for InlineObjectLiterals {
                 .inline_object_literals_clean_cache
                 .has_completed_run = false;
         }
-        let candidates = CandidateNames::collect(compiler, externs, root, use_cache);
+        let candidates = CandidateNames::collect(compiler, externs, root, use_cache, false);
         if candidates
             .as_ref()
             .is_some_and(|names| names.assigned_objects.is_empty())
@@ -1860,7 +2596,8 @@ impl CompilerPass for InlineObjectLiterals {
                         .get(&f)
                         .copied()
                         .is_none_or(|stamp| {
-                            !SyntacticScopeCache::deep_function_stamp_is_current(compiler, f, stamp)
+                            !SyntacticScopeCache::deep_function_stamp(compiler, f)
+                                .structural_eq(stamp)
                         })
                 })
                 .collect(),
@@ -1887,17 +2624,22 @@ impl CompilerPass for InlineObjectLiterals {
                 full_order_free = true;
             } else {
                 // Targeted dry run over ONLY the uncached-clean hoisted global functions.
-                let mut targeted_stmts = LookupSet::with_capacity(unclean_global_hoisted.len());
+                let mut targeted_stmts = IndexSet::with_capacity_and_hasher(
+                    unclean_global_hoisted.len(),
+                    Default::default(),
+                );
                 for &f in &unclean_global_hoisted {
                     targeted_stmts.insert(f);
                 }
-                let (orig_stmts, orig_script_level) = {
+                let (orig_stmts, orig_scripts, orig_script_level) = {
                     let names = candidates.as_mut().unwrap();
                     let orig_stmts =
                         std::mem::replace(&mut names.candidate_statements, targeted_stmts);
+                    let orig_scripts = std::mem::take(&mut names.candidate_scripts);
+                    names.rebuild_candidate_scripts(&compiler.ast);
                     let orig_script_level = names.has_script_level_object_lit;
                     names.has_script_level_object_lit = false;
-                    (orig_stmts, orig_script_level)
+                    (orig_stmts, orig_scripts, orig_script_level)
                 };
                 let behavior = self.behavior(candidates, use_cache, true, true, false);
                 let mut scope_creator = SyntacticScopeCreator::new();
@@ -1913,18 +2655,24 @@ impl CompilerPass for InlineObjectLiterals {
 
                 if let Some(names) = candidates.as_mut() {
                     names.candidate_statements = orig_stmts;
+                    names.candidate_scripts = orig_scripts;
                     names.has_script_level_object_lit = orig_script_level;
                     // Every `f` in `unclean_global_hoisted` that did not split is now proven clean
                     // (and cached in `clean_fns`); drop it from `candidate_statements` and
                     // `candidate_fns` so `full` skips it immediately.
                     let mut splitting_hoisted: Vec<NodeId> = Vec::new();
+                    let mut removed_any = false;
                     for &f in &unclean_global_hoisted {
                         if behavior.split_fns.contains(&f) {
                             splitting_hoisted.push(f);
                         } else {
-                            names.candidate_statements.remove(&f);
+                            names.candidate_statements.swap_remove(&f);
                             names.candidate_fns.remove(&f);
+                            removed_any = true;
                         }
+                    }
+                    if removed_any {
+                        names.rebuild_candidate_scripts(&compiler.ast);
                     }
                     if !behavior.found_split {
                         if names.candidate_statements.is_empty()
@@ -1947,8 +2695,9 @@ impl CompilerPass for InlineObjectLiterals {
                             // splits: if none does, we narrow `full` to only that single hoisted
                             // function with `order_free_global_functions()`!
                             let sole_hoisted = splitting_hoisted[0];
-                            names.candidate_statements.remove(&sole_hoisted);
+                            names.candidate_statements.swap_remove(&sole_hoisted);
                             names.candidate_fns.remove(&sole_hoisted);
+                            names.rebuild_candidate_scripts(&compiler.ast);
                             let other_behavior =
                                 self.behavior(candidates, use_cache, true, true, true);
                             let mut other_scope_creator = SyntacticScopeCreator::new();
@@ -1975,6 +2724,7 @@ impl CompilerPass for InlineObjectLiterals {
                                 } else {
                                     names.candidate_statements.insert(sole_hoisted);
                                 }
+                                names.rebuild_candidate_scripts(&compiler.ast);
                             }
                         }
                     } else if *DEFER_HOISTED == DeferMode::On
@@ -2033,6 +2783,12 @@ impl CompilerPass for InlineObjectLiterals {
             compiler.start_scope_handout_round();
         }
 
+        if !full_order_free
+            && narrowed_global_hoisted.is_none()
+            && let Some(names) = candidates.as_mut()
+        {
+            names.ensure_global_hoisted_names(compiler, externs, root);
+        }
         let behavior = self.behavior(candidates, use_cache, false, full_order_free, false);
         let mut scope_creator = SyntacticScopeCreator::new();
         let mut callback = ReferenceCollector::new(compiler, behavior, &mut scope_creator);
@@ -2246,6 +3002,10 @@ struct InliningBehavior {
 }
 
 impl Behavior for InliningBehavior {
+    fn allows_pass_over(&self) -> bool {
+        *NESTED_CLEAN_MODE != NestedCleanMode::Verify
+    }
+
     fn can_reuse_function_reference_sites(&self) -> bool {
         true
     }
@@ -2283,6 +3043,95 @@ impl Behavior for InliningBehavior {
         false
     }
 
+    fn can_skip_entire_function_subtree_with_compiler(
+        &self,
+        compiler: &mut AbstractCompiler,
+        fn_node: NodeId,
+    ) -> bool {
+        if self.can_skip_entire_function_subtree(fn_node) {
+            return true;
+        }
+        if !self.use_cache
+            || *SCOPED_SKIP_MODE == ScopedSkipMode::Off
+            || *CLASS_MEMBERS_MODE == ClassMembersMode::Verify
+            || *STATEMENTS_MODE == StatementsMode::Verify
+            || *DEFER_HOISTED == DeferMode::Verify
+            || *NESTED_CLEAN_MODE == NestedCleanMode::Verify
+            || !self
+                .candidates
+                .as_ref()
+                .is_some_and(|names| !names.candidate_fns.contains(&fn_node))
+        {
+            return false;
+        }
+        SyntacticScopeCache::drain_changes(compiler);
+        let ast = &compiler.ast;
+        let is_fn_decl = NodeUtil::is_function_declaration(ast, fn_node);
+        if is_fn_decl && let Some(fn_name) = fn_node.get_first_child(ast).filter(|n| n.is_name(ast))
+        {
+            let s = fn_name.get_string_ref(ast);
+            if self.active_var_counts.contains_key(s)
+                || (s.as_units().first() == Some(&(b'J' as u16)) && CandidateNames::generated(s))
+            {
+                return false;
+            }
+        }
+        if let Some((first_names, absent_names)) = compiler
+            .inline_vars_clean_cache
+            .clean_subtrees
+            .free_names_if_structurally_current(ast, &compiler.syntactic_scope_cache, fn_node)
+        {
+            return !first_names.iter().any(|&n| self.needs_name(ast, n))
+                && !absent_names.iter().any(|&n| self.needs_name(ast, n));
+        }
+        // Rust-only (performance divergence): fallback to cached leaf `FunctionBodySites` when
+        // `clean_subtrees` missed (e.g. non-clean leaf functions or `SIMPLE` builds), avoiding
+        // entering `NodeTraversal` and `SyntacticScopeCreator` for non-candidate leaf functions.
+        if let Some(fn_name) = fn_node.get_first_child(ast)
+            && let Some(args) = fn_name.get_next(ast)
+            && let Some(body) = args.get_next(ast)
+            && body.is_block(ast)
+        {
+            if !is_fn_decl
+                && fn_name.is_name(ast)
+                && !fn_name.get_string_ref(ast).is_empty()
+                && self.needs_name(ast, fn_name)
+            {
+                return false;
+            }
+            let mut p = args.get_first_child(ast);
+            while let Some(param) = p {
+                if !param.is_name(ast) || self.needs_name(ast, param) {
+                    return false;
+                }
+                p = param.get_next(ast);
+            }
+            if !body.has_children(ast) {
+                return true;
+            }
+            let stamp = compiler.syntactic_scope_cache.recorded_subtree_stamp(body);
+            if let Some(first_names) = compiler
+                .function_reference_sites
+                .cached_leaf_first_names(body, stamp)
+            {
+                return !first_names.iter().any(|&n| self.needs_name(ast, n));
+            }
+        }
+        false
+    }
+
+    fn can_skip_script(&self, _compiler: &mut AbstractCompiler, script: NodeId) -> bool {
+        if self.early_stop_on_split && self.found_split {
+            return true;
+        }
+        if *STATEMENTS_MODE != StatementsMode::On || self.is_verifying_skip() {
+            return false;
+        }
+        self.candidates.as_ref().is_some_and(|names| {
+            !names.has_non_script_objlit && !names.candidate_scripts.contains(&script)
+        })
+    }
+
     fn can_skip_function_with_no_needed_names(&self, _ast: &Ast, fn_node: NodeId) -> bool {
         if self.early_stop_on_split && self.found_split {
             return true;
@@ -2317,7 +3166,8 @@ impl Behavior for InliningBehavior {
         else {
             return false;
         };
-        let current = SyntacticScopeCache::deep_function_stamp_is_current(compiler, fn_node, stamp);
+        let current =
+            SyntacticScopeCache::deep_function_stamp(compiler, fn_node).structural_eq(stamp);
         if !current {
             compiler
                 .inline_object_literals_clean_cache
@@ -3024,7 +3874,7 @@ impl InliningBehavior {
         let refs = &reference_info.references;
         let ast = compiler;
         let mut ret = false;
-        let mut valid_properties: LookupSet<JsString> = LookupSet::default();
+        let mut valid_properties: LookupSet<&JsString> = LookupSet::default();
         let mut is_well_defined = Tri::UNKNOWN;
         for r in refs {
             let name = r.get_node();
@@ -3067,8 +3917,8 @@ impl InliningBehavior {
                 // We short-circuit this problem by bailing out if we see a reference
                 // to a property that isn't defined on the object literal. This
                 // isn't a perfect algorithm, but it should catch most cases.
-                let prop_name = parent.get_string(ast);
-                if !valid_properties.contains(&prop_name) {
+                let prop_name = parent.get_string_ref(ast);
+                if !valid_properties.contains(prop_name) {
                     if NodeUtil::is_name_decl_or_simple_assign_lhs(ast, parent, grandparent) {
                         valid_properties.insert(prop_name);
                     } else {
@@ -3129,7 +3979,7 @@ impl InliningBehavior {
                     _ => panic!("Unexpected child of OBJECTLIT: {}", c.to_string_tree(ast)),
                 }
 
-                valid_properties.insert(c.get_string(ast));
+                valid_properties.insert(c.get_string_ref(ast));
 
                 let child_val = c.get_first_child(ast);
                 // Check if childVal is the parent of any of the passed in
@@ -3486,8 +4336,9 @@ mod candidate_tests {
         let detached_value = ast.new_node_with_child(Token::OBJECTLIT, detached_name);
         detached_name.add_child_to_back(ast, detached_value);
 
-        let collect =
-            |c: &mut AbstractCompiler| CandidateNames::collect(c, externs, root, false).unwrap();
+        let collect = |c: &mut AbstractCompiler| {
+            CandidateNames::collect(c, externs, root, false, true).unwrap()
+        };
         assert!(collect(&mut compiler).assigned_objects.is_empty());
         compiler
             .ast

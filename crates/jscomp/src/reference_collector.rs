@@ -61,6 +61,11 @@ pub(crate) fn clean_subtrees_enabled() -> bool {
     *clean_subtree::MODE != clean_subtree::Mode::Off
 }
 
+/// Rust-only: whether `CLOSURE_RS_CLEAN_SUBTREES=verify` is active.
+pub(crate) fn clean_subtrees_verifying() -> bool {
+    *clean_subtree::MODE == clean_subtree::Mode::Verify
+}
+
 // Diagnostic comparison with the full ReferenceCollector walk, like CLOSURE_RS_SCOPE_CACHE.
 static REUSE_REFERENCE_SITES: LazyLock<bool> =
     LazyLock::new(|| std::env::var("CLOSURE_RS_REFERENCE_SITES").as_deref() != Ok("off"));
@@ -173,6 +178,10 @@ pub struct CollectorCallback<'a, B: Behavior> {
     /// Scratch list of resolved `(slot, var, accepted, may_jump)` entries for leaf-function fast
     /// paths.
     free_vars_scratch: Vec<(u32, VarId, bool, bool)>,
+    /// Rust-only (performance divergence): separate per-slot binding buffer for
+    /// `emit_precomputed_vrc_or_infer_free_refs` so delegated VRC/InferConsts fast-skips inside
+    /// `replay_scoped_body_sites` never clobber `self.body_bindings`.
+    vrc_free_bindings: Vec<BodyBinding>,
     /// Scratch buffers for `InferConsts`'s zero-allocation leaf-function fast path.
     infer_locals: Vec<InferConstLocal>,
     infer_slot_to_local: Vec<u32>,
@@ -243,6 +252,14 @@ pub struct CollectorCallback<'a, B: Behavior> {
     skip_clean_subtree_once: Option<NodeId>,
     /// Rust-only (performance divergence): worker-precomputed `leaf_screen` outcomes for this run.
     prescreened: LookupMap<NodeId, Option<tree_screen::Screened>>,
+    /// Rust-only (performance divergence): true when `PrecomputePlan::LeafScreen` validated and
+    /// evicted all changed entries in `CleanSubtreeCache` since `last_screen_mark`, allowing
+    /// O(1) `lookup_validated` when `scope_exits_change_only_their_scopes()` holds.
+    clean_cache_validated: bool,
+    /// Rust-only (performance divergence): dense per-`VarId` saturation cache for
+    /// `InlineVariables` (`0 = unknown`, `1 = read-saturated unconditionally`, `2 = fully
+    /// saturated: skip both reads and lvalues`), avoiding repeated `ReferenceCollection` walks.
+    var_sat: Vec<u8>,
     /// Rust-only (performance divergence): worker-precomputed `InferConsts` leaf outcomes.
     precomputed_infer_leaves: LookupMap<NodeId, PrecomputedInferConstLeaf>,
     /// Rust-only (performance divergence): true when `PrecomputePlan::InferConstsLeaf` already
@@ -272,6 +289,7 @@ enum KeptEmit {
     AllExactBlock,
     AllFlatBlock,
     LvaluesOnlyFlatBlock,
+    FirstReadAndLvaluesFlatBlock,
 }
 
 /// Rust-only (performance divergence): one scope frame inside `replay_scoped_body_sites`.
@@ -297,7 +315,160 @@ struct BodyBinding {
     may_jump: bool,
 }
 
-const KEPT_VAR_META_SLOTS: usize = 512;
+const KEPT_VAR_META_SLOTS: usize = 4096;
+
+const VAR_SAT_READ_ALWAYS: u8 = 1;
+const VAR_SAT_FULL: u8 = 2;
+
+/// Rust-only (performance divergence): tokens that `CollectorCallback::passes_over` may skip when
+/// their parent is in `PASS_OVER_PARENT_OK`, the behavior opts into `allows_pass_over`, and no
+/// verify region or extern scan is active. Every `true` entry has `traversal_token_class == 0`, is
+/// neither `NAME`/`IMPORT_STAR` nor `CASE`, and is never pushed onto `block_stack`.
+const PASS_OVER_TOKEN: [bool; 256] = {
+    let mut t = [false; 256];
+    let tokens = [
+        Token::EXPR_RESULT,
+        Token::VAR,
+        Token::LET,
+        Token::CONST,
+        Token::RETURN,
+        Token::THROW,
+        Token::BREAK,
+        Token::CONTINUE,
+        Token::EMPTY,
+        Token::DEBUGGER,
+        Token::PARAM_LIST,
+        Token::CALL,
+        Token::NEW,
+        Token::GETPROP,
+        Token::GETELEM,
+        Token::OBJECTLIT,
+        Token::ARRAYLIT,
+        Token::STRING_KEY,
+        Token::COMPUTED_PROP,
+        Token::MEMBER_FUNCTION_DEF,
+        Token::GETTER_DEF,
+        Token::SETTER_DEF,
+        Token::OBJECT_SPREAD,
+        Token::ITER_SPREAD,
+        Token::ITER_REST,
+        Token::OBJECT_REST,
+        Token::ARRAY_PATTERN,
+        Token::OBJECT_PATTERN,
+        Token::STRINGLIT,
+        Token::NUMBER,
+        Token::BIGINT,
+        Token::TRUE,
+        Token::FALSE,
+        Token::NULL,
+        Token::THIS,
+        Token::SUPER,
+        Token::REGEXP,
+        Token::TEMPLATELIT,
+        Token::TEMPLATELIT_STRING,
+        Token::TEMPLATELIT_SUB,
+        Token::TAGGED_TEMPLATELIT,
+        Token::COMMA,
+        Token::ADD,
+        Token::SUB,
+        Token::MUL,
+        Token::DIV,
+        Token::MOD,
+        Token::EXPONENT,
+        Token::BITOR,
+        Token::BITXOR,
+        Token::BITAND,
+        Token::LSH,
+        Token::RSH,
+        Token::URSH,
+        Token::EQ,
+        Token::NE,
+        Token::SHEQ,
+        Token::SHNE,
+        Token::LT,
+        Token::LE,
+        Token::GT,
+        Token::GE,
+        Token::INSTANCEOF,
+        Token::IN,
+        Token::TYPEOF,
+        Token::VOID,
+        Token::DELPROP,
+        Token::POS,
+        Token::NEG,
+        Token::NOT,
+        Token::BITNOT,
+        Token::INC,
+        Token::DEC,
+        Token::AWAIT,
+        Token::YIELD,
+        Token::ASSIGN_BITOR,
+        Token::ASSIGN_BITXOR,
+        Token::ASSIGN_BITAND,
+        Token::ASSIGN_LSH,
+        Token::ASSIGN_RSH,
+        Token::ASSIGN_URSH,
+        Token::ASSIGN_ADD,
+        Token::ASSIGN_SUB,
+        Token::ASSIGN_MUL,
+        Token::ASSIGN_DIV,
+        Token::ASSIGN_MOD,
+        Token::ASSIGN_EXPONENT,
+        Token::SWITCH,
+        Token::DEFAULT_CASE,
+        Token::EXPORT,
+        Token::IMPORT,
+        Token::IMPORT_SPECS,
+        Token::IMPORT_SPEC,
+        Token::EXPORT_SPECS,
+        Token::EXPORT_SPEC,
+    ];
+    let mut i = 0;
+    while i < tokens.len() {
+        t[tokens[i] as usize] = true;
+        i += 1;
+    }
+    t
+};
+
+/// Rust-only (performance divergence): parent tokens whose direct children are never block
+/// boundaries (`BasicBlock::parent_boundary_mode == 0`) and never top-level script/root children.
+const PASS_OVER_PARENT_OK: [bool; 256] = {
+    let mut t = [true; 256];
+    let blocked = [
+        Token::ROOT,
+        Token::SCRIPT,
+        Token::DO,
+        Token::WHILE,
+        Token::FOR,
+        Token::FOR_IN,
+        Token::FOR_OF,
+        Token::FOR_AWAIT_OF,
+        Token::TRY,
+        Token::WITH,
+        Token::CLASS,
+        Token::IF,
+        Token::LABEL,
+        Token::CASE,
+        Token::AND,
+        Token::OR,
+        Token::COALESCE,
+        Token::ASSIGN_AND,
+        Token::ASSIGN_OR,
+        Token::ASSIGN_COALESCE,
+        Token::HOOK,
+        Token::OPTCHAIN_GETPROP,
+        Token::OPTCHAIN_GETELEM,
+        Token::OPTCHAIN_CALL,
+        Token::DEFAULT_VALUE,
+    ];
+    let mut i = 0;
+    while i < blocked.len() {
+        t[blocked[i] as usize] = false;
+        i += 1;
+    }
+    t
+};
 
 /// Rust-only (performance divergence): compact 16-byte direct-mapped per-`VarId` metadata cache
 /// entry for `try_skip_clean_subtree`.
@@ -466,6 +637,7 @@ impl<'a, B: Behavior> ReferenceCollector<'a, B> {
                 scoped_replay_scopes: Vec::new(),
                 replay_block_stack: Vec::new(),
                 free_vars_scratch: Vec::new(),
+                vrc_free_bindings: Vec::new(),
                 infer_locals: Vec::new(),
                 infer_slot_to_local: Vec::new(),
                 infer_block_stack: Vec::new(),
@@ -493,6 +665,8 @@ impl<'a, B: Behavior> ReferenceCollector<'a, B> {
                 kept_var_meta: Vec::new(),
                 skip_clean_subtree_once: None,
                 prescreened: LookupMap::default(),
+                clean_cache_validated: false,
+                var_sat: Vec::new(),
                 precomputed_infer_leaves: LookupMap::default(),
                 infer_leaves_precomputed: false,
                 precomputed_vrc_leaves: LookupMap::default(),
@@ -538,6 +712,8 @@ impl<'a, B: Behavior> ReferenceCollector<'a, B> {
         };
         let out = function_body::FunctionReferenceCache::precompute_parallel(compiler, root, plan);
         cb.prescreened = out.screened;
+        cb.clean_cache_validated =
+            out.clean_cache_validated && cb.behavior.scope_exits_change_only_their_scopes();
         cb.precomputed_infer_leaves = out.infer_leaves;
         cb.infer_leaves_precomputed = out.infer_leaves_precomputed;
         cb.precomputed_vrc_leaves = out.vrc_leaves;
@@ -682,6 +858,17 @@ impl<B: Behavior> CompilerPass for ReferenceCollector<'_, B> {
         } = self;
 
         if callback.may_skip_externs && compiler.get_externs_root() == Some(externs) {
+            // Rust-only (performance divergence): when `order_free_global_functions` is active,
+            // global variables and extern variables are ignored and hoisted global jumps are
+            // disabled, so externs can never affect local reference collection and can be skipped
+            // unconditionally even if a custom extern script fails `refers_only_to_externs`.
+            if callback.order_free_global_functions && *EXTERN_STUBS != ExternStubs::Verify {
+                callback.skipped_externs = Some(externs);
+                create_traversal_builder(compiler, callback, &mut **scope_creator)
+                    .traverse_roots_skipping_externs(externs, root);
+                callback.skipped_externs = None;
+                return;
+            }
             // Rust-only (performance divergence): see `skip_externs_when_unread`.
             let version = ExternsReferenceSummary::externs_version(compiler, externs);
             let cached = compiler
@@ -1114,16 +1301,12 @@ impl<B: Behavior> CollectorCallback<'_, B> {
     /// this body, and the whole body is collected normally, before adding any reference or
     /// changing the block stack (also with `CLOSURE_RS_REPLAY_JUMPS=off`).
     fn collect_body_from_sites(&mut self, t: &mut NodeTraversal<'_>, body: NodeId) -> bool {
-        let body = if *DELEGATING_SITES {
-            match FunctionReferenceCache::sites_or_delegating(t.get_compiler(), body) {
-                Some(sites) => sites,
-                None => return false,
-            }
+        let Some(body) = (if *DELEGATING_SITES {
+            FunctionReferenceCache::sites_or_delegating(t.get_compiler(), body)
         } else {
-            match FunctionReferenceCache::sites(t.get_compiler(), body) {
-                Some(sites) => sites,
-                None => return false,
-            }
+            FunctionReferenceCache::sites(t.get_compiler(), body)
+        }) else {
+            return false;
         };
         if body.first_names.is_empty() && !body.has_delegates {
             return true;
@@ -1208,18 +1391,41 @@ impl<B: Behavior> CollectorCallback<'_, B> {
                 if can_read_skip
                     && v.get_scope(t.get_compiler()).get_depth(t.get_compiler()) < body_scope_depth
                 {
-                    let base = self.block_stack.back().expect("getLast");
-                    if let Some((idx, _, refs)) = self.reference_map.get_full(&v)
-                        && Self::is_read_saturated_for_inline_vars(t, refs, base)
+                    let cached_sat = self.var_sat.get(v.index()).copied().unwrap_or(0);
+                    if fast_inline && cached_sat == VAR_SAT_FULL {
+                        continue;
+                    }
+                    if fast_inline
+                        && cached_sat == VAR_SAT_READ_ALWAYS
+                        && let Some((idx, _, _)) = self.reference_map.get_full(&v)
                     {
                         binding.index = Some(idx);
-                        if fast_inline {
-                            binding.lvalues_only = true;
-                        } else {
-                            self.behavior.note_verify_read_saturated(v);
-                        }
+                        binding.lvalues_only = true;
                         has_references = true;
                         continue;
+                    }
+                    let base = self.block_stack.back().expect("getLast");
+                    if let Some((idx, _, refs)) = self.reference_map.get_full(&v) {
+                        let sat =
+                            Self::classify_inline_vars_saturation(t.get_compiler(), v, refs, base);
+                        if sat != 0 {
+                            if fast_inline {
+                                if sat == VAR_SAT_FULL {
+                                    Self::set_var_sat(&mut self.var_sat, v, VAR_SAT_FULL);
+                                    continue;
+                                }
+                                if sat == VAR_SAT_READ_ALWAYS {
+                                    Self::set_var_sat(&mut self.var_sat, v, VAR_SAT_READ_ALWAYS);
+                                }
+                                binding.index = Some(idx);
+                                binding.lvalues_only = true;
+                            } else {
+                                binding.index = Some(idx);
+                                self.behavior.note_verify_read_saturated(v);
+                            }
+                            has_references = true;
+                            continue;
+                        }
                     }
                 }
                 let entry = self.reference_map.entry(v);
@@ -1351,17 +1557,50 @@ impl<B: Behavior> CollectorCallback<'_, B> {
                                 && v.get_scope(t.get_compiler()).get_depth(t.get_compiler())
                                     < body_scope_depth
                             {
-                                let base = self.block_stack.back().expect("getLast");
-                                if let Some((idx, _, refs)) = self.reference_map.get_full(&v)
-                                    && Self::is_read_saturated_for_inline_vars(t, refs, base)
-                                {
-                                    b.index = Some(idx);
-                                    if fast_inline {
-                                        b.lvalues_only = true;
-                                    } else {
-                                        self.behavior.note_verify_read_saturated(v);
-                                    }
+                                let cached_sat = self.var_sat.get(v.index()).copied().unwrap_or(0);
+                                if fast_inline && cached_sat == VAR_SAT_FULL {
                                     sat_handled = true;
+                                } else if fast_inline && cached_sat == VAR_SAT_READ_ALWAYS {
+                                    if let Some((idx, _, _)) = self.reference_map.get_full(&v) {
+                                        b.index = Some(idx);
+                                        b.lvalues_only = true;
+                                        sat_handled = true;
+                                    }
+                                } else {
+                                    let base = self.block_stack.back().expect("getLast");
+                                    if let Some((idx, _, refs)) = self.reference_map.get_full(&v) {
+                                        let sat = Self::classify_inline_vars_saturation(
+                                            t.get_compiler(),
+                                            v,
+                                            refs,
+                                            base,
+                                        );
+                                        if sat != 0 {
+                                            if fast_inline {
+                                                if sat == VAR_SAT_FULL {
+                                                    Self::set_var_sat(
+                                                        &mut self.var_sat,
+                                                        v,
+                                                        VAR_SAT_FULL,
+                                                    );
+                                                } else {
+                                                    if sat == VAR_SAT_READ_ALWAYS {
+                                                        Self::set_var_sat(
+                                                            &mut self.var_sat,
+                                                            v,
+                                                            VAR_SAT_READ_ALWAYS,
+                                                        );
+                                                    }
+                                                    b.index = Some(idx);
+                                                    b.lvalues_only = true;
+                                                }
+                                            } else {
+                                                b.index = Some(idx);
+                                                self.behavior.note_verify_read_saturated(v);
+                                            }
+                                            sat_handled = true;
+                                        }
+                                    }
                                 }
                             }
                             if !sat_handled {
@@ -1382,13 +1621,13 @@ impl<B: Behavior> CollectorCallback<'_, B> {
                             &self.block_stack,
                             &mut self.replay_block_stack,
                         );
+                        let ref_scope =
+                            Self::resolve_scoped_replay_scope(t, &mut self.scoped_replay_scopes);
                         if b.needs_note
                             && let Some(var) = b.var
                         {
                             self.note_reference(t.get_compiler(), var, name, &block);
                         }
-                        let ref_scope =
-                            Self::resolve_scoped_replay_scope(t, &mut self.scoped_replay_scopes);
                         let references = Rc::make_mut(&mut self.reference_map[b.index.unwrap()]);
                         references.add(Reference::in_scope(name, t, block, ref_scope));
                         if observe {
@@ -1516,7 +1755,10 @@ impl<B: Behavior> CollectorCallback<'_, B> {
                             && self.behavior.vrc_leaf_fast_path().is_none()
                             && !self.behavior.is_verifying_skip()
                         {
-                            if self.behavior.can_skip_entire_function_subtree(n) {
+                            if self
+                                .behavior
+                                .can_skip_entire_function_subtree_with_compiler(t.get_compiler(), n)
+                            {
                                 if is_hoisted_decl && self.collected_hoisted_functions.insert(n) {
                                     self.behavior.on_hoisted_function_collected(n);
                                 }
@@ -1524,12 +1766,57 @@ impl<B: Behavior> CollectorCallback<'_, B> {
                                 continue;
                             }
                             if !is_hoisted_decl
-                                && self.replay_block_stack.is_empty()
                                 && self.behavior.can_skip_function_with_no_needed_names(t, n)
                                 && self.try_skip_function_with_no_needed_names(t, n, parent_node)
                             {
                                 self.note_unrecorded_skip();
                                 continue;
+                            }
+                        } else if self.subtree_cache.is_none()
+                            && !self.behavior.use_inline_vars_clean_cache()
+                            && (*VRC_PARALLEL_LEAF_MODE == ParallelAnalysisMode::On
+                                || self.behavior.infer_consts_force_precompute_small())
+                            && (self.behavior.vrc_leaf_fast_path().is_some()
+                                || self.behavior.infer_consts_leaf_fast_path())
+                        {
+                            let is_vrc = self.behavior.vrc_leaf_fast_path().is_some();
+                            let has_leaf = if is_vrc {
+                                self.precomputed_vrc_leaves.contains_key(&n)
+                            } else {
+                                self.precomputed_infer_leaves.contains_key(&n)
+                            };
+                            if has_leaf {
+                                let depth = self.block_stack.len();
+                                if !self.replay_block_stack.is_empty() {
+                                    Self::materialize_replay_block(
+                                        t,
+                                        &self.block_stack,
+                                        &mut self.replay_block_stack,
+                                    );
+                                    for (_, block) in &self.replay_block_stack {
+                                        self.block_stack
+                                            .push_back(block.clone().expect("materialized block"));
+                                    }
+                                }
+                                let inserted_hoisted =
+                                    is_hoisted_decl && self.collected_hoisted_functions.insert(n);
+                                let skipped = if is_vrc {
+                                    self.try_vrc_leaf_function(t, n, parent_node)
+                                } else {
+                                    self.try_infer_consts_leaf_function(t, n, parent_node)
+                                };
+                                if skipped {
+                                    if inserted_hoisted {
+                                        self.behavior.on_hoisted_function_collected(n);
+                                    }
+                                    self.block_stack.truncate(depth);
+                                    self.note_unrecorded_skip();
+                                    continue;
+                                }
+                                if inserted_hoisted {
+                                    self.collected_hoisted_functions.swap_remove(&n);
+                                }
+                                materialized_for_delegate = Some(depth);
                             }
                         } else if !is_hoisted_decl
                             && let Some(cache) = self.subtree_cache
@@ -1954,24 +2241,25 @@ impl<B: Behavior> CollectorCallback<'_, B> {
         fn_node: NodeId,
         parent: Option<NodeId>,
     ) -> bool {
+        let enclosing_scope = t.get_scope();
+        self.try_vrc_leaf_function_in_scope(t, fn_node, parent, enclosing_scope)
+    }
+
+    fn try_vrc_leaf_function_in_scope(
+        &mut self,
+        t: &mut NodeTraversal<'_>,
+        fn_node: NodeId,
+        parent: Option<NodeId>,
+        enclosing_scope: ScopeId,
+    ) -> bool {
         let Some(leaf) = self.precomputed_vrc_leaves.remove(&fn_node) else {
             return false;
         };
         let Some(body) = fn_node.get_last_child(t) else {
             return false;
         };
-        let stamp_ok = match leaf.deep_stamp {
-            Some(deep) => {
-                SyntacticScopeCache::deep_function_stamp_is_current(t.get_compiler(), fn_node, deep)
-            }
-            None => SyntacticScopeCache::subtree_stamp(t.get_compiler(), body) == leaf.body_stamp,
-        };
-        if !stamp_ok {
-            return false;
-        }
         let fn_name = fn_node.get_first_child(t).unwrap();
         let is_fn_decl = parent.is_some() && NodeUtil::is_function_declaration(t, fn_node);
-        let enclosing_scope = t.get_scope();
         if is_fn_decl {
             t.position_at_node(fn_name);
             if self.collect_hoisted_functions_in_reference_order
@@ -2081,50 +2369,224 @@ impl<B: Behavior> CollectorCallback<'_, B> {
                 .is_some_and(|b0| b0.provably_executes_before(base))
     }
 
-    /// Rust-only (performance divergence): whether an outer variable whose references so far are
-    /// `refs` is unaffected by adding any non-lvalue read inside a skipped clean function at `base`
-    /// during `InlineVariables`.
+    /// Rust-only (performance divergence): whether `v` cannot be inlined or act as a constant
+    /// alias when its first reference (`refs[0]`) is NOT a declaration (e.g., forward-referenced
+    /// variable or jumped-to hoisted function).
     #[inline]
-    fn is_read_saturated_for_inline_vars(
-        ast: &Ast,
+    fn can_saturate_on_non_decl_first_ref(compiler: &AbstractCompiler, v: VarId) -> bool {
+        let Some(name_node) = v.get_name_node(compiler) else {
+            return false;
+        };
+        if !v.is_declared_or_inferred_const(compiler) {
+            return true;
+        }
+        let ast = &compiler.ast;
+        let Some(parent) = name_node.get_parent(ast) else {
+            return false;
+        };
+        if parent.is_function(ast) {
+            return true;
+        }
+        if NodeUtil::is_name_declaration(ast, Some(parent))
+            && let Some(val) = name_node.get_first_child(ast)
+        {
+            return Self::val_cannot_become_immutable_or_alias(ast, val);
+        }
+        false
+    }
+
+    /// Rust-only (performance divergence): whether `val`'s top-level token can never become an
+    /// immutable value (`NodeUtil::is_immutable_value`), `this`, or a `NAME` alias even if earlier
+    /// variables in the same scope are inlined into its children during `do_inlines_for_scope`
+    /// (unlike e.g. `TEMPLATELIT`, `NEG`, `NOT`, `VOID`, `CAST`, which can turn immutable after an
+    /// operand is inlined).
+    #[inline]
+    fn val_cannot_become_immutable_or_alias(ast: &Ast, val: NodeId) -> bool {
+        !matches!(
+            val.get_token(ast),
+            Token::STRINGLIT
+                | Token::NUMBER
+                | Token::BIGINT
+                | Token::NULL
+                | Token::TRUE
+                | Token::FALSE
+                | Token::CAST
+                | Token::NOT
+                | Token::VOID
+                | Token::NEG
+                | Token::NAME
+                | Token::TEMPLATELIT
+                | Token::THIS
+        )
+    }
+
+    /// Rust-only (performance divergence): whether basic block `b` dominates every possible
+    /// reference to variable `v` in `v`'s lexical/hoist scope (global root block, `v`'s exact
+    /// scope root block, or `v`'s closest hoist scope block).
+    #[inline]
+    fn bb_dominates_var_scope(compiler: &AbstractCompiler, v: VarId, b: &BasicBlock) -> bool {
+        if b.get_parent().is_none() {
+            return true;
+        }
+        let v_scope = v.get_scope(compiler);
+        let root = b.get_root();
+        if root == v_scope.get_root_node(compiler) {
+            return true;
+        }
+        v_scope
+            .get_closest_hoist_scope(compiler)
+            .is_some_and(|hs| root == hs.get_root_node(compiler))
+    }
+
+    /// Rust-only (performance divergence): classifies saturation of outer variable `v` at `base`
+    /// during `InlineVariables`:
+    /// - `VAR_SAT_FULL`: skip BOTH reads and writes (never inlined, never alias-waiting, never
+    ///   safe to inline aliases).
+    /// - `VAR_SAT_READ_ALWAYS`: skip all non-lvalue reads regardless of `base`.
+    /// - `3`: skip all non-lvalue reads at this `base` (requires `provably_executes_before(base)`).
+    /// - `0`: not saturated.
+    #[inline]
+    fn classify_inline_vars_saturation(
+        compiler: &AbstractCompiler,
+        v: VarId,
         refs: &ReferenceCollection,
         base: &BasicBlock,
-    ) -> bool {
-        let Some(r0) = refs.references.first() else {
-            return false;
+    ) -> u8 {
+        let ast = &compiler.ast;
+        if ast.has_seen_name(closure_rhino::node::WatchedName::Goog)
+            || ast.has_seen_name(closure_rhino::node::WatchedName::GoogDollarPrefix)
+        {
+            return 0;
+        }
+        // Never saturate implicit `arguments` (read by `vars_in_this_scope_may_be_modified_using_arguments`).
+        if v.get_name_node(compiler).is_none() {
+            return 0;
+        }
+        let list = &refs.references;
+        let Some(r0) = list.first() else {
+            return 0;
         };
         let n0 = r0.get_node();
         let Some(p0) = n0.get_parent(ast) else {
-            return false;
+            return 0;
         };
         if n0.is_name(ast) && (p0.is_param_list(ast) || p0.is_catch(ast)) {
-            return r0
+            if r0
                 .get_basic_block()
-                .is_some_and(|b0| b0.provably_executes_before(base));
+                .is_some_and(|b0| Self::bb_dominates_var_scope(compiler, v, b0))
+            {
+                return VAR_SAT_READ_ALWAYS;
+            }
+            if r0
+                .get_basic_block()
+                .is_some_and(|b0| b0.provably_executes_before(base))
+            {
+                return 3;
+            }
+            return 0;
         }
-        if refs.references.len() < 3 || !r0.is_initializing_declaration(ast) {
-            return false;
+        if !r0.is_declaration(ast) {
+            return if Self::can_saturate_on_non_decl_first_ref(compiler, v) {
+                VAR_SAT_READ_ALWAYS
+            } else {
+                0
+            };
         }
-        let Some(val) = r0.get_assigned_value(ast) else {
-            return false;
-        };
-        matches!(
-            val.get_token(ast),
-            Token::GETPROP
-                | Token::GETELEM
-                | Token::OPTCHAIN_GETPROP
-                | Token::OPTCHAIN_GETELEM
-                | Token::CALL
-                | Token::OPTCHAIN_CALL
-                | Token::NEW
-                | Token::OBJECTLIT
-                | Token::ARRAYLIT
-                | Token::FUNCTION
-                | Token::CLASS
-                | Token::REGEXP
-        ) && r0
-            .get_basic_block()
-            .is_some_and(|b0| b0.provably_executes_before(base))
+        if r0.is_initializing_declaration(ast) {
+            let Some(val) = r0.get_assigned_value(ast) else {
+                return 0;
+            };
+            if !Self::val_cannot_become_immutable_or_alias(ast, val) {
+                return 0;
+            }
+            if list.len() >= 2
+                && list[1..]
+                    .iter()
+                    .any(|r| r.is_lvalue(ast) || r.is_initializing_declaration(ast))
+            {
+                return VAR_SAT_FULL;
+            }
+            let r0_bb = r0.get_basic_block();
+            let many_or_diff_bb = list.len() >= 3
+                || (list.len() == 2
+                    && r0_bb
+                        .zip(list[1].get_basic_block())
+                        .is_some_and(|(b0, b1)| !Rc::ptr_eq(b0, b1)));
+            if many_or_diff_bb {
+                if r0_bb.is_some_and(|b0| Self::bb_dominates_var_scope(compiler, v, b0)) {
+                    return VAR_SAT_READ_ALWAYS;
+                }
+                if r0_bb.is_some_and(|b0| b0.provably_executes_before(base)) {
+                    return 3;
+                }
+            }
+            return 0;
+        }
+        // `r0` is a non-initializing declaration (e.g. `var x;`).
+        if list.len() >= 2 && (p0.is_var(ast) || p0.is_let(ast)) {
+            let r1 = &list[1];
+            if r1.is_simple_assignment_to_name(ast) && r0.get_input_id() == r1.get_input_id() {
+                let Some(val) = r1.get_assigned_value(ast) else {
+                    return 0;
+                };
+                if !Self::val_cannot_become_immutable_or_alias(ast, val) {
+                    return 0;
+                }
+                if list.len() >= 3
+                    && list[2..]
+                        .iter()
+                        .any(|r| r.is_lvalue(ast) || r.is_initializing_declaration(ast))
+                {
+                    return VAR_SAT_FULL;
+                }
+                let r0_bb = r0.get_basic_block();
+                let r1_bb = r1.get_basic_block();
+                let many_or_diff_bb = list.len() >= 4
+                    || (list.len() == 3
+                        && r0_bb.is_some_and(|b0| {
+                            r1_bb.is_some_and(|b1| !Rc::ptr_eq(b0, b1))
+                                || list[2]
+                                    .get_basic_block()
+                                    .is_some_and(|b2| !Rc::ptr_eq(b0, b2))
+                        }));
+                if many_or_diff_bb {
+                    if r1_bb.is_some_and(|b1| Self::bb_dominates_var_scope(compiler, v, b1)) {
+                        return VAR_SAT_READ_ALWAYS;
+                    }
+                    if r1_bb.is_some_and(|b1| b1.provably_executes_before(base)) {
+                        return 3;
+                    }
+                }
+                return 0;
+            }
+            if !v.is_declared_or_inferred_const(compiler)
+                && list[1..]
+                    .iter()
+                    .any(|r| r.is_lvalue(ast) || r.is_declaration(ast))
+            {
+                return VAR_SAT_FULL;
+            }
+        }
+        0
+    }
+
+    #[inline]
+    fn get_cached_var_sat(&self, var: VarId) -> u8 {
+        self.var_sat.get(var.index()).copied().unwrap_or(0)
+    }
+
+    #[inline]
+    fn set_var_sat(var_sat: &mut Vec<u8>, var: VarId, state: u8) {
+        let idx = var.index();
+        if var_sat.len() <= idx {
+            var_sat.resize(idx + 1, 0);
+        }
+        var_sat[idx] = state;
+    }
+
+    #[inline]
+    fn set_cached_var_sat(&mut self, var: VarId, state: u8) {
+        Self::set_var_sat(&mut self.var_sat, var, state);
     }
 
     /// Rust-only (performance divergence): emits free outer references from a precomputed
@@ -2220,14 +2682,22 @@ impl<B: Behavior> CollectorCallback<'_, B> {
                         ScopeId::create_child_scope(t.get_compiler(), enclosing_scope, fn_node)
                     });
                     t.position_at_node(name);
+                    let saved_bindings = std::mem::take(&mut self.body_bindings);
+                    let saved_seen = std::mem::take(&mut self.body_names_seen);
+                    let saved_blocks = std::mem::take(&mut self.replay_block_stack);
+                    let saved_scopes = std::mem::take(&mut self.scoped_replay_scopes);
                     self.maybe_jump_to_hoisted_function(var, t, scope);
+                    self.body_bindings = saved_bindings;
+                    self.body_names_seen = saved_seen;
+                    self.replay_block_stack = saved_blocks;
+                    self.scoped_replay_scopes = saved_scopes;
                     slot_state[free_idx].2 = false;
                 }
             }
             return;
         }
-        self.body_bindings.clear();
-        self.body_bindings
+        self.vrc_free_bindings.clear();
+        self.vrc_free_bindings
             .resize(free_first_names_len, BodyBinding::default());
         {
             let base = self.block_stack.back().expect("getLast");
@@ -2237,7 +2707,7 @@ impl<B: Behavior> CollectorCallback<'_, B> {
                     && let Some((idx, _, refs)) = self.reference_map.get_full(&v)
                     && Self::is_read_saturated_for_vrc_or_infer(t, refs, base)
                 {
-                    self.body_bindings[slot as usize] = BodyBinding {
+                    self.vrc_free_bindings[slot as usize] = BodyBinding {
                         var: Some(v),
                         index: Some(idx),
                         lvalues_only: true,
@@ -2246,7 +2716,7 @@ impl<B: Behavior> CollectorCallback<'_, B> {
                     };
                 } else {
                     let entry = self.reference_map.entry(v);
-                    self.body_bindings[slot as usize] = BodyBinding {
+                    self.vrc_free_bindings[slot as usize] = BodyBinding {
                         var: Some(v),
                         index: Some(entry.index()),
                         lvalues_only: false,
@@ -2262,7 +2732,7 @@ impl<B: Behavior> CollectorCallback<'_, B> {
         for &(name, raw_free_idx) in free_refs {
             let is_lvalue = (raw_free_idx & FREE_REF_LVALUE_BIT) != 0;
             let free_idx = (raw_free_idx & !FREE_REF_LVALUE_BIT) as usize;
-            let b = self.body_bindings[free_idx];
+            let b = self.vrc_free_bindings[free_idx];
             if let Some(index) = b.index {
                 if b.lvalues_only && !is_lvalue {
                     continue;
@@ -2301,21 +2771,23 @@ impl<B: Behavior> CollectorCallback<'_, B> {
         parent: Option<NodeId>,
         leaf: &PrecomputedInferConstLeaf,
     ) -> bool {
-        let Some(body) = fn_node.get_last_child(t) else {
-            return false;
-        };
-        let stamp_ok = match leaf.deep_stamp {
-            Some(deep) => {
-                SyntacticScopeCache::deep_function_stamp_is_current(t.get_compiler(), fn_node, deep)
-            }
-            None => SyntacticScopeCache::subtree_stamp(t.get_compiler(), body) == leaf.body_stamp,
-        };
-        if !stamp_ok {
+        let enclosing_scope = t.get_scope();
+        self.try_precomputed_infer_consts_leaf_in_scope(t, fn_node, parent, leaf, enclosing_scope)
+    }
+
+    fn try_precomputed_infer_consts_leaf_in_scope(
+        &mut self,
+        t: &mut NodeTraversal<'_>,
+        fn_node: NodeId,
+        parent: Option<NodeId>,
+        leaf: &PrecomputedInferConstLeaf,
+        enclosing_scope: ScopeId,
+    ) -> bool {
+        if fn_node.get_last_child(t).is_none() {
             return false;
         }
         let fn_name = fn_node.get_first_child(t).unwrap();
         let is_fn_decl = parent.is_some() && NodeUtil::is_function_declaration(t, fn_node);
-        let enclosing_scope = t.get_scope();
         if is_fn_decl {
             t.position_at_node(fn_name);
             if self.collect_hoisted_functions_in_reference_order
@@ -3371,7 +3843,6 @@ impl<B: Behavior> CollectorCallback<'_, B> {
         bindings.reserve(free.first_names.len());
         let acceptance_invariant = self.behavior.var_acceptance_is_invariant();
         for &name in &free.first_names {
-            t.position_at_node(name);
             if !self.needs_name(t, name) {
                 return false;
             }
@@ -3428,7 +3899,6 @@ impl<B: Behavior> CollectorCallback<'_, B> {
         bindings.reserve(resolved_vars.len());
         let acceptance_invariant = self.behavior.var_acceptance_is_invariant();
         for (&name, &var) in free.first_names.iter().zip(resolved_vars) {
-            t.position_at_node(name);
             if !self.needs_name(t, name) {
                 return false;
             }
@@ -3464,12 +3934,80 @@ impl<B: Behavior> CollectorCallback<'_, B> {
         parent: Option<NodeId>,
         cache: CacheOf,
     ) -> bool {
-        let (kept, screened_negative) =
-            match CleanSubtreeCache::lookup(t.get_compiler(), cache, fn_node) {
-                clean_subtree::CacheLookup::Clean(free, kind) => (Some((free, kind)), false),
-                clean_subtree::CacheLookup::ScreenedNegative => (None, true),
-                clean_subtree::CacheLookup::Miss => (None, false),
-            };
+        let lookup_res = if self.clean_cache_validated
+            && *clean_subtree::MODE != clean_subtree::Mode::Verify
+        {
+            CleanSubtreeCache::lookup_validated(t.get_compiler(), cache, fn_node, false)
+        } else {
+            let res = CleanSubtreeCache::lookup(t.get_compiler(), cache, fn_node);
+            if self.clean_cache_validated && *clean_subtree::MODE == clean_subtree::Mode::Verify {
+                let fast =
+                    CleanSubtreeCache::lookup_validated(t.get_compiler(), cache, fn_node, false);
+                assert_eq!(
+                    matches!(
+                        fast,
+                        clean_subtree::CacheLookup::Clean(_, _)
+                            | clean_subtree::CacheLookup::CleanEmpty(_, _)
+                    ),
+                    matches!(
+                        res,
+                        clean_subtree::CacheLookup::Clean(_, _)
+                            | clean_subtree::CacheLookup::CleanEmpty(_, _)
+                    ),
+                    "CLOSURE_RS_CLEAN_SUBTREES=verify: lookup_validated diverged from lookup at {}",
+                    fn_node.get_location(t.get_compiler())
+                );
+            }
+            res
+        };
+        let is_fn_decl = parent.is_some() && NodeUtil::is_function_declaration(t, fn_node);
+        let (kept, screened_negative) = match lookup_res {
+            clean_subtree::CacheLookup::CleanEmpty(entry_kind, jump_free) => {
+                if !is_fn_decl && *clean_subtree::MODE != clean_subtree::Mode::Verify {
+                    let max_note_depth = clean_subtree::max_visible_note_frame_depth(&self.frames);
+                    if max_note_depth.is_some() {
+                        if self.collect_hoisted_functions_in_reference_order && !jump_free {
+                            clean_subtree::note_jump(&mut self.frames, i32::MAX);
+                        }
+                        if entry_kind == 0 {
+                            clean_subtree::note_flag_sensitive(&mut self.frames);
+                        } else if entry_kind == 2 {
+                            let mut stack_decls = [(fn_node, false); 16];
+                            let mut stack_len = 0usize;
+                            let mut heap_decls: Option<Vec<(NodeId, bool)>> = None;
+                            let has_decls = if let Some(decls) =
+                                cache(t.get_compiler()).checked_decls(fn_node)
+                            {
+                                if decls.len() <= stack_decls.len() {
+                                    stack_len = decls.len();
+                                    stack_decls[..stack_len].copy_from_slice(decls);
+                                } else {
+                                    heap_decls = Some(decls.to_vec());
+                                }
+                                true
+                            } else {
+                                false
+                            };
+                            if has_decls {
+                                let decls_slice =
+                                    heap_decls.as_deref().unwrap_or(&stack_decls[..stack_len]);
+                                clean_subtree::note_checked_decls(&mut self.frames, decls_slice);
+                            } else {
+                                clean_subtree::note_flag_sensitive(&mut self.frames);
+                            }
+                        }
+                    }
+                    self.behavior.before_traverse_node(t, fn_node, parent);
+                    t.position_at_node(fn_node);
+                    self.behavior.after_visit_node(t, fn_node, parent, None);
+                    return true;
+                }
+                (Some((clean_subtree::empty_free_sites(), entry_kind)), false)
+            }
+            clean_subtree::CacheLookup::Clean(free, kind) => (Some((free, kind)), false),
+            clean_subtree::CacheLookup::ScreenedNegative => (None, true),
+            clean_subtree::CacheLookup::Miss => (None, false),
+        };
         let kept = kept.or_else(|| {
             // Rust-only (performance divergence): without jumps, a kept function of a behavior
             // whose traversal jumps serves too, if it was traversed without jumping inside it.
@@ -3484,9 +4022,56 @@ impl<B: Behavior> CollectorCallback<'_, B> {
         if kept.is_none() && (screened_negative || kind == LeafScreen::None) {
             return false;
         }
+        // Rust-only (performance divergence): pure kept clean functions with zero free names and
+        // zero absent names (neither a function declaration nor verifying) skip `t.get_scope()`
+        // and `resolve_kept` completely.
+        let max_note_depth = clean_subtree::max_visible_note_frame_depth(&self.frames);
+        if !is_fn_decl
+            && *clean_subtree::MODE != clean_subtree::Mode::Verify
+            && let Some((ref free, entry_kind)) = kept
+            && free.first_names.is_empty()
+            && free.absent_names.is_empty()
+        {
+            if max_note_depth.is_some() {
+                if self.collect_hoisted_functions_in_reference_order
+                    && !cache(t.get_compiler()).is_jump_free(fn_node)
+                {
+                    clean_subtree::note_jump(&mut self.frames, i32::MAX);
+                }
+                if entry_kind == 0 {
+                    clean_subtree::note_flag_sensitive(&mut self.frames);
+                } else if entry_kind == 2 {
+                    let mut stack_decls = [(fn_node, false); 16];
+                    let mut stack_len = 0usize;
+                    let mut heap_decls: Option<Vec<(NodeId, bool)>> = None;
+                    let has_decls =
+                        if let Some(decls) = cache(t.get_compiler()).checked_decls(fn_node) {
+                            if decls.len() <= stack_decls.len() {
+                                stack_len = decls.len();
+                                stack_decls[..stack_len].copy_from_slice(decls);
+                            } else {
+                                heap_decls = Some(decls.to_vec());
+                            }
+                            true
+                        } else {
+                            false
+                        };
+                    if has_decls {
+                        let decls_slice =
+                            heap_decls.as_deref().unwrap_or(&stack_decls[..stack_len]);
+                        clean_subtree::note_checked_decls(&mut self.frames, decls_slice);
+                    } else {
+                        clean_subtree::note_flag_sensitive(&mut self.frames);
+                    }
+                }
+            }
+            self.behavior.before_traverse_node(t, fn_node, parent);
+            t.position_at_node(fn_node);
+            self.behavior.after_visit_node(t, fn_node, parent, None);
+            return true;
+        }
         // Every spelling resolves in the scope around the function: no scope in it declares one.
         let enclosing_scope = t.get_scope();
-        let max_note_depth = clean_subtree::max_visible_note_frame_depth(&self.frames);
         let mut bindings = std::mem::take(&mut self.kept_bindings_scratch);
         let mut resolved_ok = kept.as_ref().is_some_and(|(free, _)| {
             self.resolve_kept(t, enclosing_scope, free, max_note_depth, &mut bindings)
@@ -3498,6 +4083,8 @@ impl<B: Behavior> CollectorCallback<'_, B> {
         let mut kept = kept;
         if !resolved_ok && !screened_negative && kind != LeafScreen::None {
             let mut resolved_vars = std::mem::take(&mut self.screened_vars_scratch);
+            let skip_stamp = self.behavior.scope_exits_change_only_their_scopes()
+                && *clean_subtree::MODE != clean_subtree::Mode::Verify;
             let screened = match self.prescreened.remove(&fn_node) {
                 Some(Some(pre)) => leaf_screen::keep_prescreened(
                     t.get_compiler(),
@@ -3505,6 +4092,7 @@ impl<B: Behavior> CollectorCallback<'_, B> {
                     fn_node,
                     enclosing_scope,
                     pre,
+                    skip_stamp,
                     &mut resolved_vars,
                 )
                 .or_else(|| {
@@ -3593,7 +4181,6 @@ impl<B: Behavior> CollectorCallback<'_, B> {
 
         // What `should_traverse` and `visit` tell the behavior about the function itself.
         self.behavior.before_traverse_node(t, fn_node, parent);
-        let is_fn_decl = parent.is_some() && NodeUtil::is_function_declaration(t, fn_node);
         let boundary = BasicBlock::is_block_boundary(t, fn_node, parent);
         let has_free_refs = !free.sites.is_empty();
         let has_clean_frame = max_note_depth.is_some();
@@ -3637,26 +4224,63 @@ impl<B: Behavior> CollectorCallback<'_, B> {
         if need_free_refs {
             let fast_inline = !observe && self.behavior.inline_vars_read_skip();
             let verify_inline = !observe && self.behavior.verify_inline_vars_read_skip();
+            let has_goog_weak = (fast_inline || verify_inline)
+                && (t.has_seen_name(closure_rhino::node::WatchedName::Goog)
+                    || t.has_seen_name(closure_rhino::node::WatchedName::GoogDollarPrefix));
             if fast_inline || verify_inline {
                 let base = self.block_stack.back().expect("getLast");
                 for (slot_idx, binding) in bindings.iter_mut().enumerate() {
                     if binding.1 == KeptEmit::Skip {
                         continue;
                     }
-                    if let Some((idx, _, refs)) = self.reference_map.get_full(&binding.0) {
+                    let var = binding.0;
+                    if fast_inline {
+                        let cached = self.get_cached_var_sat(var);
+                        if cached == VAR_SAT_FULL {
+                            binding.1 = KeptEmit::Skip;
+                            continue;
+                        }
+                        if cached == VAR_SAT_READ_ALWAYS {
+                            if !free.slot_has_lvalue(slot_idx) {
+                                binding.1 = KeptEmit::Skip;
+                                continue;
+                            }
+                            if let Some((idx, _, _)) = self.reference_map.get_full(&var) {
+                                binding.2 = Some(idx);
+                            }
+                            binding.1 = KeptEmit::LvaluesOnlyFlatBlock;
+                            continue;
+                        }
+                    }
+                    if let Some((idx, _, refs)) = self.reference_map.get_full(&var) {
                         binding.2 = Some(idx);
-                        if Self::is_read_saturated_for_inline_vars(t, refs, base) {
+                        let sat = Self::classify_inline_vars_saturation(
+                            t.get_compiler(),
+                            var,
+                            refs,
+                            base,
+                        );
+                        if sat != 0 {
                             if fast_inline {
-                                // Rust-only (performance divergence): if this free slot has zero
-                                // lvalue sites in the function, drop it to `Skip` immediately so
-                                // read-only clean functions bypass `free.sites` completely.
-                                binding.1 = if free.slot_has_lvalue(slot_idx) {
-                                    KeptEmit::LvaluesOnlyFlatBlock
+                                if sat == VAR_SAT_FULL {
+                                    Self::set_var_sat(&mut self.var_sat, var, VAR_SAT_FULL);
+                                    binding.1 = KeptEmit::Skip;
                                 } else {
-                                    KeptEmit::Skip
-                                };
+                                    if sat == VAR_SAT_READ_ALWAYS {
+                                        Self::set_var_sat(
+                                            &mut self.var_sat,
+                                            var,
+                                            VAR_SAT_READ_ALWAYS,
+                                        );
+                                    }
+                                    binding.1 = if free.slot_has_lvalue(slot_idx) {
+                                        KeptEmit::LvaluesOnlyFlatBlock
+                                    } else {
+                                        KeptEmit::Skip
+                                    };
+                                }
                             } else {
-                                self.behavior.note_verify_read_saturated(binding.0);
+                                self.behavior.note_verify_read_saturated(var);
                             }
                         } else if fast_inline
                             && !(refs.references.len() == 1
@@ -3665,11 +4289,18 @@ impl<B: Behavior> CollectorCallback<'_, B> {
                             binding.1 = KeptEmit::AllFlatBlock;
                         }
                     } else if fast_inline {
-                        binding.1 = KeptEmit::AllFlatBlock;
+                        if !has_goog_weak
+                            && !binding.3
+                            && !binding.4
+                            && Self::can_saturate_on_non_decl_first_ref(t.get_compiler(), var)
+                        {
+                            binding.1 = KeptEmit::FirstReadAndLvaluesFlatBlock;
+                        } else {
+                            binding.1 = KeptEmit::AllFlatBlock;
+                        }
                     }
                 }
             }
-
             let still_need_sites = !fast_inline
                 || bindings.iter().any(|&(_, emit, _, may_jump, needs_note)| {
                     emit != KeptEmit::Skip || may_jump || needs_note
@@ -3712,7 +4343,9 @@ impl<B: Behavior> CollectorCallback<'_, B> {
                         self.note_reference(t.get_compiler(), var, name, &block);
                         let emit_this = match emit {
                             KeptEmit::LvaluesOnlyFlatBlock => is_lvalue,
-                            KeptEmit::AllFlatBlock | KeptEmit::AllExactBlock => true,
+                            KeptEmit::AllFlatBlock
+                            | KeptEmit::AllExactBlock
+                            | KeptEmit::FirstReadAndLvaluesFlatBlock => true,
                             KeptEmit::Skip => false,
                         };
                         if emit_this {
@@ -3743,7 +4376,9 @@ impl<B: Behavior> CollectorCallback<'_, B> {
                     } else if emit != KeptEmit::Skip {
                         let emit_this = match emit {
                             KeptEmit::LvaluesOnlyFlatBlock => is_lvalue,
-                            KeptEmit::AllFlatBlock | KeptEmit::AllExactBlock => true,
+                            KeptEmit::AllFlatBlock
+                            | KeptEmit::AllExactBlock
+                            | KeptEmit::FirstReadAndLvaluesFlatBlock => true,
                             KeptEmit::Skip => false,
                         };
                         if emit_this {
@@ -3790,9 +4425,45 @@ impl<B: Behavior> CollectorCallback<'_, B> {
                             };
                             let references = Rc::make_mut(&mut self.reference_map[index]);
                             references.add(Reference::in_scope(name, t, block, fn_scope));
+                            let new_len = references.references.len();
                             if observe {
                                 let reference = references.references.last().expect("just added");
                                 self.behavior.after_replayed_reference(t, reference);
+                            }
+                            if emit == KeptEmit::FirstReadAndLvaluesFlatBlock {
+                                // The first reference is now recorded (not a declaration); any
+                                // further non-lvalue reads of this var are saturated unconditionally.
+                                self.set_cached_var_sat(var, VAR_SAT_READ_ALWAYS);
+                                bindings[slot].1 = if free.slot_has_lvalue(slot) {
+                                    KeptEmit::LvaluesOnlyFlatBlock
+                                } else {
+                                    KeptEmit::Skip
+                                };
+                            } else if fast_inline && !has_goog_weak && (2..=4).contains(&new_len) {
+                                let base = self.block_stack.back().expect("getLast");
+                                let sat = Self::classify_inline_vars_saturation(
+                                    t.get_compiler(),
+                                    var,
+                                    &self.reference_map[index],
+                                    base,
+                                );
+                                if sat == VAR_SAT_FULL {
+                                    Self::set_var_sat(&mut self.var_sat, var, VAR_SAT_FULL);
+                                    bindings[slot].1 = KeptEmit::Skip;
+                                } else if sat == VAR_SAT_READ_ALWAYS || sat == 3 {
+                                    if sat == VAR_SAT_READ_ALWAYS {
+                                        Self::set_var_sat(
+                                            &mut self.var_sat,
+                                            var,
+                                            VAR_SAT_READ_ALWAYS,
+                                        );
+                                    }
+                                    bindings[slot].1 = if free.slot_has_lvalue(slot) {
+                                        KeptEmit::LvaluesOnlyFlatBlock
+                                    } else {
+                                        KeptEmit::Skip
+                                    };
+                                }
                             }
                         }
                     }
@@ -3905,6 +4576,62 @@ impl<B: Behavior> CollectorCallback<'_, B> {
         check_state!(root == last.get_root(), &root.to_string(ast));
     }
 
+    /// Rust-only (performance divergence): fast `add_reference` path when `lookup_kept_var_meta`
+    /// has already resolved `(accepted, var_depth)` for `v`.
+    #[inline]
+    fn add_reference_with_meta(
+        &mut self,
+        v: VarId,
+        n: NodeId,
+        t: &mut NodeTraversal<'_>,
+        scope: ScopeId,
+        accepted: bool,
+        var_depth: i32,
+    ) -> Option<(usize, usize)> {
+        let has_clean_frame = self.has_visible_clean_frame();
+        if has_clean_frame {
+            let block = self.block_stack.back().expect("getLast");
+            clean_subtree::note_reference(&mut self.frames, var_depth, n, block);
+        }
+        if !accepted {
+            return None;
+        }
+        let observe = self.behavior.observes_replayed_references();
+        let fast_inline = !has_clean_frame && !observe && self.behavior.inline_vars_read_skip();
+        if fast_inline {
+            let sat = self.get_cached_var_sat(v);
+            if sat == VAR_SAT_FULL {
+                return None;
+            }
+            if sat == VAR_SAT_READ_ALWAYS
+                && !Reference::is_lvalue_node(t, n)
+                && !Reference::is_declaration_node(t, n)
+            {
+                return None;
+            }
+        }
+        let block = self.block_stack.back().expect("getLast").clone();
+        let reference = Reference::in_scope(n, t, block, scope);
+        let entry = self.reference_map.entry(v);
+        let entry_index = entry.index();
+        let collection = Rc::make_mut(entry.or_default());
+        collection.add(reference);
+        let new_len = collection.references.len();
+        let verify_inline = !observe && self.behavior.verify_inline_vars_read_skip();
+        if (fast_inline || verify_inline) && (2..=4).contains(&new_len) {
+            let base = self.block_stack.back().expect("getLast");
+            let sat = Self::classify_inline_vars_saturation(t.get_compiler(), v, collection, base);
+            if sat == VAR_SAT_FULL || sat == VAR_SAT_READ_ALWAYS {
+                if fast_inline {
+                    Self::set_var_sat(&mut self.var_sat, v, sat);
+                } else {
+                    self.behavior.note_verify_read_saturated(v);
+                }
+            }
+        }
+        Some((entry_index, new_len - 1))
+    }
+
     /// Java returns the added `Reference`; here it is named by the index of its var's entry in
     /// `reference_map` (entries are never removed) and its index in that collection
     /// (`added_reference`), so it is neither copied nor looked up by var again.
@@ -3917,14 +4644,34 @@ impl<B: Behavior> CollectorCallback<'_, B> {
         scope: ScopeId,
     ) -> Option<(usize, usize)> {
         // The frames note the free references the filter rejects too (`clean_subtree`).
-        if self.has_visible_clean_frame() {
+        let has_clean_frame = self.has_visible_clean_frame();
+        if has_clean_frame {
             let depth = v.get_scope(t.get_compiler()).get_depth(t.get_compiler());
             let block = self.block_stack.back().expect("getLast");
             clean_subtree::note_reference(&mut self.frames, depth, n, block);
         }
-        if !(self.var_filter)(t.get_compiler(), v)
-            || !self.behavior.needs_variable(t.get_compiler(), v)
-        {
+        let observe = self.behavior.observes_replayed_references();
+        let fast_inline = !has_clean_frame && !observe && self.behavior.inline_vars_read_skip();
+        if fast_inline {
+            let sat = self.get_cached_var_sat(v);
+            if sat == VAR_SAT_FULL {
+                return None;
+            }
+            if sat == VAR_SAT_READ_ALWAYS
+                && !Reference::is_lvalue_node(t, n)
+                && !Reference::is_declaration_node(t, n)
+            {
+                return None;
+            }
+        }
+        let accepted = if self.behavior.var_acceptance_is_invariant() {
+            self.lookup_kept_var_meta(t.get_compiler(), v, true)
+                .accepted
+        } else {
+            (self.var_filter)(t.get_compiler(), v)
+                && self.behavior.needs_variable(t.get_compiler(), v)
+        };
+        if !accepted {
             return None;
         }
 
@@ -3937,7 +4684,20 @@ impl<B: Behavior> CollectorCallback<'_, B> {
 
         // Add this particular reference
         collection.add(reference);
-        Some((entry_index, collection.references.len() - 1))
+        let new_len = collection.references.len();
+        let verify_inline = !observe && self.behavior.verify_inline_vars_read_skip();
+        if (fast_inline || verify_inline) && (2..=4).contains(&new_len) {
+            let base = self.block_stack.back().expect("getLast");
+            let sat = Self::classify_inline_vars_saturation(t.get_compiler(), v, collection, base);
+            if sat == VAR_SAT_FULL || sat == VAR_SAT_READ_ALWAYS {
+                if fast_inline {
+                    Self::set_var_sat(&mut self.var_sat, v, sat);
+                } else {
+                    self.behavior.note_verify_read_saturated(v);
+                }
+            }
+        }
+        Some((entry_index, new_len - 1))
     }
 }
 
@@ -4084,6 +4844,18 @@ impl<B: Behavior> Callback for CollectorCallback<'_, B> {
         script: NodeId,
         parent: Option<NodeId>,
     ) -> bool {
+        if self.narrow_scope.is_none()
+            && !script.is_from_externs(t)
+            && (self.order_free_global_functions
+                || self.prechecked_clean_stmts.as_ref().is_some_and(|stmts| {
+                    let ast = &t.get_compiler().ast;
+                    script.children(ast).all(|st| stmts.contains(&st))
+                }))
+            && self.behavior.can_skip_script(t.get_compiler(), script)
+        {
+            self.note_unrecorded_skip();
+            return false;
+        }
         if matches!(self.bundled_prefixes, BundledPrefixes::Undecided) {
             self.bundled_prefixes = match skippable_bundled_prefixes(t, script) {
                 Some(scripts) => {
@@ -4106,6 +4878,21 @@ impl<B: Behavior> Callback for CollectorCallback<'_, B> {
             return false;
         }
         true
+    }
+
+    #[inline(always)]
+    fn passes_over(&self, token: Token, parent: Token) -> bool {
+        self.behavior.allows_pass_over()
+            && self.verify_regions.is_empty()
+            && self.extern_scan.is_none()
+            && PASS_OVER_TOKEN
+                .get(token as usize)
+                .copied()
+                .unwrap_or(false)
+            && PASS_OVER_PARENT_OK
+                .get(parent as usize)
+                .copied()
+                .unwrap_or(false)
     }
 
     fn traverse_block_children(
@@ -4190,6 +4977,7 @@ impl<B: Behavior> Callback for CollectorCallback<'_, B> {
             if !self.collected_hoisted_functions.insert(n) {
                 if let Some(scan) = &mut self.extern_scan
                     && let Some((_, ok, absent)) = &mut scan.current_script
+                    && node_traversal.in_global_scope()
                 {
                     let is_empty_stub = n
                         .get_second_child(node_traversal)
@@ -4260,11 +5048,51 @@ impl<B: Behavior> Callback for CollectorCallback<'_, B> {
                 && self.try_skip_global_function_if_no_pending_hoist(node_traversal, n, parent)
             {
                 if !self.verify_region(node_traversal, n) {
+                    self.behavior
+                        .on_global_function_skipped(node_traversal.get_compiler(), n);
                     self.note_unrecorded_skip();
                     return false;
                 }
                 // Traversed as Java does: no other shortcut either.
                 verifying = true;
+            }
+            if !verifying
+                && self.order_free_global_functions
+                && node_traversal.in_global_scope()
+                && *clean_subtree::MODE != clean_subtree::Mode::Verify
+                && self.behavior.skips_prescreened_global_functions()
+            {
+                if self.prescreened.get(&n).is_some_and(Option::is_some) {
+                    let pre = self.prescreened.remove(&n).flatten().unwrap();
+                    self.behavior.record_clean_global_function(
+                        node_traversal.get_compiler(),
+                        n,
+                        pre.flag_sensitive,
+                        &pre.decls,
+                    );
+                    self.note_unrecorded_skip();
+                    return false;
+                }
+                if let Some(cache) = self.subtree_cache {
+                    let enclosing_scope = node_traversal.get_scope();
+                    if let Some((screened_kind, decls)) =
+                        CleanSubtreeCache::lookup_clean_for_locals_only(
+                            node_traversal.get_compiler(),
+                            cache,
+                            n,
+                            enclosing_scope,
+                        )
+                    {
+                        self.behavior.record_clean_global_function(
+                            node_traversal.get_compiler(),
+                            n,
+                            screened_kind == 0,
+                            &decls,
+                        );
+                        self.note_unrecorded_skip();
+                        return false;
+                    }
+                }
             }
             if !verifying
                 && let Some(cache) = self.subtree_cache
@@ -4293,7 +5121,14 @@ impl<B: Behavior> Callback for CollectorCallback<'_, B> {
                 self.note_unrecorded_skip();
                 return false;
             }
-            if !verifying && self.behavior.can_skip_entire_function_subtree(n) {
+            if !verifying
+                && self
+                    .behavior
+                    .can_skip_entire_function_subtree_with_compiler(
+                        node_traversal.get_compiler(),
+                        n,
+                    )
+            {
                 self.last_skip_deferred.clear();
                 if !self.verify_region(node_traversal, n) {
                     self.note_unrecorded_skip();
@@ -4326,7 +5161,8 @@ impl<B: Behavior> Callback for CollectorCallback<'_, B> {
     // port: ReferenceCollector.CollectorCallback#visit
     fn visit(&mut self, t: &mut NodeTraversal<'_>, n: NodeId, parent: Option<NodeId>) {
         let mut added_reference = None;
-        if (n.is_name(t) || n.is_import_star(t))
+        let tok = n.get_token(t);
+        if (tok == Token::NAME || tok == Token::IMPORT_STAR)
             && self.needs_name(t, n)
             && !is_non_local_module_specifier_name(t, n, parent.unwrap())
         {
@@ -4360,9 +5196,21 @@ impl<B: Behavior> Callback for CollectorCallback<'_, B> {
             }
 
             if let Some(v) = v {
-                added_reference = self.add_reference(v, n, t, scope);
-                if self.collect_hoisted_functions_in_reference_order {
-                    self.maybe_jump_to_hoisted_function(v, t, scope);
+                if self.behavior.var_acceptance_is_invariant() {
+                    let meta = self.lookup_kept_var_meta(t.get_compiler(), v, true);
+                    added_reference =
+                        self.add_reference_with_meta(v, n, t, scope, meta.accepted, meta.var_depth);
+                    if self.collect_hoisted_functions_in_reference_order
+                        && let Some(hoisted_fn) = meta.hoisted_fn
+                        && !self.collected_hoisted_functions.contains(&hoisted_fn)
+                    {
+                        self.maybe_jump_to_hoisted_function(v, t, scope);
+                    }
+                } else {
+                    added_reference = self.add_reference(v, n, t, scope);
+                    if self.collect_hoisted_functions_in_reference_order {
+                        self.maybe_jump_to_hoisted_function(v, t, scope);
+                    }
                 }
             } else if !n.get_string_ref(t).is_empty() {
                 // The empty name of a function expression never resolves.
@@ -4502,6 +5350,13 @@ impl ReferenceMap for CollectedReferenceMap<'_> {
 /// Behaviors that rely on strict AST or statement order (such as grouping references by top-level
 /// statement) should ensure `collect_hoisted_functions_in_reference_order` is false.
 pub trait Behavior {
+    /// Rust-only (performance divergence): whether `before_traverse_node` and `after_visit_node`
+    /// do nothing on plain expression/literal/statement tokens (so `NodeTraversal::passes_over`
+    /// can bypass `should_traverse` and `visit` on non-NAME, non-scope, non-boundary nodes).
+    fn allows_pass_over(&self) -> bool {
+        false
+    }
+
     /// Whether this NAME needs to be resolved. A behavior that narrows lookup must
     /// retain every possible hoisted target and implicit slot as well as its own references.
     fn needs_name(&self, _ast: &Ast, _node: NodeId) -> bool {
@@ -4666,6 +5521,42 @@ pub trait Behavior {
         false
     }
 
+    /// Rust-only (performance divergence): like [`Self::can_skip_entire_function_subtree`], with
+    /// mutable compiler access so behaviors can consult cached clean-subtree summaries.
+    fn can_skip_entire_function_subtree_with_compiler(
+        &self,
+        _compiler: &mut AbstractCompiler,
+        fn_node: NodeId,
+    ) -> bool {
+        self.can_skip_entire_function_subtree(fn_node)
+    }
+
+    /// Rust-only (performance divergence): when `order_free_global_functions()` is enabled (or all
+    /// statements of `script` are in `prechecked_clean_stmts`), allows a behavior to skip
+    /// traversing an entire non-extern `SCRIPT` in `should_traverse_script`.
+    fn can_skip_script(&self, _compiler: &mut AbstractCompiler, _script: NodeId) -> bool {
+        false
+    }
+
+    /// Rust-only (performance divergence): whether `order_free_global_functions` traversals that
+    /// ignore global variables may skip a top-level function immediately in O(1) when
+    /// `TreeScreener` already proved it clean (`prescreened[n] == Some(Some(_))`), without
+    /// resolving its free global references.
+    fn skips_prescreened_global_functions(&self) -> bool {
+        false
+    }
+
+    /// Rust-only (performance divergence): records a global-scope function skipped via
+    /// `skips_prescreened_global_functions` into the behavior's clean global-function cache.
+    fn record_clean_global_function(
+        &mut self,
+        _compiler: &mut AbstractCompiler,
+        _fn_node: NodeId,
+        _flag_sensitive: bool,
+        _decls: &[(NodeId, bool)],
+    ) {
+    }
+
     /// Rust-only (performance divergence): opt in for `InlineVariables` to skip non-lvalue reads of
     /// read-saturated outer variables and use a flat function block when skipping clean subtrees
     /// with no open clean outer frame.
@@ -4702,6 +5593,11 @@ pub trait Behavior {
     ) -> bool {
         false
     }
+
+    /// Rust-only (performance divergence): called right after `can_skip_global_function_if_no_pending_hoist`
+    /// skips `fn_node` so the behavior can propagate `flag_sensitive` / `checked_decls` into its
+    /// enclosing script frame.
+    fn on_global_function_skipped(&mut self, _compiler: &AbstractCompiler, _fn_node: NodeId) {}
 
     /// Rust-only (performance divergence): the names of the hoisted global functions the collector
     /// checks a function with before it skips it (`can_skip_global_function_if_no_pending_hoist`),
@@ -4850,11 +5746,38 @@ pub(crate) fn in_global_class_scope(t: &mut NodeTraversal<'_>) -> bool {
 
 // Rust-only forwarding so callers can lend a behavior they keep using afterwards.
 impl<T: Behavior + ?Sized> Behavior for &mut T {
+    fn allows_pass_over(&self) -> bool {
+        (**self).allows_pass_over()
+    }
     fn needs_name(&self, ast: &Ast, node: NodeId) -> bool {
         (**self).needs_name(ast, node)
     }
     fn can_skip_entire_function_subtree(&self, fn_node: NodeId) -> bool {
         (**self).can_skip_entire_function_subtree(fn_node)
+    }
+
+    fn can_skip_entire_function_subtree_with_compiler(
+        &self,
+        compiler: &mut AbstractCompiler,
+        fn_node: NodeId,
+    ) -> bool {
+        (**self).can_skip_entire_function_subtree_with_compiler(compiler, fn_node)
+    }
+
+    fn can_skip_script(&self, compiler: &mut AbstractCompiler, script: NodeId) -> bool {
+        (**self).can_skip_script(compiler, script)
+    }
+    fn skips_prescreened_global_functions(&self) -> bool {
+        (**self).skips_prescreened_global_functions()
+    }
+    fn record_clean_global_function(
+        &mut self,
+        compiler: &mut AbstractCompiler,
+        fn_node: NodeId,
+        flag_sensitive: bool,
+        decls: &[(NodeId, bool)],
+    ) {
+        (**self).record_clean_global_function(compiler, fn_node, flag_sensitive, decls)
     }
     fn inline_vars_read_skip(&self) -> bool {
         (**self).inline_vars_read_skip()
@@ -4874,6 +5797,9 @@ impl<T: Behavior + ?Sized> Behavior for &mut T {
         fn_node: NodeId,
     ) -> bool {
         (**self).can_skip_global_function_if_no_pending_hoist(compiler, fn_node)
+    }
+    fn on_global_function_skipped(&mut self, compiler: &AbstractCompiler, fn_node: NodeId) {
+        (**self).on_global_function_skipped(compiler, fn_node);
     }
     fn hoisted_names_collected(&self, compiler: &mut AbstractCompiler, names: &IndexSet<JsString>) {
         (**self).hoisted_names_collected(compiler, names)

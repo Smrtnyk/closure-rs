@@ -25,7 +25,8 @@ use crate::{
     compiler_pass::CompilerPass,
     diagnostic_type::DiagnosticType,
     es6_convert_super_constructor_calls::Es6ConvertSuperConstructorCalls,
-    global_namespace::GlobalNamespace,
+    focused_traversal::{Focused, FocusedCallback, PathMarks},
+    global_namespace::{GlobalNamespace, Ref},
     js::runtime_js_lib_manager::JsLibField,
     js_error::JSError,
     node_traversal::{Callback, NodeTraversal},
@@ -35,7 +36,7 @@ use crate::{
     transpilation_util::TranspilationUtil,
 };
 use closure_parsing::parser::feature_set::{Feature, FeatureSet};
-use closure_rhino::fast_hash::IndexMap;
+use closure_rhino::fast_hash::{IndexMap, IndexSet, LookupSet};
 use closure_rhino::{
     check_argument, check_not_null, check_state,
     ir::IR,
@@ -43,10 +44,27 @@ use closure_rhino::{
     js_type_expression::JSTypeExpression,
     jscomp_colors::{Color, standard_colors},
     jsdoc_info::{self, JSDocInfo},
-    node::{NodeId, Prop},
+    node::{Ast, NodeId, Prop, TokenSet},
     token::Token,
 };
 use std::sync::{Arc, LazyLock};
+
+/// Rust-only (performance divergence): controls root-filtered `GlobalNamespace` and `Token::SUPER`
+/// gating for `Es6ConvertSuperConstructorCalls` (`CLOSURE_RS_ES6_SUPER_FILTERED_GN=off|verify`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SuperFilteredGnMode {
+    On,
+    Off,
+    Verify,
+}
+
+static SUPER_FILTERED_GN_MODE: LazyLock<SuperFilteredGnMode> = LazyLock::new(
+    || match std::env::var("CLOSURE_RS_ES6_SUPER_FILTERED_GN").as_deref() {
+        Ok("off") => SuperFilteredGnMode::Off,
+        Ok("verify") => SuperFilteredGnMode::Verify,
+        _ => SuperFilteredGnMode::On,
+    },
+);
 
 // port: Es6RewriteClass#features
 static FEATURES: LazyLock<FeatureSet> = LazyLock::new(|| {
@@ -70,6 +88,7 @@ pub struct Es6RewriteClass {
     convert_super_constructor_calls: Es6ConvertSuperConstructorCalls,
     transpilation_namespace: TranspilationNamespace,
     jscomp_inherits: Arc<dyn JsLibField>,
+    is_es3_output: bool,
 }
 
 impl Es6RewriteClass {
@@ -78,6 +97,8 @@ impl Es6RewriteClass {
         compiler: &mut AbstractCompiler,
         es6_subclass_transpilation: Es6SubclassTranspilation,
     ) -> Self {
+        let is_es3_output =
+            FeatureSet::ES3.contains(compiler.get_options().get_output_feature_set());
         let ast_factory = compiler.create_ast_factory();
         let transpilation_namespace = TranspilationNamespace::get(compiler);
         let convert_super_constructor_calls =
@@ -92,6 +113,7 @@ impl Es6RewriteClass {
             convert_super_constructor_calls,
             transpilation_namespace,
             jscomp_inherits,
+            is_es3_output,
         }
     }
 
@@ -668,8 +690,18 @@ impl CompilerPass for Es6RewriteClass {
     fn process(&mut self, compiler: &mut AbstractCompiler, externs: NodeId, root: NodeId) {
         check_state!(compiler.get_life_cycle_stage().is_normalized());
         // TODO(b/171853310): This transpilation should be turned off in externs
-        TranspilationPasses::process_transpile(compiler, externs, *FEATURES, &mut [self]);
-        TranspilationPasses::process_transpile(compiler, root, *FEATURES, &mut [self]);
+        // Rust-only (performance divergence): traverse only paths to `CLASS` (and
+        // `GETTER_DEF`/`SETTER_DEF` when targeting ES3).
+        {
+            let mut focused = Focused::new(self);
+            TranspilationPasses::process_transpile(
+                compiler,
+                externs,
+                *FEATURES,
+                &mut [&mut focused],
+            );
+            TranspilationPasses::process_transpile(compiler, root, *FEATURES, &mut [&mut focused]);
+        }
         // Super constructor calls are done all at once as a separate step largely for historical
         // reasons. It used to be an entirely separate pass, but that has been fixed so we no
         // longer have an invalid AST state between passes.
@@ -677,11 +709,423 @@ impl CompilerPass for Es6RewriteClass {
         //     super constructor rewriting logic into this class.
         // The code here only creates the GlobalNamespace object which is very cheap. The expensive
         // building of global namespace happens inside es6ConvertSuperConstructorCalls pass.
-        let global_namespace = GlobalNamespace::new(compiler, externs, root);
-        self.convert_super_constructor_calls
-            .set_global_namespace(global_namespace);
-        NodeTraversal::traverse(compiler, root, &mut self.convert_super_constructor_calls);
+        //
+        // Rust-only (performance divergence): gate `GlobalNamespace` and the super-call traversal
+        // on live `Token::SUPER` nodes in `Feature::SUPER` scripts, and restrict `GlobalNamespace`
+        // to the transitive root-identifier closure of referenced superclasses.
+        let mode = *SUPER_FILTERED_GN_MODE;
+        if mode == SuperFilteredGnMode::Off {
+            let global_namespace = GlobalNamespace::new(compiler, externs, root);
+            self.convert_super_constructor_calls
+                .set_global_namespace(global_namespace);
+            NodeTraversal::traverse(compiler, root, &mut self.convert_super_constructor_calls);
+        } else {
+            let super_nodes = collect_remaining_super_nodes(&compiler.ast, root);
+            if !super_nodes.is_empty() {
+                if let Some(global_namespace) = build_super_global_namespace(
+                    compiler,
+                    externs,
+                    root,
+                    &super_nodes,
+                    self.jscomp_inherits.as_ref(),
+                    mode == SuperFilteredGnMode::Verify,
+                ) {
+                    self.convert_super_constructor_calls
+                        .set_global_namespace(global_namespace);
+                }
+                let mut super_focused =
+                    FocusedSuperCalls(&mut self.convert_super_constructor_calls);
+                NodeTraversal::traverse(compiler, root, &mut Focused::new(&mut super_focused));
+            }
+        }
         TranspilationPasses::maybe_mark_features_as_transpiled_away(compiler, root, *FEATURES);
+    }
+}
+
+/// Rust-only (performance divergence): `FocusedCallback` adapter for
+/// `Es6ConvertSuperConstructorCalls`, traversing only paths to remaining `Token::SUPER` nodes.
+struct FocusedSuperCalls<'a>(&'a mut Es6ConvertSuperConstructorCalls);
+
+impl Callback for FocusedSuperCalls<'_> {
+    #[inline]
+    fn should_traverse(
+        &mut self,
+        t: &mut NodeTraversal<'_>,
+        n: NodeId,
+        parent: Option<NodeId>,
+    ) -> bool {
+        self.0.should_traverse(t, n, parent)
+    }
+
+    #[inline]
+    fn visit(&mut self, t: &mut NodeTraversal<'_>, n: NodeId, parent: Option<NodeId>) {
+        self.0.visit(t, n, parent);
+    }
+}
+
+impl FocusedCallback for FocusedSuperCalls<'_> {
+    fn mark_script(&mut self, ast: &Ast, script: NodeId, marks: &mut PathMarks) {
+        static SUPER_ONLY: TokenSet = TokenSet::of(&[Token::SUPER]);
+        script.skim_subtree(ast, &SUPER_ONLY, |n, _| {
+            marks.mark_path(ast, n);
+            true
+        });
+    }
+}
+
+fn collect_remaining_super_nodes(ast: &Ast, root: NodeId) -> Vec<NodeId> {
+    static SUPER_ONLY: TokenSet = TokenSet::of(&[Token::SUPER]);
+    let mut out = Vec::new();
+    let check_script = |script: NodeId, out: &mut Vec<NodeId>| {
+        let features = NodeUtil::get_feature_set_of_script(ast, script)
+            .expect("NullPointerException: getFeatureSetOfScript");
+        if features.contains(Feature::SUPER) && ast.has_seen_token(Token::SUPER) {
+            script.skim_subtree(ast, &SUPER_ONLY, |n, _| {
+                out.push(n);
+                true
+            });
+        }
+    };
+    if root.is_root(ast) {
+        let mut child = root.get_first_child(ast);
+        while let Some(c) = child {
+            if c.is_script(ast) {
+                check_script(c, &mut out);
+            } else if ast.has_seen_token(Token::SUPER) {
+                c.skim_subtree(ast, &SUPER_ONLY, |n, _| {
+                    out.push(n);
+                    true
+                });
+            }
+            child = c.get_next(ast);
+        }
+    } else if root.is_script(ast) {
+        check_script(root, &mut out);
+    } else if ast.has_seen_token(Token::SUPER) {
+        root.skim_subtree(ast, &SUPER_ONLY, |n, _| {
+            out.push(n);
+            true
+        });
+    }
+    out
+}
+
+fn is_builtin_super_class_name(name: &JsString) -> bool {
+    matches!(
+        name.to_string_lossy().as_str(),
+        "AggregateError"
+            | "Array"
+            | "ArrayBuffer"
+            | "Boolean"
+            | "DataView"
+            | "Date"
+            | "Error"
+            | "EvalError"
+            | "Float32Array"
+            | "Function"
+            | "Generator"
+            | "GeneratorFunction"
+            | "Int16Array"
+            | "Int32Array"
+            | "Int8Array"
+            | "InternalError"
+            | "Iterator"
+            | "Map"
+            | "Number"
+            | "Object"
+            | "Promise"
+            | "Proxy"
+            | "RangeError"
+            | "ReferenceError"
+            | "RegExp"
+            | "Set"
+            | "String"
+            | "Symbol"
+            | "SyntaxError"
+            | "TypeError"
+            | "TypedArray"
+            | "URIError"
+            | "Uint16Array"
+            | "Uint32Array"
+            | "Uint8Array"
+            | "Uint8ClampedArray"
+            | "WeakMap"
+            | "WeakSet"
+    )
+}
+
+fn root_ident_of_qname(qname: &JsString) -> JsString {
+    let dot = qname.index_of_char(u16::from(b'.'));
+    if dot < 0 {
+        qname.clone()
+    } else {
+        qname.substring(0, dot as usize)
+    }
+}
+
+fn resolve_slot_decl_node(
+    compiler: &mut AbstractCompiler,
+    gn: &mut GlobalNamespace,
+    qname: &JsString,
+) -> Option<NodeId> {
+    let global_name = gn.get_slot(compiler, qname)?;
+    let mut declaration_ref: Option<Ref> = global_name.get_declaration(gn);
+    if declaration_ref.is_none() {
+        for r#ref in global_name.get_refs(gn) {
+            if r#ref.is_set(gn) {
+                declaration_ref = Some(r#ref);
+            }
+        }
+    }
+    declaration_ref?.get_node(gn)
+}
+
+fn collect_value_alias_qnames(ast: &Ast, node: NodeId, out: &mut Vec<JsString>) {
+    if node.is_qualified_name(ast) {
+        if let Some(qname) = node.get_qualified_name(ast) {
+            out.push(qname);
+        }
+    } else if node.is_hook(ast) {
+        if let Some(left) = node.get_second_child(ast) {
+            collect_value_alias_qnames(ast, left, out);
+        }
+        if let Some(right) = node.get_last_child(ast) {
+            collect_value_alias_qnames(ast, right, out);
+        }
+    }
+}
+
+fn find_super_class_qname_for_constructor(
+    ast: &Ast,
+    constructor: NodeId,
+    jscomp_inherits: &dyn JsLibField,
+) -> Option<JsString> {
+    let class_name = NodeUtil::get_name_node(ast, constructor)?.get_qualified_name(ast)?;
+    let mut statement = NodeUtil::get_enclosing_statement(ast, constructor)?.get_next(ast);
+    while let Some(s) = statement {
+        if s.is_expr_result(ast)
+            && let Some(call_node) = s.get_first_child(ast)
+            && call_node.is_call(ast)
+            && let Some(callee) = call_node.get_first_child(ast)
+            && jscomp_inherits.matches(ast, callee)
+            && let Some(class_arg) = callee.get_next(ast)
+            && class_arg.matches_qualified_name(ast, class_name.clone())
+            && let Some(super_arg) = class_arg.get_next(ast)
+        {
+            return super_arg.get_qualified_name(ast);
+        }
+        statement = s.get_next(ast);
+    }
+    None
+}
+
+fn build_super_global_namespace(
+    compiler: &mut AbstractCompiler,
+    externs: NodeId,
+    root: NodeId,
+    super_nodes: &[NodeId],
+    jscomp_inherits: &dyn JsLibField,
+    verify: bool,
+) -> Option<GlobalNamespace> {
+    let mut raw_qnames: Vec<JsString> = Vec::new();
+    let mut builtin_candidates: LookupSet<JsString> = LookupSet::default();
+    {
+        let ast: &Ast = &compiler.ast;
+        for &super_node in super_nodes {
+            let Some(parent) = super_node.get_parent(ast) else {
+                continue;
+            };
+            if !parent.is_call(ast) || !super_node.is_first_child_of(ast, Some(parent)) {
+                continue;
+            }
+            let mut cur = parent.get_parent(ast);
+            let mut constructor = None;
+            while let Some(n) = cur {
+                if n.is_function(ast) {
+                    constructor = Some(n);
+                    break;
+                }
+                cur = n.get_parent(ast);
+            }
+            let Some(constructor) = constructor else {
+                continue;
+            };
+            if constructor.is_from_externs(ast) {
+                continue;
+            }
+            if let Some(qname) =
+                find_super_class_qname_for_constructor(ast, constructor, jscomp_inherits)
+            {
+                if is_builtin_super_class_name(&qname) {
+                    builtin_candidates.insert(qname.clone());
+                }
+                raw_qnames.push(qname);
+            }
+        }
+    }
+
+    // Only pull native superclass roots (e.g. `Object`, `Error`, `Array`) into the filtered
+    // `GlobalNamespace` if they are actually declared somewhere in `root`.
+    let mut declared_builtins: LookupSet<JsString> = LookupSet::default();
+    if !builtin_candidates.is_empty() {
+        static NAMES: TokenSet = TokenSet::of(&[Token::NAME]);
+        let ast: &Ast = &compiler.ast;
+        root.skim_subtree(ast, &NAMES, |n, _| {
+            let s = n.get_string_ref(ast);
+            if builtin_candidates.contains(s)
+                && let Some(p) = n.get_parent(ast)
+                && (NodeUtil::is_name_declaration(ast, Some(p))
+                    || matches!(
+                        p.get_token(ast),
+                        Token::FUNCTION
+                            | Token::CLASS
+                            | Token::PARAM_LIST
+                            | Token::CATCH
+                            | Token::ARRAY_PATTERN
+                            | Token::OBJECT_PATTERN
+                            | Token::DEFAULT_VALUE
+                            | Token::ITER_REST
+                            | Token::OBJECT_REST
+                            | Token::STRING_KEY
+                            | Token::COMPUTED_PROP
+                            | Token::IMPORT_SPEC
+                            | Token::IMPORT_STAR
+                    ))
+            {
+                declared_builtins.insert(s.clone());
+            }
+            true
+        });
+    }
+
+    let mut initial_qnames: Vec<JsString> = Vec::with_capacity(raw_qnames.len());
+    let mut watched_roots: IndexSet<JsString> = IndexSet::default();
+    for qname in raw_qnames {
+        if builtin_candidates.contains(&qname) && !declared_builtins.contains(&qname) {
+            continue;
+        }
+        watched_roots.insert(root_ident_of_qname(&qname));
+        initial_qnames.push(qname);
+    }
+
+    if watched_roots.is_empty() {
+        return None;
+    }
+
+    let mut final_gn: Option<GlobalNamespace> = None;
+    let mut final_visited: Vec<JsString> = Vec::new();
+    for _round in 0..8 {
+        let mut gn = GlobalNamespace::new_filtered_roots_for_defines(
+            compiler,
+            externs,
+            root,
+            watched_roots.clone(),
+        );
+        let mut pending = initial_qnames.clone();
+        let mut visited: LookupSet<JsString> = LookupSet::default();
+        let mut visited_list: Vec<JsString> = Vec::new();
+        let mut missing_roots: Vec<JsString> = Vec::new();
+        let mut fallback_full = false;
+        while let Some(qname) = pending.pop() {
+            if !visited.insert(qname.clone()) {
+                continue;
+            }
+            visited_list.push(qname.clone());
+            let Some(declared_var_or_prop) = resolve_slot_decl_node(compiler, &mut gn, &qname)
+            else {
+                continue;
+            };
+            if declared_var_or_prop.is_from_externs(compiler) {
+                continue;
+            }
+            let Some(declaration) = declared_var_or_prop.get_parent(compiler) else {
+                fallback_full = true;
+                break;
+            };
+            let declared_value = if declaration.is_function(compiler) {
+                declaration
+            } else if NodeUtil::is_name_declaration(compiler, Some(declaration))
+                && declared_var_or_prop.is_name(compiler)
+            {
+                let Some(init) = declared_var_or_prop.get_first_child(compiler) else {
+                    continue;
+                };
+                init
+            } else if declaration.is_assign(compiler)
+                && declaration.get_first_child(compiler) == Some(declared_var_or_prop)
+            {
+                let Some(rhs) = declaration.get_second_child(compiler) else {
+                    fallback_full = true;
+                    break;
+                };
+                rhs
+            } else if declaration.is_object_lit(compiler)
+                && declared_var_or_prop.has_one_child(compiler)
+            {
+                let Some(val) = declared_var_or_prop.get_first_child(compiler) else {
+                    fallback_full = true;
+                    break;
+                };
+                val
+            } else {
+                fallback_full = true;
+                break;
+            };
+            let mut alias_qnames = Vec::new();
+            collect_value_alias_qnames(&compiler.ast, declared_value, &mut alias_qnames);
+            for target in alias_qnames {
+                let target_root = root_ident_of_qname(&target);
+                if !watched_roots.contains(&target_root) {
+                    missing_roots.push(target_root);
+                } else {
+                    pending.push(target);
+                }
+            }
+        }
+        if fallback_full {
+            break;
+        }
+        if missing_roots.is_empty() {
+            final_gn = Some(gn);
+            final_visited = visited_list;
+            break;
+        }
+        for r in missing_roots {
+            watched_roots.insert(r);
+        }
+    }
+
+    let mut gn = final_gn.unwrap_or_else(|| GlobalNamespace::new(compiler, externs, root));
+    if verify {
+        let mut full_gn = GlobalNamespace::new(compiler, externs, root);
+        for qname in &final_visited {
+            let f_node = resolve_slot_decl_node(compiler, &mut gn, qname);
+            let u_node = resolve_slot_decl_node(compiler, &mut full_gn, qname);
+            assert_eq!(
+                f_node, u_node,
+                "CLOSURE_RS_ES6_SUPER_FILTERED_GN=verify: declaration node mismatch for {qname}"
+            );
+        }
+    }
+    Some(gn)
+}
+
+impl FocusedCallback for Es6RewriteClass {
+    fn mark_script(&mut self, ast: &Ast, script: NodeId, marks: &mut PathMarks) {
+        if self.is_es3_output {
+            static ES3_TARGETS: TokenSet =
+                TokenSet::of(&[Token::CLASS, Token::GETTER_DEF, Token::SETTER_DEF]);
+            script.skim_subtree(ast, &ES3_TARGETS, |n, _| {
+                marks.mark_path(ast, n);
+                true
+            });
+        } else {
+            static CLASSES: TokenSet = TokenSet::of(&[Token::CLASS]);
+            script.skim_subtree(ast, &CLASSES, |n, _| {
+                marks.mark_path(ast, n);
+                true
+            });
+        }
     }
 }
 

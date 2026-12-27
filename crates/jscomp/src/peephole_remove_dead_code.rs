@@ -24,7 +24,7 @@
 use crate::{
     abstract_compiler::AbstractCompiler,
     abstract_peephole_optimization::{
-        AbstractPeepholeOptimization, AbstractPeepholeOptimizationFields,
+        AbstractPeepholeOptimization, AbstractPeepholeOptimizationFields, PeepholeOp,
     },
     ast_analyzer::AstAnalyzer,
     node_util::{NodeUtil, ValueType},
@@ -1161,6 +1161,49 @@ impl PeepholeRemoveDeadCode {
             maybe_break.detach(compiler);
         }
     }
+    #[inline]
+    pub(crate) fn optimize_subtree_with_token(
+        &mut self,
+        compiler: &mut AbstractCompiler,
+        subtree: NodeId,
+        token: Token,
+    ) -> Option<NodeId> {
+        match token {
+            Token::ASSIGN => Some(self.try_fold_assignment(compiler, subtree)),
+            Token::COMMA => Some(self.try_fold_comma(compiler, subtree)),
+            Token::SCRIPT | Token::BLOCK => self.try_optimize_block(compiler, subtree),
+            Token::EXPR_RESULT => self.try_fold_expr(compiler, subtree),
+            Token::HOOK => Some(self.try_fold_hook(compiler, subtree)),
+            Token::SWITCH => Some(self.try_optimize_switch(compiler, subtree)),
+            Token::IF => self.try_fold_if(compiler, subtree),
+            Token::FOR => {
+                let condition = NodeUtil::get_condition_expression(compiler, subtree);
+                if let Some(condition) = condition {
+                    self.try_fold_for_condition(compiler, condition);
+                }
+                self.try_fold_for(compiler, subtree)
+            }
+            Token::DO => {
+                let folded_do = self.try_fold_do_away(compiler, subtree);
+                if folded_do.is_do(compiler) {
+                    return Some(self.try_fold_empty_do(compiler, folded_do));
+                }
+                Some(folded_do)
+            }
+            Token::TRY => self.try_fold_try(compiler, subtree),
+            Token::LABEL => self.try_fold_label(compiler, subtree),
+            Token::ARRAY_PATTERN => Some(self.try_optimize_array_pattern(compiler, subtree)),
+            Token::OBJECT_PATTERN => Some(self.try_optimize_object_pattern(compiler, subtree)),
+            Token::VAR | Token::CONST | Token::LET => {
+                Some(self.try_optimize_name_declaration(compiler, subtree))
+            }
+            Token::DEFAULT_VALUE => Some(self.try_remove_default_value(compiler, subtree)),
+            Token::OPTCHAIN_GETPROP | Token::OPTCHAIN_CALL | Token::OPTCHAIN_GETELEM => {
+                Some(self.try_remove_optional_chaining(compiler, subtree))
+            }
+            _ => Some(subtree),
+        }
+    }
 }
 
 // Rust-only: Java's `ArrayDeque<Node>.toString()` for a precondition message.
@@ -1170,6 +1213,9 @@ fn format_deque(ast: &Ast, deque: &VecDeque<NodeId>) -> String {
 }
 
 impl AbstractPeepholeOptimization for PeepholeRemoveDeadCode {
+    fn take_peephole_op(&mut self) -> Option<PeepholeOp> {
+        Some(PeepholeOp::RemoveDeadCode(std::mem::take(self)))
+    }
     fn fields(&self) -> &AbstractPeepholeOptimizationFields {
         &self.fields
     }

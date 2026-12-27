@@ -886,6 +886,10 @@ impl<'a> ReferenceCheckingBehavior<'a> {
 }
 
 impl Behavior for ReferenceCheckingBehavior<'_> {
+    fn allows_pass_over(&self) -> bool {
+        true
+    }
+
     fn needs_variable(&mut self, compiler: &AbstractCompiler, var: VarId) -> bool {
         !(*VRC_PARALLEL_LEAF_MODE == ParallelAnalysisMode::On
             && self.is_skippable_bundled_extern(compiler, var))

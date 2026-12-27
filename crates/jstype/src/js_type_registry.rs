@@ -97,7 +97,7 @@ mod registered_types;
 pub mod resolution;
 pub mod snapshot;
 
-use registered_types::RegisteredTypes;
+use registered_types::{PropertyTypeIndex, RegisterOutcome};
 
 pub trait ForwardDeclaredTypeSet: Send + Sync {
     fn contains(&self, name: &JsString) -> bool;
@@ -160,12 +160,12 @@ pub struct JSTypeRegistry {
     // Java Set is lookup-only; Java shares the creator's Set (the Compiler adds to it later).
     forward_declared_types: Arc<dyn ForwardDeclaredTypeSet>,
     // Java hash keys are lookup-only; value sets retain insertion hashes and Java equals.
-    non_ref_types_indexed_by_property: IndexMap<JsString, RegisteredTypes>,
+    non_ref_types_indexed_by_property: PropertyTypeIndex,
     sentinel_object_literal: Option<TypeId>,
     properties_of_supertypes_in_unions: IndexSet<JsString>,
     dropped_properties_of_unions: IndexSet<JsString>,
     // Java hash keys are lookup-only; value sets retain insertion hashes and Java equals.
-    each_ref_type_indexed_by_property: IndexMap<JsString, RegisteredTypes>,
+    each_ref_type_indexed_by_property: PropertyTypeIndex,
     /// Rust-only (performance divergence): monotonic counter incremented whenever a new entry is
     /// inserted into `non_ref_types_indexed_by_property` or `each_ref_type_indexed_by_property`,
     /// allowing `TypeCheck` to safely cache `can_property_be_defined(UNKNOWN_TYPE, name)`.
@@ -885,70 +885,117 @@ impl JSTypeRegistry {
         }
         let is_ref = type_.to_maybe_object_type(self).is_some() && type_.has_reference_name(self);
         let hash = type_.hash_code(self);
-        // Rust-only (performance divergence): scan the indexed slice without cloning the whole
-        // `Vec` on every registration; only fall back to indexed `&mut self` `equals` checks on
-        // hash collisions with a distinct `TypeId`.
-        let mut present = false;
-        let mut first_collision = None;
-        let len = {
-            let values = if is_ref {
-                self.each_ref_type_indexed_by_property.get(&property_name)
-            } else {
-                self.non_ref_types_indexed_by_property.get(&property_name)
-            };
-            if let Some(values) = values {
-                for (i, &(stored_hash, t)) in values.iter().enumerate() {
-                    if stored_hash == hash {
-                        if t == type_ {
-                            present = true;
-                            break;
-                        }
-                        if first_collision.is_none() {
-                            first_collision = Some(i);
-                        }
-                    }
-                }
-                values.len()
-            } else {
-                0
-            }
+        self.register_property_on_resolved_type(ast, property_name, type_, is_ref, hash);
+    }
+
+    /// Rust-only (performance divergence): single-lookup `PropertyTypeIndex` insertion on the
+    /// common no-hash-collision path instead of hashing `property_name` twice (`.get` + `.entry`).
+    fn register_property_on_resolved_type(
+        &mut self,
+        ast: &Ast,
+        property_name: JsString,
+        type_: TypeId,
+        is_ref: bool,
+        hash: i32,
+    ) {
+        let outcome = if is_ref {
+            self.each_ref_type_indexed_by_property
+                .try_register(property_name.clone(), hash, type_)
+        } else {
+            self.non_ref_types_indexed_by_property
+                .try_register(property_name.clone(), hash, type_)
         };
-        if !present && let Some(start) = first_collision {
-            for i in start..len {
-                let entry = if is_ref {
-                    self.each_ref_type_indexed_by_property
-                        .get(&property_name)
-                        .and_then(|v| v.get(i))
-                        .copied()
-                } else {
-                    self.non_ref_types_indexed_by_property
-                        .get(&property_name)
-                        .and_then(|v| v.get(i))
-                        .copied()
-                };
-                if let Some((stored_hash, t)) = entry
-                    && stored_hash == hash
-                    && (t == type_ || type_.equals(self, ast, t))
-                {
-                    present = true;
-                    break;
-                }
+        let (start, len) = match outcome {
+            RegisterOutcome::AlreadyPresent => return,
+            RegisterOutcome::Inserted => {
+                self.property_registration_epoch += 1;
+                return;
+            }
+            RegisterOutcome::CheckCollision { start, len } => (start, len),
+        };
+        let mut present = false;
+        for i in start..len {
+            let entry = if is_ref {
+                self.each_ref_type_indexed_by_property
+                    .get_override_at(&property_name, i)
+            } else {
+                self.non_ref_types_indexed_by_property
+                    .get_override_at(&property_name, i)
+            };
+            if let Some((stored_hash, t)) = entry
+                && stored_hash == hash
+                && (t == type_ || type_.equals(self, ast, t))
+            {
+                present = true;
+                break;
             }
         }
         if !present {
             self.property_registration_epoch += 1;
             if is_ref {
                 self.each_ref_type_indexed_by_property
-                    .entry(property_name)
-                    .or_default()
-                    .push((hash, type_));
+                    .push_override(property_name, (hash, type_));
             } else {
                 self.non_ref_types_indexed_by_property
-                    .entry(property_name)
-                    .or_default()
-                    .push((hash, type_));
+                    .push_override(property_name, (hash, type_));
             }
         }
+    }
+
+    /// Rust-only (performance divergence): pre-reserves property storage and caches per-owner
+    /// registration metadata across batch `extern_inference::apply` insertions.
+    pub fn reserve_properties(&mut self, additional: usize) {
+        self.properties.reserve(additional);
+    }
+
+    /// Rust-only (performance divergence): pre-reserves `owner`'s property table before a batch
+    /// of declared properties (e.g. `window.X = X;` in `extern_inference::apply`).
+    pub fn reserve_owner_properties(&mut self, owner: TypeId, additional: usize) {
+        if let Some(proto) = self.prototype_data_opt_mut(owner) {
+            proto.properties.properties.reserve_additional(additional);
+        }
+    }
+
+    /// Rust-only (performance divergence): `define_declared_property` caching the resolved
+    /// registration target `(owner -> (target, is_ref, hash))` across consecutive properties on
+    /// the same non-union owner type.
+    pub fn define_declared_property_cached(
+        &mut self,
+        ast: &Ast,
+        owner: TypeId,
+        name: JsString,
+        type_: TypeId,
+        node: Option<NodeId>,
+        cache: &mut Option<(TypeId, TypeId, bool, i32)>,
+    ) -> bool {
+        let result = owner.define_property(
+            self,
+            ast,
+            crate::property::PropertyKey::String(name.clone()),
+            type_,
+            false,
+            node,
+        );
+        if let Some(&(cached_owner, target, is_ref, hash)) = cache.as_ref()
+            && cached_owner == owner
+        {
+            self.register_property_on_resolved_type(ast, name, target, is_ref, hash);
+            return result;
+        }
+        if owner.to_maybe_union_type(self).is_some() {
+            self.register_property_on_type(ast, name, owner);
+            return result;
+        }
+        let target = if self.is_object_literal_that_can_be_skipped(ast, owner) {
+            self.get_sentinel_object_literal(ast)
+        } else {
+            owner
+        };
+        let is_ref = target.to_maybe_object_type(self).is_some() && target.has_reference_name(self);
+        let hash = target.hash_code(self);
+        *cache = Some((owner, target, is_ref, hash));
+        self.register_property_on_resolved_type(ast, name, target, is_ref, hash);
+        result
     }
     // port: JSTypeRegistry#canPropertyBeDefined
     pub fn can_property_be_defined(
@@ -975,24 +1022,12 @@ impl JSTypeRegistry {
                 HasPropertyKind::ABSENT => PropDefinitionKind::UNKNOWN,
             };
         }
-        // Rust-only (performance divergence): index into the append-only property vectors without
-        // cloning them; most queries match on the very first entry.
-        let non_ref_len = self
+        // Rust-only (performance divergence): snapshot the registered types once into a small
+        // stack buffer (zero allocation for <= 4 types) instead of re-hashing on every iteration.
+        let non_ref = self
             .non_ref_types_indexed_by_property
-            .get(&property_name)
-            .map_or(0, |types| types.len());
-        let ref_len = self
-            .each_ref_type_indexed_by_property
-            .get(&property_name)
-            .map_or(0, |types| types.len());
-        for i in 0..non_ref_len {
-            let Some(&(_, alternative)) = self
-                .non_ref_types_indexed_by_property
-                .get(&property_name)
-                .and_then(|v| v.get(i))
-            else {
-                break;
-            };
+            .get_small(&property_name);
+        for &(_, alternative) in non_ref.iter() {
             let greatest_subtype = alternative.get_greatest_subtype(self, ast, type_);
             if !greatest_subtype.is_empty_type(self) {
                 if greatest_subtype.to_maybe_record_type(self).is_some()
@@ -1003,14 +1038,10 @@ impl JSTypeRegistry {
                 return PropDefinitionKind::LOOSE;
             }
         }
-        for i in 0..ref_len {
-            let Some(&(_, alternative)) = self
-                .each_ref_type_indexed_by_property
-                .get(&property_name)
-                .and_then(|v| v.get(i))
-            else {
-                break;
-            };
+        let ref_types = self
+            .each_ref_type_indexed_by_property
+            .get_small(&property_name);
+        for &(_, alternative) in ref_types.iter() {
             let greatest_subtype = alternative.get_greatest_subtype(self, ast, type_);
             if !greatest_subtype.is_empty_type(self) {
                 if greatest_subtype.to_maybe_record_type(self).is_some()
@@ -1039,9 +1070,7 @@ impl JSTypeRegistry {
         property_name: impl Into<JsString>,
     ) -> Vec<TypeId> {
         self.each_ref_type_indexed_by_property
-            .get(&property_name.into())
-            .map(|entries| entries.iter().map(|(_, type_)| *type_).collect())
-            .unwrap_or_default()
+            .get_types(&property_name.into())
     }
     // port: JSTypeRegistry#findCommonSuperObject
     pub fn find_common_super_object(&mut self, ast: &Ast, a: TypeId, b: TypeId) -> TypeId {
@@ -1229,11 +1258,11 @@ impl JSTypeRegistry {
             name_table_global_root: ast.new_node(Token::ROOT),
             non_nullable_type_names: IndexMap::<_, _>::default(),
             forward_declared_types,
-            non_ref_types_indexed_by_property: IndexMap::<_, _>::default(),
+            non_ref_types_indexed_by_property: PropertyTypeIndex::default(),
             sentinel_object_literal: None,
             properties_of_supertypes_in_unions: IndexSet::<_>::default(),
             dropped_properties_of_unions: IndexSet::<_>::default(),
-            each_ref_type_indexed_by_property: IndexMap::<_, _>::default(),
+            each_ref_type_indexed_by_property: PropertyTypeIndex::default(),
             property_registration_epoch: 0,
             prototype_mutation_epoch: 0,
             property_mutation_epoch: 0,
@@ -1335,6 +1364,23 @@ impl JSTypeRegistry {
             .entry(key)
             .or_default()
             .include(annotations);
+    }
+
+    #[inline]
+    pub(crate) fn note_property_access_annotations_for_prop(
+        &mut self,
+        id: PropertyId,
+        annotations: crate::property::PropertyAccessAnnotations,
+    ) {
+        let crate::property::PropertyKey::String(key) = &self.properties[id.0 as usize].name else {
+            return;
+        };
+        if let Some(existing) = self.property_access_annotations.get_mut(key) {
+            existing.include(annotations);
+        } else {
+            self.property_access_annotations
+                .insert(key.clone(), annotations);
+        }
     }
 
     #[inline]
@@ -1624,6 +1670,24 @@ impl JSTypeRegistry {
             .or_default()
             .insert(name);
     }
+    /// Rust-only (performance divergence): `identify_non_nullable_name` when the caller has
+    /// already resolved the declaring scope's root node without materializing a `StaticTypedScope`.
+    pub fn identify_non_nullable_name_for_root(
+        &mut self,
+        ast: &Ast,
+        scope_root: Option<NodeId>,
+        name: impl Into<JsString>,
+    ) {
+        let name = name.into();
+        let root = match scope_root {
+            Some(root) if !root.is_root(ast) && !root.is_script(ast) => root,
+            _ => self.name_table_global_root,
+        };
+        self.non_nullable_type_names
+            .entry(root)
+            .or_default()
+            .insert(name);
+    }
     // port: JSTypeRegistry#isNonNullableName
     pub fn is_non_nullable_name(
         &mut self,
@@ -1640,6 +1704,455 @@ impl JSTypeRegistry {
         self.non_nullable_type_names
             .get(&root)
             .is_some_and(|names| names.contains(&name))
+    }
+    /// Rust-only (performance divergence): `is_non_nullable_name` when the caller has already
+    /// resolved the declaring scope's root node without materializing a `StaticTypedScope`.
+    pub fn is_non_nullable_name_for_root(
+        &mut self,
+        ast: &Ast,
+        scope_root: Option<NodeId>,
+        name: impl Into<JsString>,
+    ) -> bool {
+        let name = name.into();
+        let root = match scope_root {
+            Some(root) if !root.is_root(ast) && !root.is_script(ast) => root,
+            _ => self.name_table_global_root,
+        };
+        self.note_lookup(|log| {
+            log.non_nullable.insert((root, name.clone()));
+        });
+        self.non_nullable_type_names
+            .get(&root)
+            .is_some_and(|names| names.contains(&name))
+    }
+    /// Rust-only (performance divergence): snapshot of `non_nullable_type_names` for
+    /// `CLOSURE_RS_DIRECT_FOFA=verify`.
+    pub fn non_nullable_type_names_snapshot(&self) -> Vec<(NodeId, Vec<JsString>)> {
+        let mut out: Vec<(NodeId, Vec<JsString>)> = self
+            .non_nullable_type_names
+            .iter()
+            .map(|(&root, set)| {
+                let mut names: Vec<JsString> = set.iter().cloned().collect();
+                names.sort();
+                (root, names)
+            })
+            .collect();
+        out.sort_by_key(|(root, _)| *root);
+        out
+    }
+    /// Rust-only (performance divergence): restores `non_nullable_type_names` after a
+    /// `CLOSURE_RS_DIRECT_FOFA=verify` reference pass.
+    pub fn restore_non_nullable_type_names(&mut self, snapshot: Vec<(NodeId, Vec<JsString>)>) {
+        self.non_nullable_type_names.clear();
+        for (root, names) in snapshot {
+            self.non_nullable_type_names
+                .insert(root, names.into_iter().collect());
+        }
+    }
+    /// Rust-only (performance divergence): exact read-only `is_unknown_type` using cached
+    /// `JSTypeData::unknown_state`. Returns `None` if lazy resolution or slow object inspection
+    /// is required.
+    #[inline]
+    pub fn is_unknown_type_ro(&self, ty: TypeId, depth: u8) -> Option<bool> {
+        let data = self.data(ty);
+        if data.unknown_state != crate::js_type::UNKNOWN_SLOW {
+            return Some(data.unknown_state == crate::js_type::UNKNOWN_TRUE);
+        }
+        if depth > 8 {
+            return None;
+        }
+        match &data.kind {
+            JSTypeKind::Union(u) if ty.is_resolved(self) || u.alternates_resolved_before_build => {
+                for &alt in u.alternates.iter() {
+                    match self.is_unknown_type_ro(alt, depth + 1) {
+                        Some(true) => return Some(true),
+                        Some(false) => {}
+                        None => return None,
+                    }
+                }
+                Some(false)
+            }
+            JSTypeKind::Templatized(t) => {
+                self.is_unknown_type_ro(t.proxy.referenced_type, depth + 1)
+            }
+            JSTypeKind::Named(n) if ty.is_resolved(self) => {
+                self.is_unknown_type_ro(n.proxy.referenced_type, depth + 1)
+            }
+            JSTypeKind::EnumElement(_) => Some(false),
+            JSTypeKind::InstanceObject(_)
+            | JSTypeKind::PrototypeObject(_)
+            | JSTypeKind::Function(_)
+            | JSTypeKind::Record(_)
+            | JSTypeKind::Enum(_) => match self.implicit_prototype_ro(ty)? {
+                None => (!crate::property_map::PropertyMap::may_have_secondary_parents(ty, self))
+                    .then_some(false),
+                Some(proto) if proto.is_native_object_type(self) => {
+                    (!crate::property_map::PropertyMap::may_have_secondary_parents(ty, self))
+                        .then_some(false)
+                }
+                Some(proto) => self.is_unknown_type_ro(proto, depth + 1),
+            },
+            _ => None,
+        }
+    }
+    /// Rust-only (performance divergence): read-only `get_implicit_prototype` that never lazily
+    /// allocates a prototype. Returns `None` when a prototype has not been materialized yet.
+    #[inline]
+    pub fn implicit_prototype_ro(&self, ty: TypeId) -> Option<Option<TypeId>> {
+        match &self.data(ty).kind {
+            JSTypeKind::PrototypeObject(p) => Some(p.implicit_prototype_fallback),
+            JSTypeKind::Record(r) => Some(r.prototype.implicit_prototype_fallback),
+            JSTypeKind::Enum(e) => Some(e.prototype.implicit_prototype_fallback),
+            JSTypeKind::Function(f) => Some(f.prototype.implicit_prototype_fallback),
+            JSTypeKind::InstanceObject(inst) => {
+                let ctor_data = self.function_data(inst.constructor);
+                let slot = ctor_data.prototype_slot?;
+                Some(Some(self.property(slot).type_))
+            }
+            _ => None,
+        }
+    }
+    #[inline]
+    fn super_class_constructor_ro(&self, ctor: TypeId) -> Option<Option<TypeId>> {
+        let ctor_data = self.function_data(ctor);
+        let slot = ctor_data.prototype_slot?;
+        let proto = self.property(slot).type_;
+        let super_proto = self.implicit_prototype_ro(proto)?;
+        Some(super_proto.and_then(|p| p.get_constructor(self)))
+    }
+    fn ctor_prop_access_ro(&self, mut ctor: TypeId, want_dict: bool) -> Option<bool> {
+        use crate::function_type::PropAccess;
+        for _ in 0..16 {
+            if want_dict {
+                if !ctor.is_constructor(self) {
+                    return Some(false);
+                }
+            } else if !ctor.has_instance_type(self) {
+                return Some(false);
+            }
+            let target = if want_dict {
+                PropAccess::DICT
+            } else {
+                PropAccess::STRUCT
+            };
+            match self.function_data(ctor).prop_access {
+                Some(pa) if pa == target => return Some(true),
+                Some(PropAccess::ANY) => match self.super_class_constructor_ro(ctor)? {
+                    Some(sup) if sup != ctor => ctor = sup,
+                    _ => return Some(false),
+                },
+                _ => return Some(false),
+            }
+        }
+        None
+    }
+    /// Rust-only (performance divergence): exact read-only `is_dict` / `is_struct`. Returns
+    /// `None` if lazy prototype materialization or deep resolution is required.
+    pub fn is_dict_or_struct_ro(&self, ty: TypeId, want_dict: bool, depth: u8) -> Option<bool> {
+        if depth > 8 {
+            return None;
+        }
+        match &self.data(ty).kind {
+            JSTypeKind::All(_)
+            | JSTypeKind::Boolean(_)
+            | JSTypeKind::BigInt(_)
+            | JSTypeKind::Null(_)
+            | JSTypeKind::Number(_)
+            | JSTypeKind::String(_)
+            | JSTypeKind::Symbol(_)
+            | JSTypeKind::KnownSymbol(_)
+            | JSTypeKind::Unknown(_)
+            | JSTypeKind::Void(_)
+            | JSTypeKind::Arrow(_) => Some(false),
+            JSTypeKind::Templatized(t) => {
+                self.is_dict_or_struct_ro(t.proxy.referenced_type, want_dict, depth + 1)
+            }
+            JSTypeKind::Named(n) if ty.is_resolved(self) => {
+                self.is_dict_or_struct_ro(n.proxy.referenced_type, want_dict, depth + 1)
+            }
+            JSTypeKind::Union(u) if ty.is_resolved(self) || u.alternates_resolved_before_build => {
+                for &alt in u.alternates.iter() {
+                    match self.is_dict_or_struct_ro(alt, want_dict, depth + 1) {
+                        Some(true) => return Some(true),
+                        Some(false) => {}
+                        None => return None,
+                    }
+                }
+                Some(false)
+            }
+            JSTypeKind::InstanceObject(d) => self.ctor_prop_access_ro(d.constructor, want_dict),
+            JSTypeKind::PrototypeObject(p) => Some(p.object.doc_info.as_deref().is_some_and(|d| {
+                if want_dict {
+                    d.makes_dicts()
+                } else {
+                    d.makes_structs()
+                }
+            })),
+            JSTypeKind::Record(r) => {
+                Some(r.prototype.object.doc_info.as_deref().is_some_and(|d| {
+                    if want_dict {
+                        d.makes_dicts()
+                    } else {
+                        d.makes_structs()
+                    }
+                }))
+            }
+            JSTypeKind::Enum(e) => Some(e.prototype.object.doc_info.as_deref().is_some_and(|d| {
+                if want_dict {
+                    d.makes_dicts()
+                } else {
+                    d.makes_structs()
+                }
+            })),
+            JSTypeKind::EnumElement(e) => Some(e.object.doc_info.as_deref().is_some_and(|d| {
+                if want_dict {
+                    d.makes_dicts()
+                } else {
+                    d.makes_structs()
+                }
+            })),
+            JSTypeKind::Function(f) => {
+                let ctor = self.get_native_type(JSTypeNative::FUNCTION_FUNCTION_TYPE);
+                if matches!(self.data(ctor).kind, JSTypeKind::Function(_)) {
+                    self.ctor_prop_access_ro(ctor, want_dict)
+                } else {
+                    Some(f.prototype.object.doc_info.as_deref().is_some_and(|d| {
+                        if want_dict {
+                            d.makes_dicts()
+                        } else {
+                            d.makes_structs()
+                        }
+                    }))
+                }
+            }
+            JSTypeKind::No(_) | JSTypeKind::NoObject(_) | JSTypeKind::NoResolved(_) => Some(false),
+            _ => None,
+        }
+    }
+    /// Rust-only (performance divergence): read-only property lookup along the primary prototype
+    /// chain of a non-templatized `InstanceObject`/`PrototypeObject`/`Record`. Returns
+    /// `Some(Some((prop_type, is_inferred)))` on a hit, `Some(None)` if definitively absent with
+    /// no secondary interface parents, or `None` if fallback is needed.
+    pub fn lookup_object_prop_ro(
+        &self,
+        obj_ty: TypeId,
+        name: &JsString,
+    ) -> Option<Option<(TypeId, bool)>> {
+        if !matches!(
+            self.data(obj_ty).kind,
+            JSTypeKind::InstanceObject(_) | JSTypeKind::PrototypeObject(_) | JSTypeKind::Record(_)
+        ) {
+            return None;
+        }
+        let mut cur = obj_ty;
+        for _ in 0..16 {
+            let map = cur.get_property_map(self);
+            if let Some(prop_id) = map.properties.get(name) {
+                let prop = self.property(prop_id);
+                return Some(Some((prop.type_, prop.inferred)));
+            }
+            if crate::property_map::PropertyMap::may_have_secondary_parents(cur, self) {
+                return None;
+            }
+            match self.implicit_prototype_ro(cur)? {
+                Some(next) if next != cur => cur = next,
+                _ => return Some(None),
+            }
+        }
+        None
+    }
+    /// Rust-only (performance divergence): sound read-only fast path for `SubtypeChecker::check`.
+    /// Returns `Some(true)` only when guaranteed identical to `sub.is_subtype_of_with_mode(sup,
+    /// mode) == true`, and `None` whenever full mutable subtype checking is required.
+    pub fn is_subtype_ro(
+        &self,
+        sub: TypeId,
+        sup: TypeId,
+        mode: crate::js_type::SubtypingMode,
+        depth: u8,
+    ) -> Option<bool> {
+        if sub == sup
+            && !matches!(
+                self.data(sub).kind,
+                JSTypeKind::Arrow(_) | JSTypeKind::Template(_)
+            )
+        {
+            return Some(true);
+        }
+        if sup.is_all_type(self)
+            || sub.is_no_type(self)
+            || self.is_unknown_type_ro(sup, depth) == Some(true)
+            || self.is_unknown_type_ro(sub, depth) == Some(true)
+        {
+            return Some(true);
+        }
+        if mode == crate::js_type::SubtypingMode::IGNORE_NULL_UNDEFINED
+            && (sub.is_null_type(self) || sub.is_void_type(self))
+        {
+            return Some(true);
+        }
+        if depth > 6 {
+            return None;
+        }
+        if let JSTypeKind::Named(n) = &self.data(sub).kind
+            && sub.is_resolved(self)
+        {
+            return self.is_subtype_ro(n.proxy.referenced_type, sup, mode, depth + 1);
+        }
+        if let JSTypeKind::Named(n) = &self.data(sup).kind
+            && sup.is_resolved(self)
+        {
+            return self.is_subtype_ro(sub, n.proxy.referenced_type, mode, depth + 1);
+        }
+        if let JSTypeKind::Union(u) = &self.data(sub).kind {
+            if sub.is_resolved(self) || u.alternates_resolved_before_build {
+                for &alt in u.alternates.iter() {
+                    if self.is_subtype_ro(alt, sup, mode, depth + 1) != Some(true) {
+                        return None;
+                    }
+                }
+                return Some(true);
+            }
+            return None;
+        }
+        if let JSTypeKind::Union(u) = &self.data(sup).kind {
+            if sup.is_resolved(self) || u.alternates_resolved_before_build {
+                for &alt in u.alternates.iter() {
+                    if self.is_subtype_ro(sub, alt, mode, depth + 1) == Some(true) {
+                        return Some(true);
+                    }
+                }
+            }
+            return None;
+        }
+        if let JSTypeKind::EnumElement(ee) = &self.data(sub).kind {
+            if let JSTypeKind::EnumElement(sup_ee) = &self.data(sup).kind {
+                if ee.enum_type == sup_ee.enum_type {
+                    return self.is_subtype_ro(
+                        ee.primitive_type,
+                        sup_ee.primitive_type,
+                        mode,
+                        depth + 1,
+                    );
+                }
+            } else {
+                return self.is_subtype_ro(ee.primitive_type, sup, mode, depth + 1);
+            }
+        }
+        let is_obj_kind = |ty: TypeId| {
+            matches!(
+                self.data(ty).kind,
+                JSTypeKind::InstanceObject(_)
+                    | JSTypeKind::PrototypeObject(_)
+                    | JSTypeKind::Function(_)
+                    | JSTypeKind::Record(_)
+                    | JSTypeKind::Enum(_)
+                    | JSTypeKind::Templatized(_)
+            )
+        };
+        if matches!(self.data(sub).kind, JSTypeKind::NoObject(_)) && is_obj_kind(sup) {
+            return Some(true);
+        }
+        let native_obj = self.get_native_type(JSTypeNative::OBJECT_TYPE);
+        if sup == native_obj && is_obj_kind(sub) {
+            return Some(true);
+        }
+        // Nominal prototype-chain subtyping for non-templatized supertype InstanceObject.
+        if let JSTypeKind::InstanceObject(sup_inst) = &self.data(sup).kind
+            && sup.get_template_param_count(self) == 0
+        {
+            let sup_ctor_data = self.function_data(sup_inst.constructor);
+            if !sup_ctor_data.is_structural_interface
+                && let Some(sup_proto_slot) = sup_ctor_data.prototype_slot
+            {
+                let sup_proto = self.property(sup_proto_slot).type_;
+                let sub_raw = match &self.data(sub).kind {
+                    JSTypeKind::InstanceObject(_) => Some(sub),
+                    JSTypeKind::Templatized(t)
+                        if matches!(
+                            self.data(t.proxy.referenced_type).kind,
+                            JSTypeKind::InstanceObject(_)
+                        ) =>
+                    {
+                        Some(t.proxy.referenced_type)
+                    }
+                    _ => None,
+                };
+                if let Some(sub_raw) = sub_raw {
+                    let mut cur = self.implicit_prototype_ro(sub_raw)?;
+                    for _ in 0..16 {
+                        let Some(proto) = cur else {
+                            break;
+                        };
+                        if proto == sup_proto {
+                            return Some(true);
+                        }
+                        cur = self.implicit_prototype_ro(proto)?;
+                    }
+                }
+            }
+        }
+        None
+    }
+    /// Rust-only (performance divergence): conservative read-only check matching
+    /// `WellFormedTemplatizedTypeVerifier`, including `TemplatizedType`s whose template bounds
+    /// are trivially satisfied (e.g. `Array<T>`, `Map<K, V>`, `Promise<T>`). Returns `false` if
+    /// full mutable verification is required.
+    pub fn is_well_formed_templatized_ro(&self, ty: TypeId, depth: u8) -> bool {
+        if depth > 8 {
+            return false;
+        }
+        match &self.data(ty).kind {
+            JSTypeKind::Template(_) => false,
+            JSTypeKind::Templatized(t) => {
+                let tmap = t.proxy.referenced_type.get_template_type_map(self);
+                let keys = tmap.get_template_keys();
+                for (i, &assigned) in t.template_types.iter().enumerate() {
+                    if let Some(&tkey) = keys.get(i) {
+                        let bound = crate::template_type::TemplateType::get_bound(tkey, self);
+                        if self.is_subtype_ro(
+                            assigned,
+                            bound,
+                            crate::js_type::SubtypingMode::NORMAL,
+                            depth + 1,
+                        ) != Some(true)
+                        {
+                            return false;
+                        }
+                    }
+                }
+                true
+            }
+            JSTypeKind::Named(named) => {
+                self.is_well_formed_templatized_ro(named.proxy.referenced_type, depth + 1)
+            }
+            JSTypeKind::EnumElement(ee) => {
+                self.is_well_formed_templatized_ro(ee.primitive_type, depth + 1)
+            }
+            JSTypeKind::Function(_) => {
+                if !self.is_well_formed_templatized_ro(ty.get_return_type(self), depth + 1) {
+                    return false;
+                }
+                for param in ty.get_parameters_ref(self) {
+                    if !self.is_well_formed_templatized_ro(param.get_jstype(), depth + 1) {
+                        return false;
+                    }
+                }
+                true
+            }
+            JSTypeKind::Union(u) => {
+                if !ty.is_resolved(self) && !u.alternates_resolved_before_build {
+                    return false;
+                }
+                for &alt in u.alternates.iter() {
+                    if !self.is_well_formed_templatized_ro(alt, depth + 1) {
+                        return false;
+                    }
+                }
+                true
+            }
+            _ => true,
+        }
     }
     /// Rust-only (performance divergence): false when `is_non_nullable_name` of `name` is false
     /// in every scope (no scope root has the name and no lookup log is kept), so a caller whose
@@ -2176,7 +2689,7 @@ impl JSTypeRegistry {
         NamedTypeBuilder::new(self, reference)
             .set_scope(scope)
             .set_resolution_kind(ResolutionKind::TYPE_NAME)
-            .set_error_reporting_location(source_name, lineno, charno)
+            .set_error_reporting_location(Arc::<str>::from(source_name.into()), lineno, charno)
             .build(self, ast)
     }
     // port: JSTypeRegistry#getType(StaticTypedScope,String,String,int,int)

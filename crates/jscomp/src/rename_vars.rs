@@ -21,16 +21,19 @@
 //! and also to obfuscate the code.
 use crate::{
     AbstractCompiler,
-    abstract_scope::{ImplicitVar, view_is_made_by_scope},
+    abstract_scope::ImplicitVar,
     change_tracker::ChangeTracker,
     coding_convention::CodingConvention,
     compiler_pass::CompilerPass,
+    default_name_generator::DefaultNameGenerator,
     make_declared_names_unique::ContextualRenameInverter,
     name_generator::{NameGenerator, ReservedNames},
     node_traversal::{Callback, NodeTraversal, ScopedCallback},
     node_util::NodeUtil,
     parallel_parse,
+    reference_collector::ReferenceCollector,
     scope::{ScopeArena, ScopeId},
+    source_file::{bundled_externs::ScriptNames, bundled_script::BundledScript},
     syntactic_scope_cache::SyntacticScopeCache,
     syntactic_scope_creator::SyntacticScopeCreator,
     var::VarId,
@@ -40,7 +43,7 @@ use closure_rhino::fast_hash::{IndexMap, IndexSet, LookupMap, LookupSet};
 use closure_rhino::{
     check_state,
     js_string::JsString,
-    node::{Ast, NodeId},
+    node::{Ast, NodeId, SnapshotUse},
     rhino_string_pool::RhinoStringPool,
     token::Token,
 };
@@ -251,15 +254,35 @@ impl RenameVars {
     pub fn process(&mut self, compiler: &mut AbstractCompiler, externs: NodeId, root: NodeId) {
         // The passes before gave most local variables their old names back.
         SyntacticScopeCache::drain_changes_coarsely(compiler);
-        self.extern_names = NodeUtil::collect_extern_variable_names(compiler, externs);
+        let mode = *RENAME_VARS_PARALLEL_MODE;
+        self.extern_names = if mode == RenameVarsParallelMode::Off {
+            NodeUtil::collect_extern_variable_names(compiler, externs)
+        } else {
+            let fast_ext = collect_extern_variable_names_fast(compiler, externs);
+            if mode == RenameVarsParallelMode::Verify {
+                let expected = NodeUtil::collect_extern_variable_names(compiler, externs);
+                assert_eq!(
+                    fast_ext.len(),
+                    expected.len(),
+                    "CLOSURE_RS_RENAME_VARS_PARALLEL=verify: extern_names len mismatch"
+                );
+                for name in &expected {
+                    assert!(
+                        fast_ext.contains(name),
+                        "CLOSURE_RS_RENAME_VARS_PARALLEL=verify: missing extern name {name}"
+                    );
+                }
+            }
+            fast_ext
+        };
 
         // Do variable reference counting.
         // Rust-only (performance divergence): collect per-unit variable references in parallel on
         // `&Ast` worker threads and merge in exact traversal order, preserving `order_of_occurrence`
         // and local temporary indices.
-        let mode = *RENAME_VARS_PARALLEL_MODE;
         let can_parallel = mode != RenameVarsParallelMode::Off
             && (root.is_root(compiler) || root.is_script(compiler));
+        let mut parallel_rewrite_batches: Option<Vec<MergedVarsBatch>> = None;
         if can_parallel {
             let units = collect_rename_vars_units(&compiler.ast, root);
             let total_weight: u64 = units
@@ -317,8 +340,6 @@ impl RenameVars {
 
                     // Verify parallel worker output matches serial bit-for-bit.
                     if let Some(worker_batches) = parallel_batches {
-                        let mut p_global = Vec::new();
-                        let mut p_local = Vec::new();
                         let mut p_temp = Vec::new();
                         let mut p_pseudo = self
                             .pseudo_name_map
@@ -327,11 +348,9 @@ impl RenameVars {
                         let mut p_count = 0i32;
                         let mut p_assignments = IndexMap::<JsString, Assignment>::default();
                         let mut p_deuniquify = Vec::new();
-                        merge_parallel_events(
+                        let merged = merge_parallel_events(
                             compiler,
                             worker_batches,
-                            &mut p_global,
-                            &mut p_local,
                             &mut p_temp,
                             &mut p_pseudo,
                             &mut p_reserved,
@@ -340,6 +359,36 @@ impl RenameVars {
                             false,
                             Some(&mut p_deuniquify),
                         );
+                        let mut p_global = Vec::new();
+                        let mut p_local = Vec::new();
+                        for b in &merged {
+                            for g in &b.global_nodes {
+                                p_global.push(RenamedVarNode {
+                                    node: g.node,
+                                    assign_idx: b.named_remap[g.local_idx as usize],
+                                    change_scope: g.change_scope,
+                                    extra_fn_decl_scope: g.extra_fn_decl_scope,
+                                });
+                            }
+                            for l in &b.local_nodes {
+                                let assign_idx = if let Ok(slot) = usize::try_from(l.temp_index) {
+                                    p_temp[slot].unwrap() as u32
+                                } else {
+                                    let tmp = JsString::from(format!(
+                                        "{}{}",
+                                        Self::LOCAL_VAR_PREFIX,
+                                        l.temp_index
+                                    ));
+                                    p_assignments.get_index_of(&tmp).unwrap() as u32
+                                };
+                                p_local.push(RenamedVarNode {
+                                    node: l.node,
+                                    assign_idx,
+                                    change_scope: l.change_scope,
+                                    extra_fn_decl_scope: l.extra_fn_decl_scope,
+                                });
+                            }
+                        }
                         assert_eq!(
                             p_count, self.assignment_count,
                             "CLOSURE_RS_RENAME_VARS_PARALLEL=verify: assignment_count mismatch"
@@ -446,11 +495,9 @@ impl RenameVars {
                 };
                 if let Some(worker_batches) = worker_batches {
                     let mut reserved_names = self.reserved_names.write().unwrap();
-                    merge_parallel_events(
+                    let merged = merge_parallel_events(
                         compiler,
                         worker_batches,
-                        &mut self.global_name_nodes,
-                        &mut self.local_name_nodes,
                         &mut self.local_temp_assignments,
                         &mut self.pseudo_name_map,
                         &mut reserved_names,
@@ -459,6 +506,7 @@ impl RenameVars {
                         true,
                         None,
                     );
+                    parallel_rewrite_batches = Some(merged);
                     // Make sure that new names don't overlap with extern names.
                     reserved_names.extend(self.extern_names.iter().cloned());
                 } else {
@@ -499,25 +547,178 @@ impl RenameVars {
             }
         };
 
-        // Rename the globals!
-        for i in 0..self.global_name_nodes.len() {
-            let entry = self.global_name_nodes[i];
-            let new_name = self.get_new_global_name(entry.node, entry.assign_idx as usize);
-            Self::set_name_and_report_dedup(compiler, entry, new_name, &mut report_cs);
-        }
-
-        // Rename the locals!
-        for i in 0..self.local_name_nodes.len() {
-            let entry = self.local_name_nodes[i];
-            let new_name = self.get_new_local_name(entry.node, entry.assign_idx as usize);
-            if new_name.is_some() {
+        if let Some(ref merged_batches) = parallel_rewrite_batches
+            && self.pseudo_name_map.is_none()
+        {
+            // Compact L1/L2-resident new-name tables: avoid indexing `self.assignments` and avoid
+            // comparing `old_name == new_name` on every node.
+            let assign_new_names: Vec<Option<JsString>> = self
+                .assignments
+                .values()
+                .map(|a| {
+                    a.new_name
+                        .as_ref()
+                        .filter(|new_name| **new_name != a.old_name)
+                        .cloned()
+                })
+                .collect();
+            let mut local_temp_new_names: Vec<Option<JsString>> =
+                Vec::with_capacity(self.local_temp_assignments.len());
+            let mut has_self_mapped_temp = false;
+            for &slot in &self.local_temp_assignments {
+                if let Some(a_idx) = slot {
+                    if let Some(ref nn) = assign_new_names[a_idx] {
+                        local_temp_new_names.push(Some(nn.clone()));
+                    } else {
+                        has_self_mapped_temp = true;
+                        local_temp_new_names.push(None);
+                    }
+                } else {
+                    local_temp_new_names.push(None);
+                }
+            }
+            // Pass 1: Rename globals (per-batch L1-resident slice; `old_name != new_name` already
+            // checked per assignment).
+            let mut batch_new: Vec<Option<&JsString>> = Vec::new();
+            for batch in merged_batches {
+                if batch.global_nodes.is_empty() {
+                    continue;
+                }
+                batch_new.clear();
+                batch_new.extend(
+                    batch
+                        .named_remap
+                        .iter()
+                        .map(|&a_idx| assign_new_names[a_idx as usize].as_ref()),
+                );
+                for entry in &batch.global_nodes {
+                    if let Some(new_name) = batch_new[entry.local_idx as usize] {
+                        entry.node.set_string(compiler, new_name.clone());
+                        if let Some(cs) = entry.change_scope {
+                            report_cs(compiler, cs);
+                            if let Some(extra) = entry.extra_fn_decl_scope {
+                                report_cs(compiler, extra);
+                            }
+                        } else {
+                            compiler.report_change_to_enclosing_scope(entry.node);
+                            let parent = entry.node.get_parent(compiler).unwrap();
+                            if parent.is_function(compiler)
+                                && NodeUtil::is_function_declaration(compiler, parent)
+                            {
+                                compiler.report_change_to_enclosing_scope(parent);
+                            }
+                        }
+                    }
+                }
+            }
+            // Pass 2: Rename locals (indexed directly by `temp_index` into L1-resident table).
+            for batch in merged_batches {
+                for entry in &batch.local_nodes {
+                    let new_name_opt: Option<&JsString> =
+                        if let Ok(slot) = usize::try_from(entry.temp_index) {
+                            local_temp_new_names.get(slot).and_then(|o| o.as_ref())
+                        } else {
+                            let tmp = JsString::from(format!(
+                                "{}{}",
+                                Self::LOCAL_VAR_PREFIX,
+                                entry.temp_index
+                            ));
+                            self.assignments
+                                .get_index_of(&tmp)
+                                .and_then(|idx| assign_new_names[idx].as_ref())
+                        };
+                    if let Some(new_name) = new_name_opt {
+                        if *new_name != *entry.node.get_string_ref(compiler) {
+                            entry.node.set_string(compiler, new_name.clone());
+                            if let Some(cs) = entry.change_scope {
+                                report_cs(compiler, cs);
+                                if let Some(extra) = entry.extra_fn_decl_scope {
+                                    report_cs(compiler, extra);
+                                }
+                            } else {
+                                compiler.report_change_to_enclosing_scope(entry.node);
+                                let parent = entry.node.get_parent(compiler).unwrap();
+                                if parent.is_function(compiler)
+                                    && NodeUtil::is_function_declaration(compiler, parent)
+                                {
+                                    compiler.report_change_to_enclosing_scope(parent);
+                                }
+                            }
+                        }
+                    } else if has_self_mapped_temp {
+                        let temp_name = JsString::from(format!(
+                            "{}{}",
+                            Self::LOCAL_VAR_PREFIX,
+                            entry.temp_index
+                        ));
+                        if temp_name != *entry.node.get_string_ref(compiler) {
+                            entry.node.set_string(compiler, temp_name);
+                        }
+                    }
+                }
+            }
+        } else if let Some(merged_batches) = parallel_rewrite_batches {
+            // Pseudo-name mode with parallel batches.
+            for batch in &merged_batches {
+                for g in &batch.global_nodes {
+                    let assign_idx = batch.named_remap[g.local_idx as usize];
+                    let entry = RenamedVarNode {
+                        node: g.node,
+                        assign_idx,
+                        change_scope: g.change_scope,
+                        extra_fn_decl_scope: g.extra_fn_decl_scope,
+                    };
+                    let new_name = self.get_new_global_name(entry.node, assign_idx as usize);
+                    Self::set_name_and_report_dedup(compiler, entry, new_name, &mut report_cs);
+                }
+            }
+            for batch in &merged_batches {
+                for l in &batch.local_nodes {
+                    let assign_idx = if let Ok(slot) = usize::try_from(l.temp_index) {
+                        self.local_temp_assignments[slot].unwrap()
+                    } else {
+                        let tmp =
+                            JsString::from(format!("{}{}", Self::LOCAL_VAR_PREFIX, l.temp_index));
+                        self.assignments.get_index_of(&tmp).unwrap()
+                    };
+                    let entry = RenamedVarNode {
+                        node: l.node,
+                        assign_idx: assign_idx as u32,
+                        change_scope: l.change_scope,
+                        extra_fn_decl_scope: l.extra_fn_decl_scope,
+                    };
+                    let new_name = self.get_new_local_name(entry.node, assign_idx);
+                    if new_name.is_some() {
+                        Self::set_name_and_report_dedup(compiler, entry, new_name, &mut report_cs);
+                    } else {
+                        let temp_name = self.assignments[assign_idx].old_name.clone();
+                        if temp_name != *entry.node.get_string_ref(compiler) {
+                            entry.node.set_string(compiler, temp_name);
+                        }
+                    }
+                }
+            }
+        } else {
+            // Rename the globals!
+            for i in 0..self.global_name_nodes.len() {
+                let entry = self.global_name_nodes[i];
+                let new_name = self.get_new_global_name(entry.node, entry.assign_idx as usize);
                 Self::set_name_and_report_dedup(compiler, entry, new_name, &mut report_cs);
-            } else {
-                // Edge case: `prev_used_rename_map` mapped the temp name to itself;
-                // Java leaves the temporary name on the node without reporting a change.
-                let temp_name = self.assignments[entry.assign_idx as usize].old_name.clone();
-                if temp_name != *entry.node.get_string_ref(compiler) {
-                    entry.node.set_string(compiler, temp_name);
+            }
+
+            // Rename the locals!
+            for i in 0..self.local_name_nodes.len() {
+                let entry = self.local_name_nodes[i];
+                let new_name = self.get_new_local_name(entry.node, entry.assign_idx as usize);
+                if new_name.is_some() {
+                    Self::set_name_and_report_dedup(compiler, entry, new_name, &mut report_cs);
+                } else {
+                    // Edge case: `prev_used_rename_map` mapped the temp name to itself;
+                    // Java leaves the temporary name on the node without reporting a change.
+                    let temp_name = self.assignments[entry.assign_idx as usize].old_name.clone();
+                    if temp_name != *entry.node.get_string_ref(compiler) {
+                        entry.node.set_string(compiler, temp_name);
+                    }
                 }
             }
         }
@@ -661,31 +862,61 @@ impl RenameVars {
         let mut pending_assignments: Vec<usize> = Vec::new();
         let mut generated_names_for_assignments: Vec<JsString> = Vec::new();
 
-        for &a in vars_to_rename {
-            if self.assignments[a].new_name.is_some() {
-                continue;
+        if local_name_generator.is_none()
+            && let Some(dng) = (&mut *self.name_generator as &mut dyn std::any::Any)
+                .downcast_mut::<DefaultNameGenerator>()
+        {
+            let needed = vars_to_rename
+                .iter()
+                .filter(|&&a| {
+                    self.assignments[a].new_name.is_none()
+                        && !self.extern_names.contains(&self.assignments[a].old_name)
+                })
+                .count();
+            let mut batch_names = Vec::with_capacity(needed);
+            dng.generate_next_names_interned(needed, &mut batch_names, true);
+            let mut gen_iter = batch_names.into_iter();
+            for &a in vars_to_rename {
+                if self.assignments[a].new_name.is_some()
+                    || self.extern_names.contains(&self.assignments[a].old_name)
+                {
+                    continue;
+                }
+                let new_name = gen_iter.next().unwrap();
+                if self.assignments[a].is_local {
+                    self.finalize_name_assignment(a, new_name);
+                } else {
+                    pending_assignments.push(a);
+                    generated_names_for_assignments.push(new_name);
+                }
             }
+        } else {
+            for &a in vars_to_rename {
+                if self.assignments[a].new_name.is_some() {
+                    continue;
+                }
 
-            if self.extern_names.contains(&self.assignments[a].old_name) {
-                continue;
-            }
+                if self.extern_names.contains(&self.assignments[a].old_name) {
+                    continue;
+                }
 
-            let new_name;
-            if self.assignments[a].is_local {
-                // For local variable, we make the assignment right away.
-                new_name = match &mut local_name_generator {
-                    Some(local_name_generator) => local_name_generator.generate_next_name(),
-                    None => self.name_generator.generate_next_name(),
-                };
-                self.finalize_name_assignment(a, new_name.clone());
-            } else {
-                // For non-local variable, delay finalizing the name assignment
-                // until we know how many new names we'll have of length 2, 3, etc.
-                new_name = self.name_generator.generate_next_name();
-                pending_assignments.push(a);
-                generated_names_for_assignments.push(new_name.clone());
+                let new_name;
+                if self.assignments[a].is_local {
+                    // For local variable, we make the assignment right away.
+                    new_name = match &mut local_name_generator {
+                        Some(local_name_generator) => local_name_generator.generate_next_name(),
+                        None => self.name_generator.generate_next_name(),
+                    };
+                    self.finalize_name_assignment(a, new_name.clone());
+                } else {
+                    // For non-local variable, delay finalizing the name assignment
+                    // until we know how many new names we'll have of length 2, 3, etc.
+                    new_name = self.name_generator.generate_next_name();
+                    pending_assignments.push(a);
+                    generated_names_for_assignments.push(new_name.clone());
+                }
+                self.reserved_names.write().unwrap().insert(new_name);
             }
-            self.reserved_names.write().unwrap().insert(new_name);
         }
 
         // Now that we have a list of generated names, and a list of variable
@@ -1183,28 +1414,107 @@ impl ScopedCallback for ProcessVars<'_> {
 // Rust-only (performance divergence): parallel ProcessVars on `&Ast` workers.
 // ---------------------------------------------------------------------------
 
+/// Rust-only (performance divergence): reads precomputed `BundledScript` / `ScriptNames` for
+/// unchanged bundled extern scripts and runs `ReferenceCollector` ONLY on non-bundled or
+/// appended user extern scripts, avoiding re-traversing ~300K bundled browser extern AST nodes
+/// whenever a user extern file contains non-empty function bodies.
+fn collect_extern_variable_names_fast(
+    compiler: &mut AbstractCompiler,
+    externs: NodeId,
+) -> IndexSet<JsString> {
+    let mut names = IndexSet::<JsString>::default();
+    let mut rc_scripts: Vec<NodeId> = Vec::new();
+    let mut saw_bundled = false;
+    {
+        let ast = &compiler.ast;
+        let mut script = externs.get_first_child(ast);
+        while let Some(s) = script {
+            if !s.is_script(ast) {
+                return NodeUtil::collect_extern_variable_names(compiler, externs);
+            }
+            if let Some(record) = ast.parsed_script_record_with_generated::<BundledScript>(
+                s,
+                SnapshotUse::SyntaxAndNonParamNames,
+            ) && let Some(declared) = record.data.declared_var_names
+            {
+                saw_bundled = true;
+                if record.rest.is_none() {
+                    if let Some(nodes) = ScriptNames::of(ast, s, record.data) {
+                        names.extend(nodes.globals().map(|name| name.get_string(ast)));
+                    } else {
+                        names.extend(
+                            declared
+                                .iter()
+                                .map(|&name| RhinoStringPool::add_or_get_str(name)),
+                        );
+                    }
+                } else {
+                    rc_scripts.push(s);
+                }
+            } else {
+                rc_scripts.push(s);
+            }
+            script = s.get_next(ast);
+        }
+    }
+    if !saw_bundled {
+        return NodeUtil::collect_extern_variable_names(compiler, externs);
+    }
+    for s in rc_scripts {
+        let mut scope_creator = SyntacticScopeCreator::new();
+        let mut refs = ReferenceCollector::new(
+            compiler,
+            ReferenceCollector::DO_NOTHING_BEHAVIOR,
+            &mut scope_creator,
+        );
+        refs.process(compiler, s);
+        for v in refs.get_all_symbols() {
+            if !v.is_param(compiler) {
+                names.insert(v.get_name(compiler));
+            }
+        }
+    }
+    names
+}
+
 #[derive(Clone, Copy)]
-enum RenameVarEvent {
-    Deuniquify(NodeId),
-    LocalTemp {
-        node: NodeId,
-        temp_index: i32,
-        change_scope: Option<NodeId>,
-        extra_fn_decl_scope: Option<NodeId>,
-    },
-    Named {
-        node: NodeId,
-        local_idx: u32,
-        change_scope: Option<NodeId>,
-        extra_fn_decl_scope: Option<NodeId>,
-    },
-    PseudoOnly(NodeId),
+enum FirstVarOrder {
+    LocalTemp(i32),
+    Named(u32),
+}
+
+#[derive(Clone, Copy)]
+struct WorkerLocalNode {
+    node: NodeId,
+    temp_index: i32,
+    change_scope: Option<NodeId>,
+    extra_fn_decl_scope: Option<NodeId>,
+}
+
+#[derive(Clone, Copy)]
+struct WorkerNamedNode {
+    node: NodeId,
+    local_idx: u32,
+    change_scope: Option<NodeId>,
+    extra_fn_decl_scope: Option<NodeId>,
 }
 
 struct WorkerVarsResult {
-    events: Vec<RenameVarEvent>,
+    first_orders: Vec<FirstVarOrder>,
+    temp_counts: Vec<i32>,
+    neg_temp_counts: LookupMap<i32, i32>,
+    local_named: Vec<(JsString, i32)>,
+    local_nodes: Vec<WorkerLocalNode>,
+    global_nodes: Vec<WorkerNamedNode>,
+    deuniquify_nodes: Vec<NodeId>,
+    pseudo_nodes: Vec<NodeId>,
     local_reserved: IndexSet<JsString>,
-    local_named: IndexSet<JsString>,
+}
+
+struct MergedVarsBatch {
+    local_nodes: Vec<WorkerLocalNode>,
+    global_nodes: Vec<WorkerNamedNode>,
+    named_remap: Vec<u32>,
 }
 
 fn verify_renamed_var_change_scopes(ast: &Ast, entry: RenamedVarNode) {
@@ -1237,15 +1547,73 @@ struct RenameVarsBatch {
     weight: u64,
 }
 
-fn collect_global_var_names(compiler: &mut AbstractCompiler, root: NodeId) -> LookupSet<JsString> {
+const MAX_GLOBAL_VAR_POOL_BIT_ID: u32 = 1 << 20;
+
+struct GlobalVarFilter {
+    pool_bits: Vec<u64>,
+    max_bit_id: u32,
+    all_in_bits: bool,
+    fallback: LookupSet<JsString>,
+}
+
+impl GlobalVarFilter {
+    #[inline]
+    fn contains(&self, name: &JsString) -> bool {
+        if let Some(id) = name.interned_pool_id() {
+            if id < self.max_bit_id {
+                let hit = (self.pool_bits[(id >> 6) as usize] & (1u64 << (id & 63))) != 0;
+                if hit || self.all_in_bits {
+                    return hit;
+                }
+            } else if self.all_in_bits {
+                return false;
+            }
+        }
+        self.fallback.contains(name)
+    }
+}
+
+fn collect_global_var_names(compiler: &mut AbstractCompiler, root: NodeId) -> GlobalVarFilter {
     let global_scope = SyntacticScopeCreator::new().create_scope(compiler, root, None);
     let arena = ScopeArena::read(compiler);
     let vars = &arena.scopes[global_scope.index()].abstract_scope.vars;
     let mut names = LookupSet::with_capacity(vars.len());
+    let mut max_id = 0u32;
+    let mut has_any = false;
+    let mut all_in_bits = true;
     for (name, _) in vars.iter() {
+        if let Some(id) = name.interned_pool_id()
+            && id < MAX_GLOBAL_VAR_POOL_BIT_ID
+        {
+            has_any = true;
+            if id > max_id {
+                max_id = id;
+            }
+        } else {
+            all_in_bits = false;
+        }
         names.insert(name.clone());
     }
-    names
+    let (pool_bits, max_bit_id) = if has_any {
+        let limit = max_id + 1;
+        let mut bits = vec![0u64; ((limit as usize) + 63) >> 6];
+        for (name, _) in vars.iter() {
+            if let Some(id) = name.interned_pool_id()
+                && id < limit
+            {
+                bits[(id >> 6) as usize] |= 1u64 << (id & 63);
+            }
+        }
+        (bits, limit)
+    } else {
+        (Vec::new(), 0)
+    };
+    GlobalVarFilter {
+        pool_bits,
+        max_bit_id,
+        all_in_bits,
+        fallback: names,
+    }
 }
 
 /// Collects top-level units under `root` whose local scopes are independent of one another:
@@ -1322,7 +1690,7 @@ fn pack_rename_vars_batches(
 fn run_worker_batch(
     ast: &Ast,
     coding_convention: &dyn CodingConvention,
-    global_vars: &LookupSet<JsString>,
+    global_vars: &GlobalVarFilter,
     units: &[NodeId],
     local_renaming_only: bool,
     prefer_stable_names: bool,
@@ -1341,10 +1709,18 @@ fn run_worker_batch(
         current_change_scope: None,
         pending_fn_decl_outer_cs: None,
         frames: Vec::new(),
+        named_pool_map: LookupMap::default(),
+        named_other_map: LookupMap::default(),
         out: WorkerVarsResult {
-            events: Vec::new(),
+            first_orders: Vec::new(),
+            temp_counts: Vec::new(),
+            neg_temp_counts: LookupMap::default(),
+            local_named: Vec::new(),
+            local_nodes: Vec::new(),
+            global_nodes: Vec::new(),
+            deuniquify_nodes: Vec::new(),
+            pseudo_nodes: Vec::new(),
             local_reserved: IndexSet::default(),
-            local_named: IndexSet::default(),
         },
     };
     for &unit in units {
@@ -1360,7 +1736,7 @@ fn run_worker_batch(
 fn run_parallel_process_vars(
     ast: &Ast,
     coding_convention: &dyn CodingConvention,
-    global_vars: &LookupSet<JsString>,
+    global_vars: &GlobalVarFilter,
     batches: &[RenameVarsBatch],
     threads: usize,
     local_renaming_only: bool,
@@ -1411,8 +1787,6 @@ fn run_parallel_process_vars(
 fn merge_parallel_events(
     compiler: &mut AbstractCompiler,
     batches: Vec<WorkerVarsResult>,
-    global_name_nodes: &mut Vec<RenamedVarNode>,
-    local_name_nodes: &mut Vec<RenamedVarNode>,
     local_temp_assignments: &mut Vec<Option<usize>>,
     pseudo_name_map: &mut Option<IndexMap<NodeId, JsString>>,
     reserved_names: &mut IndexSet<JsString>,
@@ -1420,87 +1794,67 @@ fn merge_parallel_events(
     assignments: &mut IndexMap<JsString, Assignment>,
     apply_deuniquify: bool,
     mut deuniquified_log: Option<&mut Vec<NodeId>>,
-) {
-    let mut named_remap: Vec<u32> = Vec::new();
+) -> Vec<MergedVarsBatch> {
+    let mut merged = Vec::with_capacity(batches.len());
     for batch in batches {
         for name in batch.local_reserved {
             if !reserved_names.contains(&name) {
                 reserved_names.insert(name);
             }
         }
-        named_remap.clear();
-        named_remap.resize(batch.local_named.len(), u32::MAX);
-        for event in batch.events {
-            match event {
-                RenameVarEvent::Deuniquify(n) => {
-                    if let Some(log) = deuniquified_log.as_mut() {
-                        log.push(n);
-                    }
-                    if apply_deuniquify {
-                        let name = n.get_string(compiler);
-                        let new_name = ContextualRenameInverter::get_original_name(&name);
-                        if new_name != name {
-                            n.set_string(compiler, new_name);
-                        }
-                    }
+        for n in batch.deuniquify_nodes {
+            if let Some(log) = deuniquified_log.as_mut() {
+                log.push(n);
+            }
+            if apply_deuniquify {
+                let name = n.get_string(compiler);
+                let new_name = ContextualRenameInverter::get_original_name(&name);
+                if new_name != name {
+                    n.set_string(compiler, new_name);
                 }
-                RenameVarEvent::LocalTemp {
-                    node,
-                    temp_index,
-                    change_scope,
-                    extra_fn_decl_scope,
-                } => {
-                    if let Some(pseudo) = pseudo_name_map.as_mut() {
-                        RenameVars::record_pseudo_name(pseudo, compiler, node);
-                    }
+            }
+        }
+        if let Some(pseudo) = pseudo_name_map.as_mut() {
+            for n in batch.pseudo_nodes {
+                RenameVars::record_pseudo_name(pseudo, compiler, n);
+            }
+        }
+        let mut named_remap = vec![u32::MAX; batch.local_named.len()];
+        for order in batch.first_orders {
+            match order {
+                FirstVarOrder::LocalTemp(temp_index) => {
+                    let count = if let Ok(slot) = usize::try_from(temp_index) {
+                        batch.temp_counts[slot]
+                    } else {
+                        *batch.neg_temp_counts.get(&temp_index).unwrap()
+                    };
                     let assign_idx = RenameVars::inc_local_temp_count(
                         assignments,
                         assignment_count,
                         local_temp_assignments,
                         temp_index,
                     );
-                    local_name_nodes.push(RenamedVarNode {
-                        node,
-                        assign_idx: assign_idx as u32,
-                        change_scope,
-                        extra_fn_decl_scope,
-                    });
-                }
-                RenameVarEvent::Named {
-                    node,
-                    local_idx,
-                    change_scope,
-                    extra_fn_decl_scope,
-                } => {
-                    if let Some(pseudo) = pseudo_name_map.as_mut() {
-                        RenameVars::record_pseudo_name(pseudo, compiler, node);
+                    if count > 1 {
+                        assignments[assign_idx].count += count - 1;
                     }
-                    let mapped = named_remap[local_idx as usize];
-                    let assign_idx = if mapped != u32::MAX {
-                        assignments[mapped as usize].count += 1;
-                        mapped
-                    } else {
-                        let name = &batch.local_named[local_idx as usize];
-                        let idx =
-                            RenameVars::inc_count_ref(assignments, assignment_count, name) as u32;
-                        named_remap[local_idx as usize] = idx;
-                        idx
-                    };
-                    global_name_nodes.push(RenamedVarNode {
-                        node,
-                        assign_idx,
-                        change_scope,
-                        extra_fn_decl_scope,
-                    });
                 }
-                RenameVarEvent::PseudoOnly(node) => {
-                    if let Some(pseudo) = pseudo_name_map.as_mut() {
-                        RenameVars::record_pseudo_name(pseudo, compiler, node);
+                FirstVarOrder::Named(local_idx) => {
+                    let (ref name, count) = batch.local_named[local_idx as usize];
+                    let assign_idx = RenameVars::inc_count_ref(assignments, assignment_count, name);
+                    if count > 1 {
+                        assignments[assign_idx].count += count - 1;
                     }
+                    named_remap[local_idx as usize] = assign_idx as u32;
                 }
             }
         }
+        merged.push(MergedVarsBatch {
+            local_nodes: batch.local_nodes,
+            global_nodes: batch.global_nodes,
+            named_remap,
+        });
     }
+    merged
 }
 
 #[derive(Clone, Copy)]
@@ -1510,50 +1864,127 @@ struct WorkerVar {
     is_bleeding: bool,
 }
 
+const EMPTY_WORKER_VAR: WorkerVar = WorkerVar {
+    index: 0,
+    is_param: false,
+    is_bleeding: false,
+};
+
+/// Rust-only (performance divergence): inline-first scope variable table keyed by interned pool
+/// ID (`<= 8` entries with zero heap allocations and zero `JsString` clones), promoting to a
+/// pool-ID `LookupMap` above 8 entries and falling back to `JsString` keys if uninterned names
+/// are encountered.
 enum WorkerVarTable {
-    Small(Vec<(JsString, WorkerVar)>),
-    Large(LookupMap<JsString, WorkerVar>),
+    Inline {
+        entries: [(u32, WorkerVar); 8],
+        len: u8,
+    },
+    LargePool {
+        map: LookupMap<u32, WorkerVar>,
+        keys: Vec<u32>,
+    },
+    LargeMap(LookupMap<JsString, WorkerVar>),
 }
 
 impl WorkerVarTable {
-    const LARGE_THRESHOLD: usize = 12;
-
+    #[inline]
     fn new() -> Self {
-        Self::Small(Vec::new())
+        Self::Inline {
+            entries: [(0, EMPTY_WORKER_VAR); 8],
+            len: 0,
+        }
     }
 
     #[inline]
     fn len(&self) -> usize {
         match self {
-            Self::Small(v) => v.len(),
-            Self::Large(m) => m.len(),
+            Self::Inline { len, .. } => *len as usize,
+            Self::LargePool { map, .. } => map.len(),
+            Self::LargeMap(m) => m.len(),
         }
     }
 
     #[inline]
     fn get(&self, name: &JsString) -> Option<WorkerVar> {
         match self {
-            Self::Small(v) => v.iter().find(|(k, _)| k == name).map(|(_, var)| *var),
-            Self::Large(m) => m.get(name).copied(),
+            Self::Inline { entries, len } => {
+                let slice = &entries[..*len as usize];
+                if let Some(pid) = name.interned_pool_id() {
+                    for &(k_pid, var) in slice {
+                        if k_pid == pid {
+                            return Some(var);
+                        }
+                    }
+                    None
+                } else {
+                    for &(k_pid, var) in slice {
+                        if JsString::from_interned_id_ref(k_pid) == name {
+                            return Some(var);
+                        }
+                    }
+                    None
+                }
+            }
+            Self::LargePool { map, keys } => {
+                if let Some(pid) = name.interned_pool_id() {
+                    map.get(&pid).copied()
+                } else {
+                    keys.iter()
+                        .find(|&&pid| JsString::from_interned_id_ref(pid) == name)
+                        .and_then(|pid| map.get(pid).copied())
+                }
+            }
+            Self::LargeMap(m) => m.get(name).copied(),
         }
     }
 
-    fn insert(&mut self, name: JsString, var: WorkerVar) {
+    fn insert(&mut self, name: &JsString, var: WorkerVar) {
         match self {
-            Self::Small(v) => {
-                if v.len() >= Self::LARGE_THRESHOLD {
-                    let mut map = LookupMap::with_capacity(v.len() * 2);
-                    for (k, val) in v.drain(..) {
-                        map.insert(k, val);
+            Self::Inline { entries, len } => {
+                if let Some(pid) = name.interned_pool_id() {
+                    let n = *len as usize;
+                    if n < entries.len() {
+                        entries[n] = (pid, var);
+                        *len = (n + 1) as u8;
+                    } else {
+                        let mut map = LookupMap::with_capacity(16);
+                        let mut keys = Vec::with_capacity(16);
+                        for &(k_pid, v) in entries.iter() {
+                            map.insert(k_pid, v);
+                            keys.push(k_pid);
+                        }
+                        map.insert(pid, var);
+                        keys.push(pid);
+                        *self = Self::LargePool { map, keys };
                     }
-                    map.insert(name, var);
-                    *self = Self::Large(map);
                 } else {
-                    v.push((name, var));
+                    let n = *len as usize;
+                    let mut map = LookupMap::with_capacity((n + 1).max(8));
+                    for &(k_pid, v) in &entries[..n] {
+                        map.insert(JsString::from_interned_id_ref(k_pid).clone(), v);
+                    }
+                    map.insert(name.clone(), var);
+                    *self = Self::LargeMap(map);
                 }
             }
-            Self::Large(m) => {
-                m.insert(name, var);
+            Self::LargePool { map, keys } => {
+                if let Some(pid) = name.interned_pool_id() {
+                    if map.insert(pid, var).is_none() {
+                        keys.push(pid);
+                    }
+                } else {
+                    let mut promoted = LookupMap::with_capacity(map.len() * 2);
+                    for &k_pid in keys.iter() {
+                        if let Some(&v) = map.get(&k_pid) {
+                            promoted.insert(JsString::from_interned_id_ref(k_pid).clone(), v);
+                        }
+                    }
+                    promoted.insert(name.clone(), var);
+                    *self = Self::LargeMap(promoted);
+                }
+            }
+            Self::LargeMap(m) => {
+                m.insert(name.clone(), var);
             }
         }
     }
@@ -1566,20 +1997,34 @@ const IMPLICIT_THIS: u8 = 1 << 3;
 
 #[inline]
 fn implicit_mask(ast: &Ast, root: NodeId) -> u8 {
-    let mut mask = 0u8;
-    if view_is_made_by_scope(ast, root, ImplicitVar::ARGUMENTS) {
-        mask |= IMPLICIT_ARGUMENTS;
+    match root.get_token(ast) {
+        Token::FUNCTION => {
+            if !root.is_arrow_function(ast) {
+                IMPLICIT_ARGUMENTS | IMPLICIT_SUPER | IMPLICIT_THIS
+            } else {
+                0
+            }
+        }
+        Token::MODULE_BODY => {
+            if root
+                .get_parent(ast)
+                .is_some_and(|p| p.get_boolean_prop(ast, NodeId::GOOG_MODULE))
+            {
+                IMPLICIT_EXPORTS
+            } else {
+                0
+            }
+        }
+        Token::BLOCK => {
+            if NodeUtil::is_class_static_block(ast, root) {
+                IMPLICIT_SUPER | IMPLICIT_THIS
+            } else {
+                0
+            }
+        }
+        Token::MEMBER_FIELD_DEF | Token::COMPUTED_FIELD_DEF => IMPLICIT_SUPER | IMPLICIT_THIS,
+        _ => 0,
     }
-    if view_is_made_by_scope(ast, root, ImplicitVar::EXPORTS) {
-        mask |= IMPLICIT_EXPORTS;
-    }
-    if view_is_made_by_scope(ast, root, ImplicitVar::SUPER) {
-        mask |= IMPLICIT_SUPER;
-    }
-    if view_is_made_by_scope(ast, root, ImplicitVar::THIS) {
-        mask |= IMPLICIT_THIS;
-    }
-    mask
 }
 
 #[inline]
@@ -1594,7 +2039,7 @@ fn implicit_bit(iv: ImplicitVar) -> u8 {
 
 #[inline]
 fn name_bloom_bit(name: &JsString) -> u64 {
-    1u64 << (name.hash_code() as u32 & 63)
+    1u64 << (name.hash_bits_u32() & 63)
 }
 
 struct WorkerScopeFrame {
@@ -1623,7 +2068,7 @@ enum WorkerResolvedVar {
 struct WorkerProcessVars<'a> {
     ast: &'a Ast,
     coding_convention: &'a dyn CodingConvention,
-    global_vars: &'a LookupSet<JsString>,
+    global_vars: &'a GlobalVarFilter,
     local_renaming_only: bool,
     prefer_stable_names: bool,
     generate_pseudo_names: bool,
@@ -1632,6 +2077,8 @@ struct WorkerProcessVars<'a> {
     current_change_scope: Option<NodeId>,
     pending_fn_decl_outer_cs: Option<NodeId>,
     frames: Vec<WorkerScopeFrame>,
+    named_pool_map: LookupMap<u32, u32>,
+    named_other_map: LookupMap<JsString, u32>,
     out: WorkerVarsResult,
 }
 
@@ -1693,7 +2140,7 @@ impl<'a> WorkerProcessVars<'a> {
         }
         let index = vars.len() as i32;
         vars.insert(
-            name.clone(),
+            name,
             WorkerVar {
                 index,
                 is_param,
@@ -1892,6 +2339,13 @@ impl<'a> WorkerProcessVars<'a> {
             _ => {}
         }
 
+        let toks = n.subtree_tokens(self.ast);
+        if !toks.may_have_declaration()
+            && !toks.may_have_function_or_class()
+            && !n.is_export(self.ast)
+        {
+            return;
+        }
         let is_block_start = block && n == scope_root;
         let entering_new_block = !is_block_start && NodeUtil::creates_block_scope(self.ast, n);
         if entering_new_block && !hoist {
@@ -2153,10 +2607,14 @@ impl<'a> WorkerProcessVars<'a> {
             if local {
                 let new_name = ContextualRenameInverter::get_original_name(name);
                 if new_name != *name {
-                    self.out.events.push(RenameVarEvent::Deuniquify(n));
+                    self.out.deuniquify_nodes.push(n);
                 }
             }
             return;
+        }
+
+        if self.generate_pseudo_names {
+            self.out.pseudo_nodes.push(n);
         }
 
         let change_scope = self.current_change_scope;
@@ -2167,7 +2625,27 @@ impl<'a> WorkerProcessVars<'a> {
                 temp_index,
                 ..
             }) if local => {
-                self.out.events.push(RenameVarEvent::LocalTemp {
+                if let Ok(slot) = usize::try_from(temp_index) {
+                    if slot >= self.out.temp_counts.len() {
+                        self.out.temp_counts.resize(slot + 1, 0);
+                    }
+                    let c = &mut self.out.temp_counts[slot];
+                    if *c == 0 {
+                        self.out
+                            .first_orders
+                            .push(FirstVarOrder::LocalTemp(temp_index));
+                    }
+                    *c += 1;
+                } else {
+                    let c = self.out.neg_temp_counts.entry(temp_index).or_insert(0);
+                    if *c == 0 {
+                        self.out
+                            .first_orders
+                            .push(FirstVarOrder::LocalTemp(temp_index));
+                    }
+                    *c += 1;
+                }
+                self.out.local_nodes.push(WorkerLocalNode {
                     node: n,
                     temp_index,
                     change_scope,
@@ -2175,30 +2653,68 @@ impl<'a> WorkerProcessVars<'a> {
                 });
             }
             Some(_) => {
-                let local_idx = if let Some(idx) = self.out.local_named.get_index_of(name) {
-                    idx as u32
+                let local_idx = if let Some(pid) = name.interned_pool_id() {
+                    if let Some(&idx) = self.named_pool_map.get(&pid) {
+                        self.out.local_named[idx as usize].1 += 1;
+                        idx
+                    } else {
+                        let idx = self.out.local_named.len() as u32;
+                        self.named_pool_map.insert(pid, idx);
+                        self.out.local_named.push((name.clone(), 1));
+                        self.out.first_orders.push(FirstVarOrder::Named(idx));
+                        idx
+                    }
+                } else if let Some(&idx) = self.named_other_map.get(name) {
+                    self.out.local_named[idx as usize].1 += 1;
+                    idx
                 } else {
-                    self.out.local_named.insert_full(name.clone()).0 as u32
+                    let idx = self.out.local_named.len() as u32;
+                    self.named_other_map.insert(name.clone(), idx);
+                    self.out.local_named.push((name.clone(), 1));
+                    self.out.first_orders.push(FirstVarOrder::Named(idx));
+                    idx
                 };
-                self.out.events.push(RenameVarEvent::Named {
+                self.out.global_nodes.push(WorkerNamedNode {
                     node: n,
                     local_idx,
                     change_scope,
                     extra_fn_decl_scope,
                 });
             }
-            None => {
-                if self.generate_pseudo_names {
-                    self.out.events.push(RenameVarEvent::PseudoOnly(n));
-                }
-            }
+            None => {}
         }
     }
 
     fn traverse_node(&mut self, n: NodeId, parent: Option<NodeId>) {
         let token = n.get_token(self.ast);
         match token {
-            Token::NAME | Token::IMPORT_STAR => {
+            Token::NUMBER
+            | Token::STRINGLIT
+            | Token::THIS
+            | Token::TRUE
+            | Token::FALSE
+            | Token::NULL
+            | Token::EMPTY
+            | Token::REGEXP
+            | Token::TEMPLATELIT_STRING
+            | Token::BIGINT
+            | Token::BREAK
+            | Token::CONTINUE
+            | Token::DEBUGGER => return,
+            Token::GETPROP | Token::OPTCHAIN_GETPROP => {
+                if let Some(c) = n.get_first_child(self.ast) {
+                    self.traverse_node(c, Some(n));
+                }
+                return;
+            }
+            Token::NAME => {
+                if let Some(c) = n.get_first_child(self.ast) {
+                    self.traverse_node(c, Some(n));
+                }
+                self.visit_name(n, parent);
+                return;
+            }
+            Token::IMPORT_STAR => {
                 let mut child = n.get_first_child(self.ast);
                 while let Some(c) = child {
                     self.traverse_node(c, Some(n));
@@ -2336,7 +2852,13 @@ impl<'a> WorkerProcessVars<'a> {
                 | Token::FOR_OF
                 | Token::FOR_AWAIT_OF
                 | Token::SWITCH_BODY
-        ) && self.creates_block_scope(n);
+        ) && {
+            let toks = n.subtree_tokens(self.ast);
+            (toks.may_have_declaration()
+                || toks.may_have_function_or_class()
+                || (token == Token::BLOCK && NodeUtil::is_class_static_block(self.ast, n)))
+                && self.creates_block_scope(n)
+        };
         let prev_hoist = self.in_local_hoist;
         if creates_scope {
             self.push_scope(n);

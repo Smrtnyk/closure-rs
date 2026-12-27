@@ -667,16 +667,28 @@ impl CompilerInput {
             return;
         }
         let mut seen = IndexSet::<CompilerInput>::default();
-        let mut uncached = Vec::new();
+        let mut uncached: Vec<(CompilerInput, Option<u64>)> = Vec::new();
         for input in inputs {
             let state = input.state.lock().unwrap();
-            // What a pipe holds is read later, where Java reads it.
-            if state.compiler
-                && state.dependency_info.is_none()
-                && input.source_file.can_be_read_again()
-                && seen.insert(input.clone())
-            {
-                uncached.push(input.clone());
+            if !state.compiler || state.dependency_info.is_some() {
+                continue;
+            }
+            drop(state);
+            // What a pipe holds is read later, where Java reads it. Combine regular-file check
+            // and byte-size lookup into one `std::fs::metadata` syscall per file.
+            let disk_len = if let Some(path) = input.source_file.file_read() {
+                let Ok(meta) = std::fs::metadata(path) else {
+                    continue;
+                };
+                if !meta.is_file() {
+                    continue;
+                }
+                (!input.source_file.is_zip_entry()).then_some(meta.len())
+            } else {
+                None
+            };
+            if seen.insert(input.clone()) {
+                uncached.push((input.clone(), disk_len));
             }
         }
         type PrebuiltEntry = (
@@ -694,7 +706,9 @@ impl CompilerInput {
             Option<PrebuiltEntry>,
             Option<JsString>,
         )> = Vec::new();
-        for (idx, input) in uncached.iter().enumerate() {
+        let mut remaining_bytes: u64 = 0;
+        let mut remaining_all_sized = true;
+        for (idx, (input, disk_len)) in uncached.iter().enumerate() {
             if unified_mode != crate::parallel_parse::UnifiedPreparseMode::Off
                 && !input.source_file.has_source_in_memory()
             {
@@ -703,6 +717,11 @@ impl CompilerInput {
                     if verify_unified {
                         let code = crate::parallel_parse::get_loaded_code(compiler, input);
                         remaining.push((idx, input.clone(), Some(entry), code));
+                        if let Some(len) = *disk_len {
+                            remaining_bytes = remaining_bytes.saturating_add(len);
+                        } else {
+                            remaining_all_sized = false;
+                        }
                     } else {
                         results[idx] = Some(entry);
                         precomputed_hits += 1;
@@ -711,28 +730,28 @@ impl CompilerInput {
                 }
                 let code = crate::parallel_parse::get_loaded_code(compiler, input);
                 remaining.push((idx, input.clone(), None, code));
+                if let Some(len) = *disk_len {
+                    remaining_bytes = remaining_bytes.saturating_add(len);
+                } else {
+                    remaining_all_sized = false;
+                }
             } else {
                 remaining.push((idx, input.clone(), None, None));
+                if let Some(len) = *disk_len {
+                    remaining_bytes = remaining_bytes.saturating_add(len);
+                } else {
+                    remaining_all_sized = false;
+                }
             }
         }
         if !remaining.is_empty() {
             let threads = if unified_mode == crate::parallel_parse::UnifiedPreparseMode::Off {
                 crate::parallel_parse::parallel_thread_count(remaining.len(), 8, 8)
             } else {
-                let mut total_bytes: u64 = 0;
-                let mut all_sized = true;
-                for (_, input, _, _) in &remaining {
-                    if let Ok(meta) = std::fs::metadata(input.get_name()) {
-                        total_bytes = total_bytes.saturating_add(meta.len());
-                    } else {
-                        all_sized = false;
-                        break;
-                    }
-                }
                 crate::parallel_parse::parallel_thread_count_for_prebuild(
                     remaining.len(),
-                    total_bytes,
-                    all_sized,
+                    remaining_bytes,
+                    remaining_all_sized,
                     8,
                 )
             };
@@ -910,7 +929,7 @@ impl CompilerInput {
                 }
             }
         }
-        for (input, entry) in uncached.into_iter().zip(results) {
+        for ((input, _), entry) in uncached.into_iter().zip(results) {
             let (info, lazy, errors) = entry.unwrap();
             for (level, error) in errors {
                 compiler.get_error_manager().report(level, error);

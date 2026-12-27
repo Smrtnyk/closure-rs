@@ -20,6 +20,7 @@
 //!
 //! Java's reconserializer holds the JSTypeRegistry; the Rust registry lives in the compiler next to
 //! the `Ast` its types refer to, so every method that reaches a type takes both.
+use super::convert_types_to_colors::{FastTypesToColorsMode, fast_types_to_colors_mode};
 use super::js_type_color_id_hasher::JSTypeColorIdHasher;
 use super::serialization_options::SerializationOptions;
 use super::string_pool::StringPoolBuilder;
@@ -29,6 +30,7 @@ use super::types_proto::{
     TypeProto, UnionTypeProto,
 };
 use crate::invalidating_types::InvalidatingTypes;
+use crate::typed_scope_creator::{ExternColorIds, extern_color_ids};
 use closure_jstype::js_type_class::JSTypeClass;
 use closure_jstype::prelude::*;
 use closure_jstype::property_map::OwnPropertyNames;
@@ -88,7 +90,7 @@ impl SmallPointerSet {
     }
 
     #[inline]
-    fn len(&self) -> usize {
+    pub(super) fn len(&self) -> usize {
         match self {
             Self::Inline { len, .. } => *len as usize,
             Self::Heap(set) => set.len(),
@@ -308,6 +310,13 @@ impl SeenTypeRecord {
 pub struct JSTypeReconserializer {
     serialization_mode: SerializationOptions,
     invalidating_types: InvalidatingTypes,
+    /// Rust-only (performance divergence): O(1) exact-ID set and 64-bit hash Bloom filter over
+    /// `invalidating_types.get_mismatch_locations()`, accelerating `reconcile_object_types_direct`.
+    invalidating_exact_ids: LookupSet<TypeId>,
+    invalidating_hash_bloom: u64,
+    /// Rust-only (performance divergence): zero-copy O(1) precomputed `ColorId` table for named
+    /// non-module bundled extern object types from `typed_externs.bin`.
+    extern_color_ids: Option<ExternColorIds>,
     hasher: JSTypeColorIdHasher,
     property_pointer: PropertyPointerSource,
 
@@ -470,14 +479,26 @@ impl JSTypeReconserializer {
         // Rust-only (performance divergence): room for the records, of which there is about one for
         // six types.
         let records = (registry.type_count() / 4).clamp(2048, 8192);
+        let mismatches = invalidating_types.get_mismatch_locations();
+        let mut invalidating_exact_ids = LookupSet::with_capacity(mismatches.len());
+        let mut invalidating_hash_bloom = 0u64;
+        for &(t, _) in mismatches {
+            invalidating_exact_ids.insert(t);
+            let h = t.hash_code(registry);
+            invalidating_hash_bloom |= 1u64 << ((h as u32) & 63);
+        }
+        let ext_color_ids = extern_color_ids(registry);
         let mut this = Self {
             hasher: JSTypeColorIdHasher::new(registry),
             invalidating_types,
+            invalidating_exact_ids,
+            invalidating_hash_bloom,
+            extern_color_ids: ext_color_ids,
             property_pointer,
             serialization_mode,
             unknown_record: -1,
             top_function_record: -1,
-            type_to_record_cache: Vec::new(),
+            type_to_record_cache: vec![-1; registry.type_count()],
             seen_type_records: IndexMap::with_capacity_and_hasher(records, Default::default()),
             disambiguate_edges: SupertypeEdges {
                 subtypes: Vec::with_capacity(records),
@@ -742,7 +763,26 @@ impl JSTypeReconserializer {
 
     // port: JSTypeReconserializer#recordObjectType
     fn record_object_type(&mut self, reg: &mut JSTypeRegistry, ast: &Ast, r#type: TypeId) -> i32 {
-        let id = self.hasher.hash_object_type(reg, ast, r#type);
+        let id = match fast_types_to_colors_mode() {
+            FastTypesToColorsMode::On => {
+                if let Some(cached) = self.extern_color_ids.and_then(|c| c.get(r#type)) {
+                    cached
+                } else {
+                    self.hasher.hash_object_type(reg, ast, r#type)
+                }
+            }
+            FastTypesToColorsMode::Verify => {
+                let computed = self.hasher.hash_object_type(reg, ast, r#type);
+                if let Some(cached) = self.extern_color_ids.and_then(|c| c.get(r#type)) {
+                    assert_eq!(
+                        cached, computed,
+                        "CLOSURE_RS_FAST_TYPES_TO_COLORS=verify: precomputed extern ColorId mismatch for {type:?}"
+                    );
+                }
+                computed
+            }
+            FastTypesToColorsMode::Off => self.hasher.hash_object_type(reg, ast, r#type),
+        };
         let record = self.get_or_create_record(id, r#type);
         self.add_supertype_edges(reg, ast, r#type, record);
 
@@ -1159,9 +1199,9 @@ impl JSTypeReconserializer {
                 flags.closure_assert |= Self::is_closure_assert(fn_type.get_closure_primitive(reg));
             }
             own_properties.push(OwnPropertyNames::of(obj_type, reg));
-            flags.invalidating |= self
-                .invalidating_types
-                .is_invalidating(reg, ast, Some(obj_type));
+            if !flags.invalidating {
+                flags.invalidating = self.is_invalidating_object_fast(reg, ast, obj_type);
+            }
             flags.properties_keep_original_name |= obj_type.is_enum_type(reg);
         }
 
@@ -1171,6 +1211,79 @@ impl JSTypeReconserializer {
             flags,
         };
         (spec, own_properties)
+    }
+
+    /// Rust-only (performance divergence): fast `InvalidatingTypes::is_invalidating` for an
+    /// already-unwrapped non-unknown, non-empty, non-union, non-templatized `ObjectType`. Checks
+    /// `is_ambiguous_or_structural` first (pure `JSTypeClass` dispatch, zero hashing), then the
+    /// exact-ID set and 64-bit hash Bloom filter before falling back to `InvalidatingTypes`.
+    #[inline]
+    fn is_invalidating_object_fast(
+        &self,
+        reg: &mut JSTypeRegistry,
+        ast: &Ast,
+        obj_type: TypeId,
+    ) -> bool {
+        let fast = match obj_type.get_type_class(reg) {
+            JSTypeClass::UNKNOWN
+            | JSTypeClass::NO
+            | JSTypeClass::NO_OBJECT
+            | JSTypeClass::NO_RESOLVED
+            | JSTypeClass::RECORD
+            | JSTypeClass::PROXY_OBJECT => true,
+            JSTypeClass::ENUM => self.in_invalidating_set(reg, ast, obj_type),
+            JSTypeClass::FUNCTION => {
+                !obj_type.is_nominal_constructor_or_interface(reg)
+                    || obj_type.is_ambiguous_constructor(reg, ast)
+                    || self.in_invalidating_set(reg, ast, obj_type)
+            }
+            JSTypeClass::PROTOTYPE_OBJECT => {
+                let ambig = match obj_type.get_owner_function(reg) {
+                    None => true,
+                    Some(owner) => {
+                        !owner.is_nominal_constructor_or_interface(reg)
+                            || owner.is_ambiguous_constructor(reg, ast)
+                            || owner.is_structural_interface(reg)
+                    }
+                };
+                ambig || self.in_invalidating_set(reg, ast, obj_type)
+            }
+            JSTypeClass::INSTANCE_OBJECT => {
+                let ambig = match obj_type.get_constructor(reg) {
+                    None => true,
+                    Some(ctor) => {
+                        ctor.is_ambiguous_constructor(reg, ast) || ctor.is_structural_interface(reg)
+                    }
+                };
+                ambig || self.in_invalidating_set(reg, ast, obj_type)
+            }
+            _ => self
+                .invalidating_types
+                .is_invalidating(reg, ast, Some(obj_type)),
+        };
+        if fast_types_to_colors_mode() == FastTypesToColorsMode::Verify {
+            let expected = self
+                .invalidating_types
+                .is_invalidating(reg, ast, Some(obj_type));
+            assert_eq!(
+                fast, expected,
+                "CLOSURE_RS_FAST_TYPES_TO_COLORS=verify: is_invalidating_object_fast mismatch for {obj_type:?}"
+            );
+        }
+        fast
+    }
+
+    #[inline]
+    fn in_invalidating_set(&self, reg: &mut JSTypeRegistry, ast: &Ast, obj_type: TypeId) -> bool {
+        if self.invalidating_exact_ids.contains(&obj_type) {
+            return true;
+        }
+        let hash = obj_type.hash_code(reg);
+        if (self.invalidating_hash_bloom & (1u64 << ((hash as u32) & 63))) == 0 {
+            return false;
+        }
+        self.invalidating_types
+            .is_invalidating(reg, ast, Some(obj_type))
     }
 
     /// Rust-only (performance divergence): lower all collected `JSType`s straight into a
@@ -1277,21 +1390,18 @@ impl JSTypeReconserializer {
             Vec::with_capacity(self.seen_type_records.len().saturating_sub(axiomatic_len));
         let mut own_properties: Vec<DirectOwnProperties> = Vec::with_capacity(specs.capacity());
         let mut ref_scratch = ReconcileScratch::default();
-        let mut i = 0;
+        // Rust-only (performance divergence): `seed_caches_with_axiomatic_types` inserts all
+        // axiomatic colors at indices `0..axiomatic_len`, so start directly at `axiomatic_len`
+        // instead of probing `AXIOMATIC_COLORS` on every record.
+        let mut i = axiomatic_len;
         while i < self.seen_type_records.len() {
             let (color_id, pointer, is_union) = {
                 let seen = &self.seen_type_records[i];
                 (seen.color_id, seen.pointer, seen.union_members.is_some())
             };
             i += 1;
-            if standard_colors::AXIOMATIC_COLORS.contains_key(&color_id) {
-                check_state!(
-                    TypePointers::is_axiomatic(pointer),
-                    "Missing .type for SeenTypeRecord %s",
-                    format!("{:?}", self.record(pointer))
-                );
-                continue;
-            }
+            debug_assert!(!standard_colors::AXIOMATIC_COLORS.contains_key(&color_id));
+            let _ = color_id;
             let spec = if is_union {
                 let mut members: Vec<i32> = self
                     .record(pointer)

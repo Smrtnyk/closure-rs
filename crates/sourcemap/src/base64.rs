@@ -61,6 +61,13 @@ impl Base64 {
         result
     }
 
+    /// Rust-only (performance divergence): byte-indexed lookup for direct UTF-8 VLQ decoding;
+    /// returns `-1` for any non-Base64 byte.
+    #[inline(always)]
+    pub(crate) fn from_base64_byte(b: u8) -> i32 {
+        Self::BASE64_DECODE_MAP[b as usize]
+    }
+
     // Preserve the Java statement order.
     #[allow(clippy::needless_range_loop)]
     // port: Base64#base64EncodeInt

@@ -54,7 +54,6 @@ pub struct RhinoStringPool;
 type Interner = HashTable<JsString>;
 const SHARD_BITS: usize = 6;
 const SHARD_INITIAL_CAP: usize = 64;
-const THREAD_CACHE_INITIAL_CAP: usize = 512;
 static INTERNER: OnceLock<Vec<Mutex<Interner>>> = OnceLock::new();
 static ASCII1: OnceLock<[JsString; 128]> = OnceLock::new();
 thread_local! {
@@ -192,9 +191,74 @@ impl RhinoStringPool {
         if THREAD_CACHE.with_borrow(|cache| cache.is_some()) {
             return f();
         }
-        let _guard =
-            Reset(THREAD_CACHE.replace(Some(Interner::with_capacity(THREAD_CACHE_INITIAL_CAP))));
+        // Rust-only (performance divergence): start with zero capacity so worker threads in
+        // passes that never intern strings incur zero heap allocations.
+        let _guard = Reset(THREAD_CACHE.replace(Some(Interner::new())));
         f()
+    }
+    /// Rust-only (performance divergence): `addOrGet` from a UTF-8 `&str` without allocating a
+    /// temporary `JsString` or `Vec<u16>` on a cache/pool hit when `s` is ASCII.
+    #[inline]
+    pub fn add_or_get_str(s: &str) -> JsString {
+        let bytes = s.as_bytes();
+        if bytes.len() == 1 && bytes[0] < 128 {
+            return Self::ascii1(bytes[0]);
+        }
+        if s.is_ascii() {
+            return Self::add_or_get_ascii_bytes(bytes);
+        }
+        Self::add_or_get(s)
+    }
+    #[inline]
+    fn units_eq_ascii(units: &[u16], bytes: &[u8]) -> bool {
+        units.len() == bytes.len() && units.iter().zip(bytes).all(|(&u, &b)| u == u16::from(b))
+    }
+    fn add_or_get_ascii_bytes(bytes: &[u8]) -> JsString {
+        let key = JsString::key_of_narrow_bytes(bytes);
+        let hash = pool_hash_from_key(key);
+        let make = || {
+            if refcounted_names() {
+                JsString::from_latin1(bytes)
+            } else if bytes.len() <= 64 {
+                let mut stack = [0u16; 64];
+                for (dst, &b) in stack[..bytes.len()].iter_mut().zip(bytes) {
+                    *dst = u16::from(b);
+                }
+                JsString::interned_copy_with_key(key, &stack[..bytes.len()])
+            } else {
+                let units: Vec<u16> = bytes.iter().map(|&b| u16::from(b)).collect();
+                JsString::interned_copy_with_key(key, &units)
+            }
+        };
+        THREAD_CACHE.with_borrow_mut(|cache| match cache {
+            Some(cache) => {
+                if let Some(found) = cache.find(hash, |entry| {
+                    entry.hash_bits_u32() == key && Self::units_eq_ascii(entry.as_units(), bytes)
+                }) {
+                    return found.clone();
+                }
+                let s = Self::intern_shared_ascii(bytes, key, hash, make);
+                cache.insert_unique(hash, s.clone(), entry_pool_hash);
+                s
+            }
+            None => Self::intern_shared_ascii(bytes, key, hash, make),
+        })
+    }
+    fn intern_shared_ascii(
+        bytes: &[u8],
+        key: u32,
+        hash: u64,
+        new: impl FnOnce() -> JsString,
+    ) -> JsString {
+        let mut pool = shard(hash).lock().unwrap();
+        if let Some(found) = pool.find(hash, |entry| {
+            entry.hash_bits_u32() == key && Self::units_eq_ascii(entry.as_units(), bytes)
+        }) {
+            return found.clone();
+        }
+        let interned = new();
+        pool.insert_unique(hash, interned.clone(), entry_pool_hash);
+        interned
     }
     /// Rust-only: `addOrGet` of the string of `units` without a temporary string on a hit, through
     /// the thread's cache when it has one (parse workers), so that it takes no shared lock per call.

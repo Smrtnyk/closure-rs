@@ -21,14 +21,18 @@ use crate::{
     AbstractCompiler,
     compiler_input::CompilerInput,
     compiler_pass::CompilerPass,
+    focused_traversal::{Focused, FocusedCallback, PathMarks},
     node_traversal::{Callback, NodeTraversal},
     node_util::NodeUtil,
     optional_chain_rewriter::{self, OptionalChainRewriter, TmpVarNameCreator},
     transpilation_passes::TranspilationPasses,
 };
 use closure_parsing::parser::feature_set::Feature;
-use closure_rhino::check_state;
-use closure_rhino::node::NodeId;
+use closure_rhino::{
+    check_state,
+    node::{Ast, NodeId, TokenSet},
+    token::Token,
+};
 use std::sync::Arc;
 
 /// `Function<CompilerInput, TmpVarNameCreator>`. Java hands `t.getInput()`, which may be null.
@@ -87,7 +91,8 @@ impl CompilerPass for RewriteOptionalChainingOperator {
             rewriter_builder: OptionalChainRewriter::builder(compiler),
             opt_chains: Vec::new(),
         };
-        NodeTraversal::traverse_roots(compiler, &mut callback, externs, root);
+        // Rust-only (performance divergence): only traverse paths to ends of optional chains.
+        NodeTraversal::traverse_roots(compiler, &mut Focused::new(&mut callback), externs, root);
         TranspilationPasses::maybe_mark_feature_as_transpiled_away(
             compiler,
             root,
@@ -101,6 +106,26 @@ struct TranspilationCallback {
     get_tmp_var_name_creator_for_input: TmpVarNameCreatorForInput,
     rewriter_builder: optional_chain_rewriter::Builder,
     opt_chains: Vec<OptionalChainRewriter>,
+}
+
+impl FocusedCallback for TranspilationCallback {
+    fn mark_script(&mut self, ast: &Ast, script: NodeId, marks: &mut PathMarks) {
+        static TARGETS: TokenSet = TokenSet::of(&[
+            Token::OPTCHAIN_GETPROP,
+            Token::OPTCHAIN_GETELEM,
+            Token::OPTCHAIN_CALL,
+        ]);
+        script.skim_subtree(ast, &TARGETS, |n, _| {
+            if NodeUtil::is_end_of_full_opt_chain(ast, n) {
+                marks.mark_path(ast, n);
+            }
+            true
+        });
+    }
+
+    fn results(&self, _t: &mut NodeTraversal<'_>) -> usize {
+        self.opt_chains.len()
+    }
 }
 
 impl Callback for TranspilationCallback {

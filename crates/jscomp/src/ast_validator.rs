@@ -388,7 +388,13 @@ impl<'h> AstValidator<'h> {
             }
             const STMT_CHUNK: usize = 64;
             let chunk_count = stmts.len().div_ceil(STMT_CHUNK);
-            let threads = crate::parallel_parse::parallel_thread_count(chunk_count, 2, 8);
+            let threads = crate::parallel_parse::parallel_thread_count_for_chars(
+                chunk_count,
+                2,
+                crate::parallel_parse::root_source_chars(compiler, script),
+                250_000,
+                8,
+            );
             if threads < 2 {
                 return self.validate_scripts(compiler, &scripts);
             }
@@ -465,7 +471,13 @@ impl<'h> AstValidator<'h> {
             return true;
         }
 
-        let threads = crate::parallel_parse::parallel_thread_count(scripts.len(), 2, 8);
+        let threads = crate::parallel_parse::parallel_thread_count_for_chars(
+            scripts.len(),
+            2,
+            crate::parallel_parse::root_source_chars(compiler, n),
+            250_000,
+            8,
+        );
         if threads < 2 {
             return self.validate_scripts(compiler, &scripts);
         }

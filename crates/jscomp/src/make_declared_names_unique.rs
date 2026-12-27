@@ -28,7 +28,7 @@ use crate::{
     node_traversal::{Callback, NodeTraversal, ScopedCallback},
     node_util::NodeUtil,
     parallel_parse::{
-        parallel_thread_count, parallel_thread_count_for_long_pass, root_source_chars,
+        parallel_thread_count, parallel_thread_count_for_chars, root_source_chars,
         run_scoped_indexed,
     },
     scope::ScopeId,
@@ -2330,9 +2330,30 @@ struct IifeInvertHeader {
     last_unit_idx: usize,
 }
 
+struct FlatRenames {
+    nodes: Vec<NodeId>,
+    /// `(node_count, new_name)` slices into `nodes` in exact order.
+    runs: Vec<(u32, JsString)>,
+}
+
+impl FlatRenames {
+    fn new() -> Self {
+        Self {
+            nodes: Vec::new(),
+            runs: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, nodes: &[NodeId], new_name: JsString) {
+        self.nodes.extend_from_slice(nodes);
+        self.runs.push((nodes.len() as u32, new_name));
+    }
+}
+
 struct IifeChunkOutput {
     iife_idx: usize,
-    pending_renames: Vec<(Vec<NodeId>, JsString)>,
+    pending_renames: FlatRenames,
     changed_scopes: Vec<NodeId>,
     /// Per lazily-created renamable IIFE proxy var: `(iife_var_idx, ref_nodes, shadows)`.
     var_contribs: Vec<(u32, Vec<NodeId>, Vec<IifeShadow>)>,
@@ -2342,10 +2363,30 @@ struct IifeChunkOutput {
 
 enum InvertUnitResult {
     Renames {
-        renames: Vec<(Vec<NodeId>, JsString)>,
+        renames: FlatRenames,
         changed_scopes: Vec<NodeId>,
     },
     IifeChunk(IifeChunkOutput),
+}
+
+fn invert_unit_weight(ast: &Ast, unit: &InvertWorkUnit) -> usize {
+    match *unit {
+        InvertWorkUnit::WholeScript { container, .. } => container.get_length(ast).max(64) as usize,
+        InvertWorkUnit::StmtRange { first, count, .. }
+        | InvertWorkUnit::IifeBodyChunk { first, count, .. } => {
+            let mut sum = 0usize;
+            let mut cur = Some(first);
+            let mut rem = count;
+            while rem > 0
+                && let Some(n) = cur
+            {
+                sum += (n.get_length(ast).max(64)) as usize;
+                cur = n.get_next(ast);
+                rem -= 1;
+            }
+            sum
+        }
+    }
 }
 
 fn invert_unit_script_idx(unit: &InvertWorkUnit) -> usize {
@@ -2852,11 +2893,20 @@ impl ContextualRenameInverter {
         let threads = if verify {
             parallel_thread_count(units.len(), 1, 8).max(1)
         } else {
-            parallel_thread_count_for_long_pass(units.len(), 2, total_chars)
+            parallel_thread_count_for_chars(units.len(), 2, total_chars, 400_000, 8)
         };
+        // LPT ordering: schedule heaviest units first so large scripts start immediately while
+        // preserving exact `0..units.len()` apply order.
+        let mut order: Vec<usize> = (0..units.len()).collect();
+        if threads >= 2 && order.len() > 1 {
+            let weights: Vec<usize> = units.iter().map(|u| invert_unit_weight(ast, u)).collect();
+            order.sort_unstable_by(|&a, &b| weights[b].cmp(&weights[a]));
+        }
         let iife_headers_ref = &iife_headers;
         let fallback_ref = &fallback_script;
-        let worker_batches = run_scoped_indexed("invert-rename", threads, &units, |idx, unit| {
+        let units_ref = &units;
+        let worker_batches = run_scoped_indexed("invert-rename", threads, &order, |_, &idx| {
+            let unit = &units_ref[idx];
             let script_idx = invert_unit_script_idx(unit);
             if fallback_ref[script_idx] {
                 return None;
@@ -2864,6 +2914,7 @@ impl ContextualRenameInverter {
             match *unit {
                 InvertWorkUnit::WholeScript { container, .. } => {
                     let mut inverter = LocalInverter::new(fast);
+                    inverter.current_change_scope = Some(container);
                     let mut cur = container.get_first_child(ast);
                     while let Some(stmt) = cur {
                         if inverter.traverse_global_subtree(ast, stmt).is_err() {
@@ -2871,22 +2922,22 @@ impl ContextualRenameInverter {
                         }
                         cur = stmt.get_next(ast);
                     }
-                    let changed_scopes = if verify {
-                        Vec::new()
-                    } else {
-                        collect_changed_scopes_for_renames(ast, &inverter.pending_renames)
-                    };
                     Some((
                         idx,
                         script_idx,
                         Some(InvertUnitResult::Renames {
                             renames: inverter.pending_renames,
-                            changed_scopes,
+                            changed_scopes: inverter.changed_scopes,
                         }),
                     ))
                 }
                 InvertWorkUnit::StmtRange { first, count, .. } => {
                     let mut inverter = LocalInverter::new(fast);
+                    inverter.current_change_scope =
+                        crate::change_tracker::ChangeTracker::get_enclosing_change_scope_root(
+                            ast,
+                            first.get_parent(ast),
+                        );
                     let mut cur = Some(first);
                     let mut rem = count;
                     while rem > 0
@@ -2898,17 +2949,12 @@ impl ContextualRenameInverter {
                         cur = stmt.get_next(ast);
                         rem -= 1;
                     }
-                    let changed_scopes = if verify {
-                        Vec::new()
-                    } else {
-                        collect_changed_scopes_for_renames(ast, &inverter.pending_renames)
-                    };
                     Some((
                         idx,
                         script_idx,
                         Some(InvertUnitResult::Renames {
                             renames: inverter.pending_renames,
-                            changed_scopes,
+                            changed_scopes: inverter.changed_scopes,
                         }),
                     ))
                 }
@@ -2946,28 +2992,68 @@ impl ContextualRenameInverter {
             if all_parallel {
                 let mut iife_collected: LookupMap<usize, Vec<&IifeChunkOutput>> =
                     LookupMap::default();
+                let mut actual_cs: LookupSet<NodeId> = LookupSet::default();
                 for (u_idx, item) in per_unit.iter().enumerate() {
                     let Some(res) = item else {
                         continue;
                     };
                     match res {
-                        InvertUnitResult::Renames { renames, .. } => {
-                            expected.extend(renames.iter().cloned());
+                        InvertUnitResult::Renames {
+                            renames,
+                            changed_scopes,
+                        } => {
+                            let mut pos = 0usize;
+                            for (count, name) in &renames.runs {
+                                let end = pos + *count as usize;
+                                expected.push((renames.nodes[pos..end].to_vec(), name.clone()));
+                                pos = end;
+                            }
+                            for &cs in changed_scopes {
+                                actual_cs.insert(cs);
+                            }
                         }
                         InvertUnitResult::IifeChunk(chunk) => {
-                            expected.extend(chunk.pending_renames.iter().cloned());
+                            let mut pos = 0usize;
+                            for (count, name) in &chunk.pending_renames.runs {
+                                let end = pos + *count as usize;
+                                expected.push((
+                                    chunk.pending_renames.nodes[pos..end].to_vec(),
+                                    name.clone(),
+                                ));
+                                pos = end;
+                            }
+                            for &cs in &chunk.changed_scopes {
+                                actual_cs.insert(cs);
+                            }
                             let iife_idx = chunk.iife_idx;
                             iife_collected.entry(iife_idx).or_default().push(chunk);
                             if iife_headers[iife_idx].last_unit_idx == u_idx {
                                 let chunks = iife_collected.remove(&iife_idx).unwrap_or_default();
+                                let mut iife_out = Vec::new();
                                 finalize_iife_renames(
                                     &iife_headers[iife_idx],
                                     &chunks,
-                                    &mut expected,
+                                    &mut iife_out,
                                 );
+                                for cs in collect_changed_scopes_for_renames(ast, &iife_out) {
+                                    actual_cs.insert(cs);
+                                }
+                                expected.extend(iife_out);
                             }
                         }
                     }
+                }
+                let expected_cs_vec = collect_changed_scopes_for_renames(ast, &expected);
+                assert_eq!(
+                    actual_cs.len(),
+                    expected_cs_vec.len(),
+                    "CLOSURE_RS_INVERT_RENAME_FAST=verify: changed_scopes count mismatch"
+                );
+                for cs in &expected_cs_vec {
+                    assert!(
+                        actual_cs.contains(cs),
+                        "CLOSURE_RS_INVERT_RENAME_FAST=verify: missing changed scope {cs:?}"
+                    );
                 }
             }
             self.verify_log = Some(Vec::new());
@@ -2993,10 +3079,13 @@ impl ContextualRenameInverter {
             return;
         }
 
-        // Apply renames in exact unit/script order (moving vectors without cloning); fall back
-        // serially only for scripts with an unsupported construct.
+        // Apply renames in exact unit/script order (flat node buffers with zero per-var Vec
+        // frees on the main thread); fall back serially only for scripts with an unsupported
+        // construct. Each script's change scopes are disjoint from all other scripts, and a
+        // `WholeScript` unit already deduplicated its own `changed_scopes`.
         let mut unit_cursor = 0usize;
         let mut iife_renames: Vec<(Vec<NodeId>, JsString)> = Vec::new();
+        let mut reported_cs: LookupSet<NodeId> = LookupSet::default();
         for (script_idx, &script_node) in scripts.iter().enumerate() {
             let start = unit_cursor;
             while unit_cursor < units.len()
@@ -3007,6 +3096,11 @@ impl ContextualRenameInverter {
             if fallback_script[script_idx] {
                 NodeTraversal::traverse(compiler, script_node, self);
                 continue;
+            }
+            let single_whole = start + 1 == unit_cursor
+                && matches!(units[start], InvertWorkUnit::WholeScript { .. });
+            if !single_whole {
+                reported_cs.clear();
             }
             let mut iife_collected: LookupMap<usize, Vec<IifeChunkOutput>> = LookupMap::default();
             for (u_idx, item) in per_unit
@@ -3023,23 +3117,41 @@ impl ContextualRenameInverter {
                         renames,
                         changed_scopes,
                     } => {
-                        for (nodes, new_name) in renames {
-                            for reference_node in nodes {
+                        let mut pos = 0usize;
+                        for (count, new_name) in renames.runs {
+                            let end = pos + count as usize;
+                            for &reference_node in &renames.nodes[pos..end] {
                                 reference_node.set_string(compiler, new_name.clone());
                             }
+                            pos = end;
                         }
-                        for cs in changed_scopes {
-                            compiler.report_change_to_change_scope(cs);
+                        if single_whole {
+                            for cs in changed_scopes {
+                                compiler.report_change_to_change_scope(cs);
+                            }
+                        } else {
+                            for cs in changed_scopes {
+                                if reported_cs.insert(cs) {
+                                    compiler.report_change_to_change_scope(cs);
+                                }
+                            }
                         }
                     }
                     InvertUnitResult::IifeChunk(mut chunk) => {
-                        for (nodes, new_name) in std::mem::take(&mut chunk.pending_renames) {
-                            for reference_node in nodes {
+                        let pending =
+                            std::mem::replace(&mut chunk.pending_renames, FlatRenames::new());
+                        let mut pos = 0usize;
+                        for (count, new_name) in pending.runs {
+                            let end = pos + count as usize;
+                            for &reference_node in &pending.nodes[pos..end] {
                                 reference_node.set_string(compiler, new_name.clone());
                             }
+                            pos = end;
                         }
                         for cs in std::mem::take(&mut chunk.changed_scopes) {
-                            compiler.report_change_to_change_scope(cs);
+                            if reported_cs.insert(cs) {
+                                compiler.report_change_to_change_scope(cs);
+                            }
                         }
                         let iife_idx = chunk.iife_idx;
                         iife_collected.entry(iife_idx).or_default().push(chunk);
@@ -3061,7 +3173,9 @@ impl ContextualRenameInverter {
                                 }
                             }
                             for cs in iife_changed_scopes {
-                                compiler.report_change_to_change_scope(cs);
+                                if reported_cs.insert(cs) {
+                                    compiler.report_change_to_change_scope(cs);
+                                }
                             }
                         }
                     }
@@ -3246,21 +3360,58 @@ fn has_jscomp_separator_str(s: &JsString) -> bool {
 
 /// Fast pre-scan over a top-level local scope subtree: returns `true` iff any `NAME` or
 /// `IMPORT_STAR` node in the subtree contains `"$jscomp$"` at index > 0.
-fn subtree_has_jscomp_name(ast: &Ast, root: NodeId) -> bool {
-    let token = root.get_token(ast);
-    if matches!(token, Token::NAME | Token::IMPORT_STAR)
-        && has_jscomp_separator_str(root.get_string_ref(ast))
-    {
-        return true;
-    }
-    let mut child = root.get_first_child(ast);
-    while let Some(c) = child {
-        if subtree_has_jscomp_name(ast, c) {
-            return true;
+fn subtree_has_jscomp_name(ast: &Ast, mut root: NodeId) -> bool {
+    'descend: loop {
+        match root.get_token(ast) {
+            Token::NUMBER
+            | Token::STRINGLIT
+            | Token::THIS
+            | Token::TRUE
+            | Token::FALSE
+            | Token::NULL
+            | Token::EMPTY
+            | Token::REGEXP
+            | Token::TEMPLATELIT_STRING
+            | Token::BIGINT
+            | Token::BREAK
+            | Token::CONTINUE
+            | Token::DEBUGGER => return false,
+            Token::NAME => {
+                if has_jscomp_separator_str(root.get_string_ref(ast)) {
+                    return true;
+                }
+                if let Some(c) = root.get_first_child(ast) {
+                    root = c;
+                    continue 'descend;
+                }
+                return false;
+            }
+            Token::GETPROP | Token::OPTCHAIN_GETPROP => {
+                if let Some(c) = root.get_first_child(ast) {
+                    root = c;
+                    continue 'descend;
+                }
+                return false;
+            }
+            Token::IMPORT_STAR if has_jscomp_separator_str(root.get_string_ref(ast)) => {
+                return true;
+            }
+            _ => {}
         }
-        child = c.get_next(ast);
+        let mut child = root.get_first_child(ast);
+        while let Some(c) = child {
+            let next = c.get_next(ast);
+            if next.is_none() {
+                root = c;
+                continue 'descend;
+            }
+            if subtree_has_jscomp_name(ast, c) {
+                return true;
+            }
+            child = next;
+        }
+        return false;
     }
-    false
 }
 
 /// Read-only `&Ast` mirror of `NodeUtil::visit_lhs_nodes_in_node`.
@@ -3319,10 +3470,108 @@ fn visit_lhs_nodes_ro(ast: &Ast, n: NodeId, cb: &mut impl FnMut(NodeId)) {
     }
 }
 
+/// Rust-only (performance divergence): inline-first node list avoiding heap `Vec` allocation for
+/// the >80% of local variables with at most 4 references.
+enum SmallNodeVec {
+    Empty,
+    One(NodeId),
+    Two([NodeId; 2]),
+    Three([NodeId; 3]),
+    Four([NodeId; 4]),
+    Spill(Vec<NodeId>),
+}
+
+impl SmallNodeVec {
+    #[inline]
+    fn new() -> Self {
+        Self::Empty
+    }
+
+    #[inline]
+    fn push(&mut self, node: NodeId) {
+        match self {
+            Self::Empty => *self = Self::One(node),
+            Self::One(a) => *self = Self::Two([*a, node]),
+            Self::Two([a, b]) => *self = Self::Three([*a, *b, node]),
+            Self::Three([a, b, c]) => *self = Self::Four([*a, *b, *c, node]),
+            Self::Four([a, b, c, d]) => {
+                let mut v = Vec::with_capacity(8);
+                v.extend_from_slice(&[*a, *b, *c, *d, node]);
+                *self = Self::Spill(v);
+            }
+            Self::Spill(v) => v.push(node),
+        }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[NodeId] {
+        match self {
+            Self::Empty => &[],
+            Self::One(a) => std::slice::from_ref(a),
+            Self::Two(arr) => arr.as_slice(),
+            Self::Three(arr) => arr.as_slice(),
+            Self::Four(arr) => arr.as_slice(),
+            Self::Spill(v) => v.as_slice(),
+        }
+    }
+}
+
+/// Rust-only (performance divergence): tracks distinct enclosing change scopes of a renamable
+/// local variable with zero heap allocation in the common single-function case.
+struct SmallScopeSet {
+    first: Option<NodeId>,
+    extra: Vec<NodeId>,
+}
+
+impl SmallScopeSet {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            first: None,
+            extra: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn insert(&mut self, cs: NodeId) {
+        match self.first {
+            None => self.first = Some(cs),
+            Some(f) if f == cs => {}
+            Some(_) => {
+                if !self.extra.contains(&cs) {
+                    self.extra.push(cs);
+                }
+            }
+        }
+    }
+}
+
+struct LocalRenamingInfo {
+    current_name: JsString,
+    /// Prefix length before the last `"$jscomp$"` separator in `current_name` (avoids allocating
+    /// a `preferred_name: JsString` until `try_to_invert_local` resolves the final interned name).
+    separator_index: usize,
+    reference_nodes: SmallNodeVec,
+    changed_scopes: SmallScopeSet,
+    potential_shadow_variables: FastVarRefSet,
+}
+
+impl LocalRenamingInfo {
+    fn new(current_name: JsString, separator_index: usize) -> Self {
+        Self {
+            current_name,
+            separator_index,
+            reference_nodes: SmallNodeVec::new(),
+            changed_scopes: SmallScopeSet::new(),
+            potential_shadow_variables: FastVarRefSet::default(),
+        }
+    }
+}
+
 struct LocalDeclaredVariableInfo {
     scope_depth: i32,
     name: JsString,
-    renaming_info: Option<RenamingInfo>,
+    renaming_info: Option<LocalRenamingInfo>,
     /// `Some(iife_var_idx)` only for lazily materialized proxy entries of a split top-level IIFE.
     iife_var_idx: Option<u32>,
 }
@@ -3350,12 +3599,117 @@ impl LocalVariableInfo {
     }
 
     #[inline]
-    fn add_reference_node(&mut self, node: NodeId) {
+    fn add_reference_node(
+        &mut self,
+        node: NodeId,
+        change_scope: Option<NodeId>,
+        extra_scope: Option<NodeId>,
+    ) {
         if let Self::Declared(d) = self
             && let Some(info) = &mut d.renaming_info
         {
             info.reference_nodes.push(node);
+            if let Some(cs) = change_scope {
+                info.changed_scopes.insert(cs);
+            }
+            if let Some(es) = extra_scope {
+                info.changed_scopes.insert(es);
+            }
         }
+    }
+}
+
+/// Rust-only (performance divergence): stack map keyed by interned pool ID with inline top slot,
+/// avoiding a heap `Vec<VariableInfoId>` allocation for the >98% of names that are not shadowed.
+struct SmallVarStack {
+    top: VariableInfoId,
+    rest: Vec<VariableInfoId>,
+}
+
+struct FastVarStackMap {
+    by_pool_id: LookupMap<u32, SmallVarStack>,
+    by_other: LookupMap<JsString, SmallVarStack>,
+}
+
+impl FastVarStackMap {
+    fn new() -> Self {
+        Self {
+            by_pool_id: LookupMap::default(),
+            by_other: LookupMap::default(),
+        }
+    }
+
+    #[inline]
+    fn top(&self, name: &JsString) -> Option<VariableInfoId> {
+        if let Some(pid) = name.interned_pool_id() {
+            self.by_pool_id.get(&pid).map(|s| s.top)
+        } else {
+            self.by_other.get(name).map(|s| s.top)
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, name: &JsString, id: VariableInfoId) {
+        if let Some(pid) = name.interned_pool_id() {
+            if let Some(stack) = self.by_pool_id.get_mut(&pid) {
+                stack.rest.push(stack.top);
+                stack.top = id;
+            } else {
+                self.by_pool_id.insert(
+                    pid,
+                    SmallVarStack {
+                        top: id,
+                        rest: Vec::new(),
+                    },
+                );
+            }
+        } else if let Some(stack) = self.by_other.get_mut(name) {
+            stack.rest.push(stack.top);
+            stack.top = id;
+        } else {
+            self.by_other.insert(
+                name.clone(),
+                SmallVarStack {
+                    top: id,
+                    rest: Vec::new(),
+                },
+            );
+        }
+    }
+
+    #[inline]
+    fn pop(&mut self, name: &JsString) -> VariableInfoId {
+        if let Some(pid) = name.interned_pool_id() {
+            let stack = self
+                .by_pool_id
+                .get_mut(&pid)
+                .expect("Nonexistent variable info requested");
+            let popped = stack.top;
+            if let Some(prev) = stack.rest.pop() {
+                stack.top = prev;
+            } else {
+                self.by_pool_id.remove(&pid);
+            }
+            popped
+        } else {
+            let stack = self
+                .by_other
+                .get_mut(name)
+                .expect("Nonexistent variable info requested");
+            let popped = stack.top;
+            if let Some(prev) = stack.rest.pop() {
+                stack.top = prev;
+            } else {
+                self.by_other.remove(name);
+            }
+            popped
+        }
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        self.by_pool_id.clear();
+        self.by_other.clear();
     }
 }
 
@@ -3494,7 +3848,9 @@ fn local_add_potential_conflict(
         && let Some(renaming_info) = &mut declared.renaming_info
         && variable_info != this
     {
-        renaming_info.add_potential_shadow_variable(variable_info);
+        renaming_info
+            .potential_shadow_variables
+            .insert(variable_info);
     }
 }
 
@@ -3504,6 +3860,9 @@ fn local_add_potential_conflict(
 /// changes this. Java remembers for a variable to be renamed all variables its new name could
 /// shadow or be shadowed by, only to compare their names with the new one; those of another root
 /// are never equal to it.
+/// Uses `JsString::hash_bits_u32()` directly (O(1)) when `name` contains no `"$jscomp"` after
+/// index 0, and `JsString::key_of_units(&units[..i])` when it does.
+#[inline]
 fn name_root(name: &JsString) -> u32 {
     const SEPARATOR_START: [u16; 7] = [
         b'$' as u16,
@@ -3515,14 +3874,16 @@ fn name_root(name: &JsString) -> u32 {
         b'p' as u16,
     ];
     let units = name.as_units();
-    let mut hash = 0x811c_9dc5u32;
-    for (i, &unit) in units.iter().enumerate() {
-        if unit == SEPARATOR_START[0] && i > 0 && units[i..].starts_with(&SEPARATOR_START) {
-            break;
+    if units.len() > 7 {
+        let mut i = 1;
+        while i + 7 <= units.len() {
+            if units[i] == SEPARATOR_START[0] && units[i..].starts_with(&SEPARATOR_START) {
+                return JsString::key_of_units(&units[..i]);
+            }
+            i += 1;
         }
-        hash = (hash ^ u32::from(unit)).wrapping_mul(0x0100_0193);
     }
-    hash
+    name.hash_bits_u32()
 }
 
 struct LocalInverter<'h> {
@@ -3533,11 +3894,15 @@ struct LocalInverter<'h> {
     chunk_body_refs: FastVarRefSet,
     chunk_fn_refs: FastVarRefSet,
     scope_context_stack: Vec<LocalScopeContext>,
-    variables_stacked_by_name: VariableInfoStackMap,
+    variables_stacked_by_name: FastVarStackMap,
     variable_infos: Vec<LocalVariableInfo>,
     /// `name_root` of each of `variable_infos`.
     name_roots: Vec<u32>,
-    pending_renames: Vec<(Vec<NodeId>, JsString)>,
+    pending_renames: FlatRenames,
+    current_change_scope: Option<NodeId>,
+    pending_fn_decl_outer_cs: Option<NodeId>,
+    changed_scopes_seen: LookupSet<NodeId>,
+    changed_scopes: Vec<NodeId>,
 }
 
 impl<'h> LocalInverter<'h> {
@@ -3550,10 +3915,21 @@ impl<'h> LocalInverter<'h> {
             chunk_body_refs: FastVarRefSet::default(),
             chunk_fn_refs: FastVarRefSet::default(),
             scope_context_stack: Vec::new(),
-            variables_stacked_by_name: VariableInfoStackMap::new(),
+            variables_stacked_by_name: FastVarStackMap::new(),
             variable_infos: Vec::new(),
             name_roots: Vec::new(),
-            pending_renames: Vec::new(),
+            pending_renames: FlatRenames::new(),
+            current_change_scope: None,
+            pending_fn_decl_outer_cs: None,
+            changed_scopes_seen: LookupSet::default(),
+            changed_scopes: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn record_changed_scope(&mut self, cs: NodeId) {
+        if self.changed_scopes_seen.insert(cs) {
+            self.changed_scopes.push(cs);
         }
     }
 
@@ -3564,11 +3940,13 @@ impl<'h> LocalInverter<'h> {
         header: &'h IifeInvertHeader,
         first: NodeId,
         count: usize,
-        verify: bool,
+        _verify: bool,
     ) -> Result<IifeChunkOutput, ()> {
         self.base_depth = 2;
         self.iife_header = Some(header);
         let parent = first.get_parent(ast);
+        self.current_change_scope =
+            crate::change_tracker::ChangeTracker::get_enclosing_change_scope_root(ast, parent);
         let mut cur = Some(first);
         let mut rem = count;
         while rem > 0
@@ -3597,10 +3975,15 @@ impl<'h> LocalInverter<'h> {
             {
                 let shadows = info
                     .potential_shadow_variables
+                    .as_slice()
                     .iter()
                     .map(|&sid| to_shadow(&self.variable_infos, sid))
                     .collect();
-                var_contribs.push((iife_var_idx, info.reference_nodes.clone(), shadows));
+                var_contribs.push((
+                    iife_var_idx,
+                    info.reference_nodes.as_slice().to_vec(),
+                    shadows,
+                ));
             }
         }
         let body_refs = self
@@ -3615,12 +3998,8 @@ impl<'h> LocalInverter<'h> {
             .iter()
             .map(|&id| to_shadow(&self.variable_infos, id))
             .collect();
-        let pending_renames = std::mem::take(&mut self.pending_renames);
-        let changed_scopes = if verify {
-            Vec::new()
-        } else {
-            collect_changed_scopes_for_renames(ast, &pending_renames)
-        };
+        let pending_renames = std::mem::replace(&mut self.pending_renames, FlatRenames::new());
+        let changed_scopes = std::mem::take(&mut self.changed_scopes);
         Ok(IifeChunkOutput {
             iife_idx,
             pending_renames,
@@ -3639,29 +4018,20 @@ impl<'h> LocalInverter<'h> {
 
     fn push_var_info_on_stack(&mut self, info: VariableInfoId) {
         let name = self.variable_infos[info.0].get_name();
-        if let Some(stack) = self.variables_stacked_by_name.map_of_stacks.get_mut(name) {
-            stack.push(info);
-        } else {
-            self.variables_stacked_by_name
-                .map_of_stacks
-                .insert(name.clone(), vec![info]);
-        }
+        self.variables_stacked_by_name.push(name, info);
     }
 
     fn get_or_create_current_variable_info(&mut self, name: &JsString) -> VariableInfoId {
-        if let Some(stack) = self.variables_stacked_by_name.map_of_stacks.get(name)
-            && let Some(&top) = stack.last()
-        {
+        if let Some(top) = self.variables_stacked_by_name.top(name) {
             return top;
         }
         if let Some(header) = self.iife_header
             && let Some(&iife_var_idx) = header.name_to_var.get(name)
         {
             let decl = &header.vars[iife_var_idx as usize];
-            let renaming_info = decl
-                .preferred_name
-                .as_ref()
-                .map(|pref| RenamingInfo::new(decl.current_name.clone(), pref.clone()));
+            let renaming_info = decl.preferred_name.as_ref().map(|pref| {
+                LocalRenamingInfo::new(decl.current_name.clone(), pref.as_units().len())
+            });
             let is_renamable = renaming_info.is_some();
             let id =
                 self.new_variable_info(LocalVariableInfo::Declared(LocalDeclaredVariableInfo {
@@ -3673,17 +4043,13 @@ impl<'h> LocalInverter<'h> {
             if is_renamable {
                 self.iife_proxy_ids.push((iife_var_idx, id));
             }
-            self.variables_stacked_by_name
-                .get_variable_info_stack(name)
-                .push(id);
+            self.variables_stacked_by_name.push(name, id);
             return id;
         }
         let variable_info = self.new_variable_info(LocalVariableInfo::Undeclared(
             UndeclaredVariableInfo::new(name.clone()),
         ));
-        self.variables_stacked_by_name
-            .get_variable_info_stack(name)
-            .push(variable_info);
+        self.variables_stacked_by_name.push(name, variable_info);
         variable_info
     }
 
@@ -3691,6 +4057,19 @@ impl<'h> LocalInverter<'h> {
     /// zero `$jscomp$` names and running `LocalInverter` on those that do.
     fn traverse_global_subtree(&mut self, ast: &Ast, n: NodeId) -> Result<(), ()> {
         match n.get_token(ast) {
+            Token::NUMBER
+            | Token::STRINGLIT
+            | Token::THIS
+            | Token::TRUE
+            | Token::FALSE
+            | Token::NULL
+            | Token::EMPTY
+            | Token::REGEXP
+            | Token::TEMPLATELIT_STRING
+            | Token::BIGINT
+            | Token::BREAK
+            | Token::CONTINUE
+            | Token::DEBUGGER => return Ok(()),
             Token::MODULE_BODY => return Err(()),
             Token::FUNCTION => {
                 if !subtree_has_jscomp_name(ast, n) {
@@ -3746,11 +4125,17 @@ impl<'h> LocalInverter<'h> {
     ) -> Result<(), ()> {
         let fn_name = n.get_first_child(ast).unwrap();
         let is_function_declaration = parent.is_some() && NodeUtil::is_function_declaration(ast, n);
+        let outer_cs = self.current_change_scope;
         if is_function_declaration && (self.base_depth > 0 || !self.scope_context_stack.is_empty())
         {
+            self.current_change_scope = Some(n);
+            self.pending_fn_decl_outer_cs = outer_cs;
             self.traverse_local_node(ast, fn_name, Some(n))?;
+            self.pending_fn_decl_outer_cs = None;
+            self.current_change_scope = outer_cs;
         }
         self.enter_local_scope(ast, n)?;
+        self.current_change_scope = Some(n);
         if !is_function_declaration {
             self.traverse_local_node(ast, fn_name, Some(n))?;
         }
@@ -3758,6 +4143,7 @@ impl<'h> LocalInverter<'h> {
         let body = args.get_next(ast).unwrap();
         self.traverse_local_node(ast, args, Some(n))?;
         self.traverse_local_node(ast, body, Some(n))?;
+        self.current_change_scope = outer_cs;
         self.exit_local_scope();
         Ok(())
     }
@@ -3770,17 +4156,38 @@ impl<'h> LocalInverter<'h> {
     ) -> Result<(), ()> {
         let token = n.get_token(ast);
         match token {
-            Token::MODULE_BODY | Token::IMPORT | Token::EXPORT => return Err(()),
-            Token::NAME | Token::IMPORT_STAR => {
-                let mut child = n.get_first_child(ast);
-                while let Some(c) = child {
+            Token::NUMBER
+            | Token::STRINGLIT
+            | Token::THIS
+            | Token::TRUE
+            | Token::FALSE
+            | Token::NULL
+            | Token::EMPTY
+            | Token::REGEXP
+            | Token::TEMPLATELIT_STRING
+            | Token::BIGINT
+            | Token::BREAK
+            | Token::CONTINUE
+            | Token::DEBUGGER => return Ok(()),
+            Token::GETPROP | Token::OPTCHAIN_GETPROP => {
+                if let Some(c) = n.get_first_child(ast) {
                     self.traverse_local_node(ast, c, Some(n))?;
-                    child = c.get_next(ast);
                 }
-                if token == Token::IMPORT_STAR || NodeUtil::is_reference_name(ast, n) {
-                    let name = n.get_string_ref(ast);
+                return Ok(());
+            }
+            Token::MODULE_BODY | Token::IMPORT | Token::EXPORT => return Err(()),
+            Token::NAME => {
+                if let Some(c) = n.get_first_child(ast) {
+                    self.traverse_local_node(ast, c, Some(n))?;
+                }
+                let name = n.get_string_ref(ast);
+                if !name.is_empty() {
                     let variable_info = self.get_or_create_current_variable_info(name);
-                    self.variable_infos[variable_info.0].add_reference_node(n);
+                    self.variable_infos[variable_info.0].add_reference_node(
+                        n,
+                        self.current_change_scope,
+                        self.pending_fn_decl_outer_cs,
+                    );
                     if let Some(top) = self.scope_context_stack.last_mut() {
                         top.referenced_variables.insert(variable_info);
                     } else if self.base_depth > 0 {
@@ -3788,6 +4195,29 @@ impl<'h> LocalInverter<'h> {
                         if self.variable_infos[variable_info.0].get_scope_depth() <= 1 {
                             self.chunk_fn_refs.insert(variable_info);
                         }
+                    }
+                }
+                return Ok(());
+            }
+            Token::IMPORT_STAR => {
+                let mut child = n.get_first_child(ast);
+                while let Some(c) = child {
+                    self.traverse_local_node(ast, c, Some(n))?;
+                    child = c.get_next(ast);
+                }
+                let name = n.get_string_ref(ast);
+                let variable_info = self.get_or_create_current_variable_info(name);
+                self.variable_infos[variable_info.0].add_reference_node(
+                    n,
+                    self.current_change_scope,
+                    self.pending_fn_decl_outer_cs,
+                );
+                if let Some(top) = self.scope_context_stack.last_mut() {
+                    top.referenced_variables.insert(variable_info);
+                } else if self.base_depth > 0 {
+                    self.chunk_body_refs.insert(variable_info);
+                    if self.variable_infos[variable_info.0].get_scope_depth() <= 1 {
+                        self.chunk_fn_refs.insert(variable_info);
                     }
                 }
                 return Ok(());
@@ -3865,7 +4295,11 @@ impl<'h> LocalInverter<'h> {
                 | Token::FOR_OF
                 | Token::FOR_AWAIT_OF
                 | Token::SWITCH_BODY
-        ) && NodeUtil::creates_block_scope(ast, n);
+        ) && {
+            let toks = n.subtree_tokens(ast);
+            (toks.may_have_declaration() || toks.may_have_function_or_class())
+                && NodeUtil::creates_block_scope(ast, n)
+        };
         if creates_block {
             self.enter_local_scope(ast, n)?;
         }
@@ -3971,8 +4405,10 @@ impl<'h> LocalInverter<'h> {
             let renaming_info =
                 if let Some(index_of_separator) = jscomp_separator_index(&current_name) {
                     has_renamable_declared = true;
-                    let inverted_name = current_name.substring(0, index_of_separator);
-                    Some(RenamingInfo::new(current_name.clone(), inverted_name))
+                    Some(LocalRenamingInfo::new(
+                        current_name.clone(),
+                        index_of_separator,
+                    ))
                 } else {
                     None
                 };
@@ -4032,7 +4468,7 @@ impl<'h> LocalInverter<'h> {
         for &declared_variable_info in &scope_context.declared_variable_infos {
             let old_stack_top = self
                 .variables_stacked_by_name
-                .pop_variable_info(self.variable_infos[declared_variable_info.0].get_name());
+                .pop(self.variable_infos[declared_variable_info.0].get_name());
             debug_assert_eq!(old_stack_top, declared_variable_info);
             self.try_to_invert_local(declared_variable_info);
         }
@@ -4044,24 +4480,45 @@ impl<'h> LocalInverter<'h> {
     }
 
     fn try_to_invert_local(&mut self, id: VariableInfoId) {
+        const ARGUMENTS_UNITS: &[u16] = &[
+            b'a' as u16,
+            b'r' as u16,
+            b'g' as u16,
+            b'u' as u16,
+            b'm' as u16,
+            b'e' as u16,
+            b'n' as u16,
+            b't' as u16,
+            b's' as u16,
+        ];
+        const SEP_UNITS: &[u16] = &[
+            b'$' as u16,
+            b'j' as u16,
+            b's' as u16,
+            b'c' as u16,
+            b'o' as u16,
+            b'm' as u16,
+            b'p' as u16,
+            b'$' as u16,
+        ];
         let LocalVariableInfo::Declared(declared) = &self.variable_infos[id.0] else {
             unreachable!();
         };
         let Some(renaming_info) = &declared.renaming_info else {
             return;
         };
-        let shadows = &renaming_info.potential_shadow_variables;
-        let disallowed_set: Option<LookupSet<&JsString>> = if shadows.len() > 16 {
+        let shadows = renaming_info.potential_shadow_variables.as_slice();
+        let disallowed_set: Option<LookupSet<&[u16]>> = if shadows.len() > 16 {
             let mut s = LookupSet::with_capacity(shadows.len());
             for &sid in shadows {
-                s.insert(self.variable_infos[sid.0].get_name());
+                s.insert(self.variable_infos[sid.0].get_name().as_units());
             }
             Some(s)
         } else {
             None
         };
-        let is_disallowed = |cand: &JsString| -> bool {
-            if *cand == MakeDeclaredNamesUnique::ARGUMENTS {
+        let is_disallowed = |cand: &[u16]| -> bool {
+            if cand == ARGUMENTS_UNITS {
                 return true;
             }
             if let Some(ref s) = disallowed_set {
@@ -4069,38 +4526,88 @@ impl<'h> LocalInverter<'h> {
             } else {
                 shadows
                     .iter()
-                    .any(|&sid| self.variable_infos[sid.0].get_name() == cand)
+                    .any(|&sid| self.variable_infos[sid.0].get_name().as_units() == cand)
             }
         };
-        let mut new_name = renaming_info.preferred_name.clone();
-        if is_disallowed(&new_name) {
-            let base_name = renaming_info
-                .preferred_name
-                .concat(&ContextualRenamer::UNIQUE_ID_SEPARATOR.into());
+        let cur_units = renaming_info.current_name.as_units();
+        let pref_units = &cur_units[..renaming_info.separator_index];
+        // Rust-only (performance divergence): test candidate spellings directly as UTF-16 slices
+        // (stack buffer for `$jscomp$N` retries) and intern via the worker thread-local pool cache
+        // only once a changed final name is chosen, avoiding per-variable `substring`/`concat`
+        // heap allocations.
+        let interned_new: Option<JsString> = if !is_disallowed(pref_units) {
+            Some(RhinoStringPool::add_or_get_slice(pref_units))
+        } else {
+            let base_len = pref_units.len() + SEP_UNITS.len();
+            let mut stack_buf = [0u16; 64];
+            let mut heap_buf: Vec<u16> = Vec::new();
+            let use_stack = base_len + 12 <= stack_buf.len();
+            if use_stack {
+                stack_buf[..pref_units.len()].copy_from_slice(pref_units);
+                stack_buf[pref_units.len()..base_len].copy_from_slice(SEP_UNITS);
+            } else {
+                heap_buf.reserve(base_len + 12);
+                heap_buf.extend_from_slice(pref_units);
+                heap_buf.extend_from_slice(SEP_UNITS);
+            }
             let mut i: i32 = 0;
+            let mut digits = [0u16; 12];
             loop {
-                new_name = base_name.concat(&JsString::from(i.to_string()));
+                let mut n = i;
+                let mut dlen = 0usize;
+                if n == 0 {
+                    digits[0] = b'0' as u16;
+                    dlen = 1;
+                } else {
+                    while n > 0 {
+                        digits[dlen] = b'0' as u16 + (n % 10) as u16;
+                        n /= 10;
+                        dlen += 1;
+                    }
+                }
+                let cand: &[u16] = if use_stack {
+                    for (dst, &d) in stack_buf[base_len..base_len + dlen]
+                        .iter_mut()
+                        .zip(digits[..dlen].iter().rev())
+                    {
+                        *dst = d;
+                    }
+                    &stack_buf[..base_len + dlen]
+                } else {
+                    heap_buf.truncate(base_len);
+                    for &d in digits[..dlen].iter().rev() {
+                        heap_buf.push(d);
+                    }
+                    &heap_buf
+                };
                 i += 1;
-                if !is_disallowed(&new_name) {
-                    break;
+                if !is_disallowed(cand) {
+                    break if cand == cur_units {
+                        None
+                    } else {
+                        Some(RhinoStringPool::add_or_get_slice(cand))
+                    };
                 }
             }
-        }
-        let changed = new_name != renaming_info.current_name;
+        };
         drop(disallowed_set);
         let LocalVariableInfo::Declared(declared) = &mut self.variable_infos[id.0] else {
             unreachable!();
         };
-        if changed {
-            // Rust-only (performance divergence): intern on worker threads so main-thread apply
-            // avoids serial string-pool lookups across every renamed local variable.
-            let new_name = RhinoStringPool::add_or_get(new_name);
-            let nodes =
-                std::mem::take(&mut declared.renaming_info.as_mut().unwrap().reference_nodes);
-            self.pending_renames.push((nodes, new_name.clone()));
+        if let Some(new_name) = interned_new {
+            let info = declared.renaming_info.take().unwrap();
+            self.pending_renames
+                .push(info.reference_nodes.as_slice(), new_name.clone());
             declared.name = new_name;
+            if let Some(cs) = info.changed_scopes.first {
+                self.record_changed_scope(cs);
+            }
+            for cs in info.changed_scopes.extra {
+                self.record_changed_scope(cs);
+            }
+        } else {
+            declared.renaming_info = None;
         }
-        declared.renaming_info = None;
     }
 }
 
@@ -4154,6 +4661,13 @@ fn scan_vars_local(
             return scan_vars_local(ast, block, scope_root, hoist_scope, block_scope, declare);
         }
         _ => {}
+    }
+    let toks = n.subtree_tokens(ast);
+    if !toks.may_have_declaration()
+        && !toks.may_have_function_or_class()
+        && !matches!(n.get_token(ast), Token::EXPORT | Token::MODULE_BODY)
+    {
+        return Ok(());
     }
     let is_block_start = block_scope && n == scope_root;
     let entering_new_block = !is_block_start && NodeUtil::creates_block_scope(ast, n);

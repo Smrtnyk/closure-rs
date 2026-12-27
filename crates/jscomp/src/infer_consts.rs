@@ -93,11 +93,12 @@ pub(crate) struct InferConstsHandoff {
     /// The name nodes of the global variables among `vars`.
     globals: LookupSet<NodeId>,
     /// Rust-only (performance divergence): `(assigned_once, first_is_init_decl, well_defined,
-    /// first_hoisted_js_name)` summaries for global variables declared in both `externs` and `js`,
-    /// computed from their `js`-only references when either no `js` declaration is a hoisted
-    /// function or the very first `js` reference is the hoisted function declaration itself (so
-    /// `InferConsts` performs no hoisted-function jump for it).
-    extern_redeclared_globals: LookupMap<JsString, (bool, bool, bool, Option<NodeId>)>,
+    /// first_hoisted_js_name, has_later_hoisted)` summaries for global variables declared in both
+    /// `externs` and `js`, computed from their `js`-only references. When `has_later_hoisted` is
+    /// true, only `assigned_once` is valid (for a `js` `Token::FUNCTION` hoisted declaration,
+    /// where `is_inferred_const` checks only `is_assigned_once_in_lifetime`, which is
+    /// order-independent).
+    extern_redeclared_globals: LookupMap<JsString, (bool, bool, bool, Option<NodeId>, bool)>,
     /// Whether an extern reference jumped into a hoisted function in `js`, which could reorder
     /// global variable references (local variables remain valid).
     global_hoisted_jump_from_externs: bool,
@@ -108,7 +109,7 @@ pub(crate) struct HandoffBuilder {
     vars: Vec<(VarId, Option<bool>, bool)>,
     leaf_decisions: Vec<(NodeId, bool, bool)>,
     globals: LookupSet<NodeId>,
-    extern_redeclared_globals: LookupMap<JsString, (bool, bool, bool, Option<NodeId>)>,
+    extern_redeclared_globals: LookupMap<JsString, (bool, bool, bool, Option<NodeId>, bool)>,
     global_hoisted_jump_from_externs: bool,
     usable: bool,
 }
@@ -215,23 +216,24 @@ impl HandoffBuilder {
                             .references
                             .iter()
                             .any(|r| r.is_hoisted_function(compiler));
-                    if !has_later_hoisted {
-                        let assigned_once = js_only.is_assigned_once_in_lifetime(compiler);
-                        let first_is_init_decl = assigned_once
-                            && js_only.first_reference_is_assigning_declaration(compiler);
-                        let well_defined = first_is_init_decl && js_only.is_well_defined(compiler);
-                        let first_hoisted =
-                            first_is_hoisted.then(|| js_only.references[0].get_node());
-                        self.extern_redeclared_globals.insert(
-                            v.get_name(compiler),
-                            (
-                                assigned_once,
-                                first_is_init_decl,
-                                well_defined,
-                                first_hoisted,
-                            ),
-                        );
-                    }
+                    let assigned_once = js_only.is_assigned_once_in_lifetime(compiler);
+                    let first_is_init_decl = !has_later_hoisted
+                        && assigned_once
+                        && js_only.first_reference_is_assigning_declaration(compiler);
+                    let well_defined = !has_later_hoisted
+                        && first_is_init_decl
+                        && js_only.is_well_defined(compiler);
+                    let first_hoisted = first_is_hoisted.then(|| js_only.references[0].get_node());
+                    self.extern_redeclared_globals.insert(
+                        v.get_name(compiler),
+                        (
+                            assigned_once,
+                            first_is_init_decl,
+                            well_defined,
+                            first_hoisted,
+                            has_later_hoisted,
+                        ),
+                    );
                 }
             }
             return;
@@ -373,29 +375,46 @@ impl InferConstsHandoff {
             let name_node = v.get_name_node(compiler)?;
             if self.global_hoisted_jump_from_externs || !self.globals.contains(&name_node) {
                 if !self.global_hoisted_jump_from_externs
-                    && let Some(&(assigned_once, first_is_init_decl, well_defined, first_hoisted)) =
-                        self.extern_redeclared_globals
-                            .get(&v.var_data(compiler).name)
+                    && let Some(&(
+                        assigned_once,
+                        first_is_init_decl,
+                        well_defined,
+                        first_hoisted,
+                        has_later_hoisted,
+                    )) = self
+                        .extern_redeclared_globals
+                        .get(&v.var_data(compiler).name)
                 {
-                    let is_hoisted = v
-                        .get_parent_node(compiler)
-                        .is_some_and(|p| NodeUtil::is_hoisted_function_declaration(compiler, p));
-                    if !is_hoisted || first_hoisted == Some(name_node) {
-                        let answer = if name_node.is_inferred_constant_var(compiler) {
-                            None
+                    let is_hoisted = v.get_parent_node(compiler).is_some_and(|p| {
+                        p.is_function(compiler)
+                            && NodeUtil::is_hoisted_function_declaration(compiler, p)
+                    });
+                    // For a hoisted `Token::FUNCTION` declaration in `js`, `is_inferred_const`
+                    // depends solely on `is_assigned_once_in_lifetime`, which is order-independent
+                    // even when a `js` reference preceded the hoisted declaration.
+                    if is_hoisted || !has_later_hoisted {
+                        let ok = if has_later_hoisted {
+                            is_hoisted
                         } else {
-                            Some(InferConsts::inferred_const_from_summary(
-                                compiler,
-                                v,
-                                assigned_once,
-                                first_is_init_decl,
-                                well_defined,
-                            )?)
+                            !is_hoisted || first_hoisted == Some(name_node)
                         };
-                        if let Some(decision) = InferConsts::decide(compiler, v, answer) {
-                            extra_decisions.push(decision);
+                        if ok {
+                            let answer = if name_node.is_inferred_constant_var(compiler) {
+                                None
+                            } else {
+                                Some(InferConsts::inferred_const_from_summary(
+                                    compiler,
+                                    v,
+                                    assigned_once,
+                                    first_is_init_decl,
+                                    well_defined,
+                                )?)
+                            };
+                            if let Some(decision) = InferConsts::decide(compiler, v, answer) {
+                                extra_decisions.push(decision);
+                            }
+                            continue;
                         }
-                        continue;
                     }
                 }
                 if missing.insert(name_node) {
@@ -437,6 +456,10 @@ struct InferConstsBehavior {
 }
 
 impl Behavior for InferConstsBehavior {
+    fn allows_pass_over(&self) -> bool {
+        true
+    }
+
     fn infer_consts_leaf_fast_path(&self) -> bool {
         self.leaf_fast_path
     }
@@ -1654,6 +1677,10 @@ impl MissingGlobalsBehavior {
 }
 
 impl Behavior for MissingGlobalsBehavior {
+    fn allows_pass_over(&self) -> bool {
+        true
+    }
+
     fn scope_exits_change_only_their_scopes(&self) -> bool {
         true
     }
@@ -1902,6 +1929,7 @@ impl InferConsts {
     /// Rust-only (performance divergence): what `considerVar` sets for a variable with a name
     /// node given `isInferredConst` (`answer`, None when its name node is already inferred
     /// constant): `(name node, declared, inferred)`, or None when it sets nothing.
+    #[inline]
     fn decide(
         compiler: &AbstractCompiler,
         v: VarId,
@@ -1912,24 +1940,38 @@ impl InferConsts {
         }
         let name_node = v.get_name_node(compiler)?;
         let declared = !name_node.is_declared_constant_var(compiler)
-            && (v.get_jsdoc_info(compiler).is_some_and(|d| d.is_constant())
-                || name_node.get_parent(compiler).unwrap().is_const(compiler));
+            && (name_node.get_parent(compiler).unwrap().is_const(compiler)
+                || v.get_jsdoc_info(compiler).is_some_and(|d| d.is_constant()));
         let inferred = !name_node.is_inferred_constant_var(compiler)
             && answer.expect("an answer for a name node not inferred constant");
         (declared || inferred).then_some((name_node, declared, inferred))
     }
 
-    /// `considerVar` for every variable of the code from `handoff`.
+    /// `considerVar` for every variable of the code from `handoff`, applying constant flags in
+    /// place without allocating an intermediate `decisions` vector.
     fn consider_handed_off(
         compiler: &mut AbstractCompiler,
         handoff: &InferConstsHandoff,
         include_globals: bool,
     ) {
-        for (name_node, declared, inferred) in handoff.decisions(compiler, include_globals) {
-            if declared {
+        for &(v, answer, is_global) in &handoff.vars {
+            if !include_globals && is_global {
+                continue;
+            }
+            if let Some((name_node, declared, inferred)) = Self::decide(compiler, v, answer) {
+                if declared {
+                    name_node.set_declared_constant_var(compiler, true);
+                }
+                if inferred {
+                    name_node.set_inferred_constant_var(compiler, true);
+                }
+            }
+        }
+        for &(name_node, declared, inferred) in &handoff.leaf_decisions {
+            if declared && !name_node.is_declared_constant_var(compiler) {
                 name_node.set_declared_constant_var(compiler, true);
             }
-            if inferred {
+            if inferred && !name_node.is_inferred_constant_var(compiler) {
                 name_node.set_inferred_constant_var(compiler, true);
             }
         }

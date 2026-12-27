@@ -24,7 +24,7 @@ use crate::{
     abstract_compiler::AbstractCompiler, ast_analyzer::AstAnalyzer,
     coding_convention::CodingConvention, node_util::NodeUtil,
 };
-use closure_rhino::fast_hash::{IndexMap, IndexSet};
+use closure_rhino::fast_hash::{IndexMap, IndexSet, LookupMap, LookupSet};
 use closure_rhino::{
     check_argument, check_not_null, check_state,
     ir::IR,
@@ -32,12 +32,17 @@ use closure_rhino::{
     node::{Ast, NodeId, TokenSet},
     token::Token,
 };
+use std::sync::LazyLock;
 
 // A string to use to represent "this".  Anything that is not a valid
 // identifier can be used, so we use "this".
 pub const THIS_MARKER: &str = "this";
 
 pub const REST_MARKER: &str = "rest param";
+
+/// Rust-only (performance divergence): cached `JsString` for `THIS_MARKER` to avoid repeated
+/// conversions during argument injection and temp analysis.
+static THIS_MARKER_JS: LazyLock<JsString> = LazyLock::new(|| JsString::from(THIS_MARKER));
 
 /// Local syntax facts used to decide how a candidate function can be inlined.
 #[derive(Default)]
@@ -78,38 +83,81 @@ impl FunctionArgumentInjector {
         parent: Option<NodeId>,
         replacements: &mut IndexMap<JsString, NodeId>,
     ) -> NodeId {
-        self.inject_with_replace_this(compiler, node, parent, replacements, true)
+        if replacements.is_empty() {
+            return node;
+        }
+        // Rust-only (performance divergence): precompute a 64-bit Bloom mask over non-`this`
+        // replacement names so `NAME` lookups skip hashing and `JsString` cloning, and skip the
+        // walk entirely when the only replacement is `this -> this`.
+        let this_key = &*THIS_MARKER_JS;
+        let mut name_mask = 0u64;
+        let mut has_name_repls = false;
+        for key in replacements.keys() {
+            if key != this_key {
+                has_name_repls = true;
+                name_mask |= 1u64 << (key.hash_bits_u32() & 63);
+            }
+        }
+        if !has_name_repls
+            && replacements
+                .get(this_key)
+                .is_some_and(|tpl| tpl.is_this(compiler))
+        {
+            return node;
+        }
+        self.inject_with_replace_this(
+            compiler,
+            node,
+            parent,
+            replacements,
+            name_mask,
+            has_name_repls,
+            true,
+        )
     }
 
     // port: FunctionArgumentInjector#inject(AbstractCompiler,Node,Node,Map,boolean)
+    #[allow(clippy::too_many_arguments)]
     fn inject_with_replace_this(
         &self,
         compiler: &mut AbstractCompiler,
         node: NodeId,
         parent: Option<NodeId>,
         replacements: &mut IndexMap<JsString, NodeId>,
+        name_mask: u64,
+        has_name_repls: bool,
         mut replace_this: bool,
     ) -> NodeId {
-        if node.is_name(compiler) {
-            let replacement_template = replacements.get(&node.get_string(compiler)).copied();
-            if let Some(replacement_template) = replacement_template {
-                // This should not be replacing declared names.
-                let parent = parent.unwrap();
-                check_state!(
-                    !(parent.is_function(compiler)
-                        || parent.is_var(compiler)
-                        || parent.is_catch(compiler)),
-                    "%s",
-                    parent.to_string(compiler)
-                );
-                // The name may need to be replaced more than once,
-                // so we need to clone the node.
-                let replacement = replacement_template.clone_tree(compiler);
-                node.replace_with(compiler, replacement);
-                return replacement;
+        let token = node.get_token(compiler);
+        if token == Token::NAME {
+            if has_name_repls {
+                let s = node.get_string_ref(compiler);
+                let replacement_template = if (name_mask & (1u64 << (s.hash_bits_u32() & 63))) != 0
+                {
+                    replacements.get(s).copied()
+                } else {
+                    None
+                };
+                if let Some(replacement_template) = replacement_template {
+                    // This should not be replacing declared names.
+                    let parent = parent.unwrap();
+                    check_state!(
+                        !(parent.is_function(compiler)
+                            || parent.is_var(compiler)
+                            || parent.is_catch(compiler)),
+                        "%s",
+                        parent.to_string(compiler)
+                    );
+                    // The name may need to be replaced more than once,
+                    // so we need to clone the node.
+                    let replacement = replacement_template.clone_tree(compiler);
+                    node.replace_with(compiler, replacement);
+                    return replacement;
+                }
             }
-        } else if replace_this && node.is_this(compiler) {
-            let replacement_template = replacements.get(&JsString::from(THIS_MARKER)).copied();
+        } else if replace_this && token == Token::THIS {
+            let this_key = &*THIS_MARKER_JS;
+            let replacement_template = replacements.get(this_key).copied();
             let replacement_template = check_not_null!(replacement_template);
             if !replacement_template.is_this(compiler) {
                 // The name may need to be replaced more than once,
@@ -124,13 +172,13 @@ impl FunctionArgumentInjector {
                     .get_ast_analyzer()
                     .may_have_side_effects(compiler, replacement_template)
                 {
-                    replacements.shift_remove(&JsString::from(THIS_MARKER));
+                    replacements.shift_remove(this_key);
                 }
 
                 return replacement;
             }
-        } else if (node.is_function(compiler) && !node.is_arrow_function(compiler))
-            || node.is_member_field_def(compiler)
+        } else if (token == Token::FUNCTION && !node.is_arrow_function(compiler))
+            || token == Token::MEMBER_FIELD_DEF
             || NodeUtil::is_class_static_block(compiler, node)
         {
             // Once we enter another non-arrow function, class field initializer, or static block,
@@ -138,7 +186,7 @@ impl FunctionArgumentInjector {
             replace_this = false;
         }
 
-        if node.is_computed_field_def(compiler) {
+        if token == Token::COMPUTED_FIELD_DEF {
             let key = node.get_first_child(compiler);
             if let Some(key) = key {
                 let key = self.inject_with_replace_this(
@@ -146,6 +194,8 @@ impl FunctionArgumentInjector {
                     key,
                     Some(node),
                     replacements,
+                    name_mask,
+                    has_name_repls,
                     replace_this,
                 );
                 let value = key.get_next(compiler);
@@ -155,6 +205,8 @@ impl FunctionArgumentInjector {
                         value,
                         Some(node),
                         replacements,
+                        name_mask,
+                        has_name_repls,
                         /* replaceThis= */ false,
                     );
                 }
@@ -171,12 +223,35 @@ impl FunctionArgumentInjector {
                 current,
                 Some(node),
                 replacements,
+                name_mask,
+                has_name_repls,
                 replace_this,
             );
             c = current.get_next(compiler);
         }
 
         node
+    }
+
+    /// Rust-only: inserts into the parameter map while preserving Guava's `ImmutableMap.Builder`
+    /// duplicate-key panic text without an intermediate `Vec`.
+    #[inline]
+    fn put_param_arg(
+        ast: &Ast,
+        map: &mut IndexMap<JsString, ParamArgPair>,
+        key: JsString,
+        value: ParamArgPair,
+    ) {
+        if let Some(existing) = map.get(&key) {
+            panic!(
+                "Multiple entries with same key: {}={} and {}={}",
+                key,
+                value.to_string(ast),
+                key,
+                existing.to_string(ast)
+            );
+        }
+        map.insert(key, value);
     }
 
     /// Get a mapping for function parameter names to call arguments.
@@ -189,18 +264,30 @@ impl FunctionArgumentInjector {
         safe_name_id_supplier: &(dyn Fn() -> String + Send + Sync),
     ) -> IndexMap<JsString, ParamArgPair> {
         // Create an parameterName -> expression map
-        let mut arg_map = ImmutableMapBuilder::new();
+        let mut arg_map: IndexMap<JsString, ParamArgPair> =
+            IndexMap::with_capacity_and_hasher(4, Default::default());
+        let this_key = THIS_MARKER_JS.clone();
 
         // CALL NODE: [ NAME, ARG1, ARG2, ... ]
         let mut c_arg = call_node.get_second_child(ast);
         if c_arg.is_some() && NodeUtil::is_function_object_call(ast, call_node) {
             if !fn_node.is_arrow_function(ast) {
                 let marker = this_marker_node(ast);
-                arg_map.put(THIS_MARKER, ParamArgPair::new(marker, c_arg.unwrap()));
+                Self::put_param_arg(
+                    ast,
+                    &mut arg_map,
+                    this_key,
+                    ParamArgPair::new(marker, c_arg.unwrap()),
+                );
             } else {
                 let marker = this_marker_node(ast);
                 let this_node = IR::this_node(ast);
-                arg_map.put(THIS_MARKER, ParamArgPair::new(marker, this_node));
+                Self::put_param_arg(
+                    ast,
+                    &mut arg_map,
+                    this_key,
+                    ParamArgPair::new(marker, this_node),
+                );
             }
             c_arg = c_arg.unwrap().get_next(ast);
         } else {
@@ -212,7 +299,12 @@ impl FunctionArgumentInjector {
             );
             let marker = this_marker_node(ast);
             let undefined = NodeUtil::new_undefined_node(ast, Some(call_node));
-            arg_map.put(THIS_MARKER, ParamArgPair::new(marker, undefined));
+            Self::put_param_arg(
+                ast,
+                &mut arg_map,
+                this_key,
+                ParamArgPair::new(marker, undefined),
+            );
         }
 
         let mut fn_param = NodeUtil::get_function_parameters(ast, fn_node).get_first_child(ast);
@@ -233,14 +325,23 @@ impl FunctionArgumentInjector {
                         rest_arg = current.get_next(ast);
                     }
                     let rest_name = param.get_only_child(ast);
-                    arg_map.put(
-                        rest_name.get_string(ast),
+                    let rest_key = rest_name.get_string(ast);
+                    Self::put_param_arg(
+                        ast,
+                        &mut arg_map,
+                        rest_key,
                         ParamArgPair::new(rest_name, array),
                     );
-                    return arg_map.build_or_throw(ast);
+                    return arg_map;
                 } else {
                     check_state!(param.is_name(ast), "%s", param.to_string(ast));
-                    arg_map.put(param.get_string(ast), ParamArgPair::new(param, arg));
+                    let param_key = param.get_string(ast);
+                    Self::put_param_arg(
+                        ast,
+                        &mut arg_map,
+                        param_key,
+                        ParamArgPair::new(param, arg),
+                    );
                 }
                 c_arg = arg.get_next(ast);
             } else {
@@ -254,15 +355,24 @@ impl FunctionArgumentInjector {
                     // No arguments for REST parameters
                     let array = IR::arraylit(ast, &[]).srcref(ast, param);
                     let rest_name = param.get_only_child(ast);
-                    arg_map.put(
-                        rest_name.get_string(ast),
+                    let rest_key = rest_name.get_string(ast);
+                    Self::put_param_arg(
+                        ast,
+                        &mut arg_map,
+                        rest_key,
                         ParamArgPair::new(rest_name, array),
                     );
                 } else {
                     check_state!(param.is_name(ast), "%s", param.to_string(ast));
                     let src_location = call_node;
                     let undefined = NodeUtil::new_undefined_node(ast, Some(src_location));
-                    arg_map.put(param.get_string(ast), ParamArgPair::new(param, undefined));
+                    let param_key = param.get_string(ast);
+                    Self::put_param_arg(
+                        ast,
+                        &mut arg_map,
+                        param_key,
+                        ParamArgPair::new(param, undefined),
+                    );
                 }
             }
             fn_param = param.get_next(ast);
@@ -274,11 +384,16 @@ impl FunctionArgumentInjector {
             let unique_placeholder =
                 Self::get_unique_anonymous_parameter_name(safe_name_id_supplier);
             let name = IR::name(ast, unique_placeholder.as_str());
-            arg_map.put(unique_placeholder.as_str(), ParamArgPair::new(name, arg));
+            Self::put_param_arg(
+                ast,
+                &mut arg_map,
+                JsString::from(unique_placeholder.as_str()),
+                ParamArgPair::new(name, arg),
+            );
             c_arg = arg.get_next(ast);
         }
 
-        arg_map.build_or_throw(ast)
+        arg_map
     }
 
     /// Parameter names will be name unique when at a later time.
@@ -315,6 +430,9 @@ impl FunctionArgumentInjector {
     ) -> FunctionBodyFacts {
         let names = Self::get_function_parameter_set(ast, fn_node);
         let mut facts = FunctionBodyFacts::default();
+        if !FOR_INLINING && names.is_empty() {
+            return facts;
+        }
         Self::inspect_body::<FOR_INLINING>(
             ast,
             fn_node.get_last_child(ast).unwrap(),
@@ -419,6 +537,55 @@ impl FunctionArgumentInjector {
         true
     }
 
+    /// Rust-only (performance divergence): counts references to every parameter name in `arg_map`
+    /// in a single `skim_subtree` pass over `block` instead of walking `block` once per parameter.
+    fn count_param_references(
+        ast: &Ast,
+        block: NodeId,
+        arg_map: &IndexMap<JsString, ParamArgPair>,
+    ) -> Vec<i32> {
+        let len = arg_map.len();
+        let mut counts = vec![0i32; len];
+        if !block.has_children(ast) || len == 0 {
+            return counts;
+        }
+        static NAMES: TokenSet = TokenSet::of(&[Token::NAME]);
+        let mut mask = 0u64;
+        for key in arg_map.keys() {
+            mask |= 1u64 << (key.hash_bits_u32() & 63);
+        }
+        if len <= 16 {
+            let keys: Vec<&JsString> = arg_map.keys().collect();
+            block.skim_subtree(ast, &NAMES, |n, _| {
+                let s = n.get_string_ref(ast);
+                if (mask & (1u64 << (s.hash_bits_u32() & 63))) != 0 {
+                    for (idx, &k) in keys.iter().enumerate() {
+                        if k == s {
+                            counts[idx] += 1;
+                            break;
+                        }
+                    }
+                }
+                true
+            });
+        } else {
+            let mut idx_map: LookupMap<&JsString, usize> = LookupMap::with_capacity(len);
+            for (idx, key) in arg_map.keys().enumerate() {
+                idx_map.insert(key, idx);
+            }
+            block.skim_subtree(ast, &NAMES, |n, _| {
+                let s = n.get_string_ref(ast);
+                if (mask & (1u64 << (s.hash_bits_u32() & 63))) != 0
+                    && let Some(&idx) = idx_map.get(s)
+                {
+                    counts[idx] += 1;
+                }
+                true
+            });
+        }
+        counts
+    }
+
     /// Updates the set of parameter names that correspond to arguments from the call site that
     /// require aliases.
     ///
@@ -452,150 +619,147 @@ impl FunctionArgumentInjector {
         }
         let mut names_needing_temps: IndexSet<JsString> = modified_parameters.clone();
         let block = fn_node.get_last_child(compiler).unwrap();
+        let this_key = &*THIS_MARKER_JS;
 
-        // This field holds the parameter name corresponding to the last side-effectful
-        // argument. Args corresponding to all parameters before and including this parameter
-        // name would get hoisted using temps.
-        let mut requires_temps_up_to_this_parameter_name = JsString::from("");
+        // Index in `arg_map` of the last side-effectful argument requiring temps.
+        let mut requires_temps_up_to_idx: Option<usize> = None;
 
         let arg_count = arg_map.len() as i32;
+        let this_arg = arg_map[this_key].arg();
+        let this_is_implicit = NodeUtil::is_undefined(compiler, this_arg)
+            || (fn_node.is_arrow_function(compiler) && this_arg.is_this(compiler));
+        let has_minimal_parameters = this_is_implicit && arg_count <= 2; // this + one parameter
         // We limit the "trivial" bodies to those where there is a single expression or
-        // return, the expression is
-        let is_trivial_body = !block.has_children(compiler)
-            || (block.has_one_child(compiler)
-                && !self.body_may_have_conditional_code(
-                    compiler,
-                    block.get_last_child(compiler).unwrap(),
-                ));
-        let this_arg = arg_map[&JsString::from(THIS_MARKER)].arg();
-        let has_minimal_parameters = (NodeUtil::is_undefined(compiler, this_arg)
-            || (fn_node.is_arrow_function(compiler) && this_arg.is_this(compiler)))
-            && arg_count <= 2; // this + one parameter
+        // return without conditional code; only computed when `has_minimal_parameters` holds.
+        let is_trivial_body = has_minimal_parameters
+            && (!block.has_children(compiler)
+                || (block.has_one_child(compiler)
+                    && !self.body_may_have_conditional_code(
+                        compiler,
+                        block.get_last_child(compiler).unwrap(),
+                    )));
 
-        // Get the list of parameters that may need temporaries due to side-effects.
-        let parameters_that_may_need_temps = self.find_parameters_referenced_after_side_effect(
-            compiler,
-            &arg_map.keys().cloned().collect(),
-            block,
-        );
-        let names_after_side_effects =
-            parameters_that_may_need_temps.parameters_referenced_after_side_effect;
-        let parameters_with_names_referenced_before =
-            parameters_that_may_need_temps.parameters_with_names_referenced_before_parameter;
+        // Rust-only (performance divergence): count all parameter references in one pass and
+        // compute `find_parameters_referenced_after_side_effect` lazily only when an argument
+        // actually consults it (identical semantics, pure read-only analysis).
+        let ref_counts = Self::count_param_references(compiler, block, arg_map);
+        let mut side_effect_sets: Option<SetContainer> = None;
+        let ensure_side_effect_sets =
+            |compiler: &mut AbstractCompiler, slot: &mut Option<SetContainer>| {
+                if slot.is_none() {
+                    *slot = Some(self.find_parameters_referenced_after_side_effect_for_map(
+                        compiler, arg_map, block,
+                    ));
+                }
+            };
 
         // Check for arguments that are evaluated more than once.
-        for (parameter_name, pair) in arg_map {
+        for (idx, (parameter_name, pair)) in arg_map.iter().enumerate() {
             let c_arg = pair.arg();
             if names_needing_temps.contains(parameter_name) {
-                requires_temps_up_to_this_parameter_name = parameter_name.clone();
+                requires_temps_up_to_idx = Some(idx);
                 continue;
             }
             // Stores whether this arg need to get hoisted using a temporary
             let mut requires_temporary = false;
-            let references = NodeUtil::get_name_reference_count(compiler, block, parameter_name);
+            let references = ref_counts[idx];
 
             let arg_side_effects = compiler
                 .get_ast_analyzer()
                 .may_have_side_effects(compiler, c_arg);
             if !arg_side_effects && references == 0 {
                 requires_temporary = false;
-            } else if is_trivial_body
-                && has_minimal_parameters
-                && references == 1
-                // The below line is checking: Can this be affected by side-effects in the
-                // function body?
-                && !(NodeUtil::can_be_side_effected(compiler, c_arg)
-                    && names_after_side_effects.contains(parameter_name))
-                // The below line is checking: Can the function body be affected by the side
-                // effects of the argument? If the argument has side effects and the function
-                // body contains names that are referenced before the argument, then we need to
-                // inline using temporaries. If not, then we can enter this condition's else-if
-                // block.
-                && (!arg_side_effects
-                    || !parameters_with_names_referenced_before.contains(parameter_name))
-            {
-                // For functions with a trivial body, and where the parameter evaluation order
-                // can't change, and there aren't any side-effect before the parameter, we can
-                // avoid creating a temporary.
-                //
-                // This is done to help inline common trivial functions
-                // TODO: b/407603216 - return `true` when return expressions don't have
-                // references that can be side-effected
-                requires_temporary = false;
-            } else if compiler
-                .get_ast_analyzer()
-                .may_effect_mutable_state(compiler, c_arg)
-                && references > 0
-            {
-                // Note: Mutable arguments should be assigned to temps, as the
-                // may be within in a loop:
-                //   function x(a) {
-                //     for(var i=0; i<0; i++) {
-                //       foo(a);
-                //     }
-                //   x( [] );
-                // The parameter in the call to foo should not become "[]".
-                requires_temporary = true;
-            } else if arg_side_effects {
-                // even if there are no references, we still need to evaluate the
-                // expression if it has side-effects.
-                requires_temporary = true;
-            } else if NodeUtil::can_be_side_effected(compiler, c_arg)
-                && names_after_side_effects.contains(parameter_name)
-            {
-                requires_temporary = true;
-            } else if references > 1 {
-                // Safe is a misnomer, this is a check for "large".
-                match c_arg.get_token(compiler) {
-                    Token::NAME => {
-                        let name = c_arg.get_string(compiler);
-                        // Don't worry about whether this is global or local, just check if it is
-                        // "exported" in either case.
-                        let convention =
-                            convention.unwrap_or_else(|| compiler.get_coding_convention());
-                        requires_temporary = convention.is_exported(&name, true)
-                            || convention.is_exported(&name, false);
+            } else {
+                let mut trivial_ok = false;
+                if is_trivial_body && has_minimal_parameters && references == 1 {
+                    let c_arg_side_effected = NodeUtil::can_be_side_effected(compiler, c_arg);
+                    if !c_arg_side_effected && !arg_side_effects {
+                        trivial_ok = true;
+                    } else {
+                        ensure_side_effect_sets(compiler, &mut side_effect_sets);
+                        let sets = side_effect_sets.as_ref().unwrap();
+                        let blocked_by_se = c_arg_side_effected
+                            && sets
+                                .parameters_referenced_after_side_effect
+                                .contains(parameter_name);
+                        let blocked_by_before = arg_side_effects
+                            && sets
+                                .parameters_with_names_referenced_before_parameter
+                                .contains(parameter_name);
+                        trivial_ok = !blocked_by_se && !blocked_by_before;
                     }
-                    Token::THIS => requires_temporary = false,
-                    Token::STRINGLIT => {
-                        requires_temporary = c_arg.get_string_ref(compiler).length() >= 2
+                }
+                if trivial_ok {
+                    // For functions with a trivial body, and where the parameter evaluation order
+                    // can't change, and there aren't any side-effect before the parameter, we can
+                    // avoid creating a temporary.
+                    requires_temporary = false;
+                } else if compiler
+                    .get_ast_analyzer()
+                    .may_effect_mutable_state(compiler, c_arg)
+                    && references > 0
+                {
+                    requires_temporary = true;
+                } else if arg_side_effects {
+                    // even if there are no references, we still need to evaluate the
+                    // expression if it has side-effects.
+                    requires_temporary = true;
+                } else {
+                    let side_effected_after = if NodeUtil::can_be_side_effected(compiler, c_arg) {
+                        ensure_side_effect_sets(compiler, &mut side_effect_sets);
+                        side_effect_sets
+                            .as_ref()
+                            .unwrap()
+                            .parameters_referenced_after_side_effect
+                            .contains(parameter_name)
+                    } else {
+                        false
+                    };
+                    if side_effected_after {
+                        requires_temporary = true;
+                    } else if references > 1 {
+                        // Safe is a misnomer, this is a check for "large".
+                        match c_arg.get_token(compiler) {
+                            Token::NAME => {
+                                let name = c_arg.get_string(compiler);
+                                // Don't worry about whether this is global or local, just check if
+                                // it is "exported" in either case.
+                                let convention =
+                                    convention.unwrap_or_else(|| compiler.get_coding_convention());
+                                requires_temporary = convention.is_exported(&name, true)
+                                    || convention.is_exported(&name, false);
+                            }
+                            Token::THIS => requires_temporary = false,
+                            Token::STRINGLIT => {
+                                requires_temporary = c_arg.get_string_ref(compiler).length() >= 2
+                            }
+                            _ => {
+                                requires_temporary = !NodeUtil::is_immutable_value(compiler, c_arg)
+                            }
+                        }
                     }
-                    _ => requires_temporary = !NodeUtil::is_immutable_value(compiler, c_arg),
                 }
             }
 
             if requires_temporary {
-                requires_temps_up_to_this_parameter_name = parameter_name.clone();
+                requires_temps_up_to_idx = Some(idx);
             }
         }
 
-        if !requires_temps_up_to_this_parameter_name.is_empty() {
+        if let Some(up_to_idx) = requires_temps_up_to_idx {
             // mark all names upto requiresTempsUptoParameterName as namesNeedingTemps
-            for parameter_name in arg_map.keys() {
-                if *parameter_name == *THIS_MARKER
-                    && (NodeUtil::is_undefined(compiler, this_arg)
-                        || (fn_node.is_arrow_function(compiler) && this_arg.is_this(compiler)))
-                {
+            for (idx, parameter_name) in arg_map.keys().enumerate() {
+                if idx > up_to_idx {
+                    break;
+                }
+                if parameter_name == this_key && this_is_implicit {
                     // When there is no explicit this arg passed into the call, the argMap
-                    // contains an entry <"this", undefined Node>. See the
-                    // `getFunctionCallParameterMap` method.
-                    //
+                    // contains an entry <"this", undefined Node>.
                     // We do not want to add an unnecessary temp for "this", when there wasn't an
-                    // explicit "this" passed in at the callsite. That is, we want to transform a
-                    // call-site like: `foo(a,b)` to `let a$inline$0 = a; foo(a$inline$0 ,b)` and
-                    // not `let this$inline$0 = this; let a$inline$0=a; foo(a$inline$0, b)`.
-                    // Hence we skip generating a temporary for an implicit "this" arg
+                    // explicit "this" passed in at the callsite.
                     continue;
                 }
-                // TODO: b/298828688 Use `NodeUtil.isImmutableValue` to detect some simple
-                // immutable cases and skip generating temps for those as well.
-
-                if *parameter_name == requires_temps_up_to_this_parameter_name {
-                    names_needing_temps.insert(parameter_name.clone());
-                    break;
-                } else {
-                    names_needing_temps.insert(parameter_name.clone());
-                }
+                names_needing_temps.insert(parameter_name.clone());
             }
         }
         names_needing_temps
@@ -645,31 +809,32 @@ impl FunctionArgumentInjector {
     ///
     /// NOTE: This assumes no-inner functions.
     // port: FunctionArgumentInjector#findParametersReferencedAfterSideEffect
-    fn find_parameters_referenced_after_side_effect(
+    fn find_parameters_referenced_after_side_effect_for_map(
         &self,
         compiler: &mut AbstractCompiler,
-        parameters: &IndexSet<JsString>,
+        parameters: &IndexMap<JsString, ParamArgPair>,
         root: NodeId,
     ) -> SetContainer {
         // TODO(johnlenz): Consider using scope for this.
-        let mut locals: IndexSet<JsString> = parameters.clone();
+        let mut locals: LookupSet<JsString> = LookupSet::with_capacity(parameters.len() + 4);
+        for key in parameters.keys() {
+            locals.insert(key.clone());
+        }
         Self::gather_local_names(compiler, root, &mut locals);
 
-        let mut collector =
-            ReferencedAfterSideEffect::new(&self.ast_analyzer, parameters.clone(), locals);
+        let mut collector = ReferencedAfterSideEffect::new(&self.ast_analyzer, parameters, locals);
         visit_post_order(compiler, root, &mut collector);
         // port: FunctionArgumentInjector.SetContainer#SetContainer
         SetContainer {
-            parameters_referenced_after_side_effect: collector
-                .get_parameters_referenced_after_side_effect(),
+            parameters_referenced_after_side_effect: collector.parameters_referenced,
             parameters_with_names_referenced_before_parameter: collector
-                .get_parameters_with_names_referenced_before_parameter(),
+                .parameters_with_names_referenced_before_parameter,
         }
     }
 
     /// Gather any names declared in the local scope.
     // port: FunctionArgumentInjector#gatherLocalNames
-    fn gather_local_names(ast: &Ast, n: NodeId, names: &mut IndexSet<JsString>) {
+    fn gather_local_names(ast: &Ast, n: NodeId, names: &mut LookupSet<JsString>) {
         if n.is_function(ast) {
             if NodeUtil::is_function_declaration(ast, n) {
                 names.insert(n.get_first_child(ast).unwrap().get_string(ast));
@@ -685,8 +850,10 @@ impl FunctionArgumentInjector {
             }
         }
 
-        for c in n.children(ast) {
-            Self::gather_local_names(ast, c, names);
+        let mut c = n.get_first_child(ast);
+        while let Some(child) = c {
+            Self::gather_local_names(ast, child, names);
+            c = child.get_next(ast);
         }
     }
 
@@ -732,8 +899,8 @@ pub struct SetContainer {
 /// structure.
 struct ReferencedAfterSideEffect<'a> {
     ast_analyzer: &'a AstAnalyzer,
-    parameters: IndexSet<JsString>,
-    locals: IndexSet<JsString>,
+    parameters: &'a IndexMap<JsString, ParamArgPair>,
+    locals: LookupSet<JsString>,
     side_effect_seen: bool,
     parameters_referenced: IndexSet<JsString>,
 
@@ -747,8 +914,8 @@ impl<'a> ReferencedAfterSideEffect<'a> {
     // port: FunctionArgumentInjector.ReferencedAfterSideEffect#ReferencedAfterSideEffect
     fn new(
         ast_analyzer: &'a AstAnalyzer,
-        parameters: IndexSet<JsString>,
-        locals: IndexSet<JsString>,
+        parameters: &'a IndexMap<JsString, ParamArgPair>,
+        locals: LookupSet<JsString>,
     ) -> Self {
         Self {
             ast_analyzer,
@@ -760,17 +927,6 @@ impl<'a> ReferencedAfterSideEffect<'a> {
             parameters_with_names_referenced_before_parameter: IndexSet::<_>::default(),
             loops_entered: 0,
         }
-    }
-
-    // port: FunctionArgumentInjector.ReferencedAfterSideEffect#getParametersReferencedAfterSideEffect
-    fn get_parameters_referenced_after_side_effect(&self) -> IndexSet<JsString> {
-        self.parameters_referenced.clone()
-    }
-
-    // port: FunctionArgumentInjector.ReferencedAfterSideEffect#getParametersWithNamesReferencedBeforeParameter
-    fn get_parameters_with_names_referenced_before_parameter(&self) -> IndexSet<JsString> {
-        self.parameters_with_names_referenced_before_parameter
-            .clone()
     }
 
     // port: FunctionArgumentInjector.ReferencedAfterSideEffect#apply
@@ -792,13 +948,16 @@ impl<'a> ReferencedAfterSideEffect<'a> {
 
     // port: FunctionArgumentInjector.ReferencedAfterSideEffect#visit
     fn visit(&mut self, compiler: &mut AbstractCompiler, n: NodeId) {
-        if n.is_name(compiler) {
-            let name = n.get_string(compiler);
-            if self.parameters.contains(&name) && self.name_node_has_been_seen {
-                // We have seen a name node before this parameter. If this parameter has side
-                // effects, it is not safe to inline.
-                self.parameters_with_names_referenced_before_parameter
-                    .insert(name);
+        let token = n.get_token(compiler);
+        if token == Token::NAME {
+            if self.name_node_has_been_seen {
+                let name = n.get_string_ref(compiler);
+                if self.parameters.contains_key(name) {
+                    // We have seen a name node before this parameter. If this parameter has side
+                    // effects, it is not safe to inline.
+                    self.parameters_with_names_referenced_before_parameter
+                        .insert(name.clone());
+                }
             }
             self.name_node_has_been_seen = true;
         }
@@ -825,14 +984,13 @@ impl<'a> ReferencedAfterSideEffect<'a> {
         // that are seen.
         if self.in_loop() || self.side_effect_seen {
             // Record references to parameters.
-            if n.is_name(compiler) {
-                let name = n.get_string(compiler);
-                if self.parameters.contains(&name) {
-                    self.parameters_referenced.insert(name);
+            if token == Token::NAME {
+                let name = n.get_string_ref(compiler);
+                if self.parameters.contains_key(name) {
+                    self.parameters_referenced.insert(name.clone());
                 }
-            } else if n.is_this(compiler) {
-                self.parameters_referenced
-                    .insert(JsString::from(THIS_MARKER));
+            } else if token == Token::THIS {
+                self.parameters_referenced.insert(THIS_MARKER_JS.clone());
             }
         }
     }
@@ -869,8 +1027,7 @@ impl<'a> ReferencedAfterSideEffect<'a> {
     // port: FunctionArgumentInjector.ReferencedAfterSideEffect#isLocalName
     fn is_local_name(&self, ast: &Ast, node: NodeId) -> bool {
         if node.is_name(ast) {
-            let name = node.get_string(ast);
-            return self.locals.contains(&name);
+            return self.locals.contains(node.get_string_ref(ast));
         }
         false
     }
@@ -927,42 +1084,6 @@ impl ParamArgPair {
             self.param_node.to_string(ast),
             self.arg.to_string(ast)
         )
-    }
-}
-
-/// Guava `ImmutableMap.Builder<String, ParamArgPair>`: insertion order, and buildOrThrow
-/// rejects duplicate keys with Guava's IllegalArgumentException text.
-struct ImmutableMapBuilder {
-    entries: Vec<(JsString, ParamArgPair)>,
-}
-
-impl ImmutableMapBuilder {
-    // port: ImmutableMap#builder
-    fn new() -> Self {
-        Self {
-            entries: Vec::new(),
-        }
-    }
-    // port: ImmutableMap.Builder#put
-    fn put(&mut self, key: impl Into<JsString>, value: ParamArgPair) {
-        self.entries.push((key.into(), value));
-    }
-    // port: ImmutableMap.Builder#buildOrThrow
-    fn build_or_throw(self, ast: &Ast) -> IndexMap<JsString, ParamArgPair> {
-        let mut map: IndexMap<JsString, ParamArgPair> = IndexMap::<_, _>::default();
-        for (key, value) in self.entries {
-            if let Some(existing) = map.get(&key) {
-                panic!(
-                    "Multiple entries with same key: {}={} and {}={}",
-                    key,
-                    value.to_string(ast),
-                    key,
-                    existing.to_string(ast)
-                );
-            }
-            map.insert(key, value);
-        }
-        map
     }
 }
 

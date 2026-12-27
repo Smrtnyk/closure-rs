@@ -56,7 +56,6 @@ use closure_jstype::{
         extern_inference::{DefinedProperty, ExternIds, InferenceBefore},
         snapshot::{Reader, Writer},
     },
-    object_type::ObjectType,
 };
 use closure_rhino::{
     js_string::JsString,
@@ -513,9 +512,22 @@ fn apply(
         let first = registry.property_count();
         let count = r.u();
         owners.reserve(count as usize);
-        for _ in 0..count {
+        registry.reserve_properties(count as usize);
+        let mut owner_cache = None;
+        let mut last_owner: Option<TypeId> = None;
+        let mut same_owner_streak = 0u32;
+        for idx in 0..count {
             let owner = r.ty();
             owners.push(owner);
+            if last_owner == Some(owner) {
+                same_owner_streak += 1;
+                if same_owner_streak == 8 {
+                    registry.reserve_owner_properties(owner, (count - idx) as usize);
+                }
+            } else {
+                last_owner = Some(owner);
+                same_owner_streak = 1;
+            }
             let type_ = r.ty();
             let (name, node) = match r.u() {
                 0 => (r.js(), None),
@@ -524,7 +536,14 @@ fn apply(
                     (node.get_string(ast), Some(node))
                 }
             };
-            let defined = owner.define_declared_property(registry, ast, name, type_, node);
+            let defined = registry.define_declared_property_cached(
+                ast,
+                owner,
+                name,
+                type_,
+                node,
+                &mut owner_cache,
+            );
             assert!(defined, "extern inference: a property is declared already");
         }
         let end = registry.property_count();

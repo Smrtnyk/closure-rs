@@ -27,11 +27,11 @@ use crate::{
     util::Util,
 };
 use closure_rhino::fast_hash::{IndexMap, LookupMap};
-use closure_rhino::helper_threads::{available_cpus, run_on_threads};
+use closure_rhino::helper_threads::{available_cpus, spawn_detached_on_pool};
 use closure_rhino::js_string::JsString;
 const UNMAPPED: i32 = -1;
 use std::fmt::{self, Write};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 
 /// Rust-only (performance divergence): controls the intra-chunk parallel V3 source map pipeline,
 /// fast `prep_mappings`, and direct UTF-8 parallel `sourcesContent` escaping.
@@ -479,17 +479,13 @@ impl SourceMapGeneratorV3 {
         if self.source_file_content_map.is_empty() {
             return Ok(());
         }
-        let entries: Vec<Option<&SourceContent>> = self
-            .source_file_map
-            .emitted_names()
-            .map(|name| {
-                self.source_file_content_map
-                    .get(name)
-                    .and_then(Option::as_ref)
-            })
+        let names: Arc<[JsString]> = self.source_file_map.emitted_names().cloned().collect();
+        let entries: Arc<[Option<SourceContent>]> = names
+            .iter()
+            .map(|name| self.source_file_content_map.get(name).cloned().flatten())
             .collect();
         let threads = available_cpus().clamp(1, 8);
-        Self::write_sources_content_entries(out, &entries, threads)
+        Self::write_sources_content_entries(out, &names, entries, threads, None)
     }
 
     fn write_source_content_direct(
@@ -521,26 +517,6 @@ impl SourceMapGeneratorV3 {
                 RawSourceContent::Text(content) => Util::write_escaped_string(out, &content),
             },
         }
-    }
-
-    /// The entries with their indices, a long text in several parts of its code units.
-    fn source_content_pieces(
-        entries: &[Option<&SourceContent>],
-    ) -> Vec<(usize, Option<std::ops::Range<usize>>)> {
-        const PART: usize = 1 << 17;
-        let mut pieces = Vec::with_capacity(entries.len());
-        for (index, entry) in entries.iter().enumerate() {
-            match entry {
-                Some(SourceContent::Text(text)) if text.length() >= 2 * PART => {
-                    let parts = (0..text.length()).step_by(PART);
-                    pieces.extend(
-                        parts.map(|from| (index, Some(from..(from + PART).min(text.length())))),
-                    );
-                }
-                _ => pieces.push((index, None)),
-            }
-        }
-        pieces
     }
 
     fn escape_source_content_to_string(content: &SourceContent, verify: bool) -> String {
@@ -580,14 +556,18 @@ impl SourceMapGeneratorV3 {
         }
     }
 
-    /// Rust-only (performance divergence): reads and JSON-escapes `sourcesContent` entries in
-    /// bounded parallel batches so multi-megabyte source lists parallelize across cores without
-    /// buffering every escaped file in RAM at once. A long text in memory is escaped in parts
-    /// (`Util::escape_part`), as the only source of a bundle's input map is one.
+    /// Rust-only (performance divergence): reads and JSON-escapes `sourcesContent` entries using
+    /// the shared persistent worker pool with a bounded ring window and byte cap so multi-megabyte
+    /// source lists parallelize across cores without spawning fresh OS threads or buffering every
+    /// escaped file in RAM at once. Long texts (both UTF-16 in memory and UTF-8 from
+    /// `ReadLaterRaw` when a map has few entries) are split into 128 KiB parts and escaped in
+    /// parallel.
     fn write_sources_content_entries(
         out: &mut JavaAppendable<'_>,
-        entries: &[Option<&SourceContent>],
+        names: &Arc<[JsString]>,
+        entries: Arc<[Option<SourceContent>]>,
         threads: usize,
+        shared_escaped: Option<Arc<SharedEscapedSources>>,
     ) -> fmt::Result {
         let non_empty = entries.iter().filter(|e| e.is_some()).count();
         if non_empty == 0 {
@@ -597,118 +577,335 @@ impl SourceMapGeneratorV3 {
         out.write_char('[')?;
         let mode = parallel_sourcemap_mode();
         let verify = mode == ParallelSourcemapMode::Verify;
-        let pieces = if mode != ParallelSourcemapMode::Off && threads >= 2 {
-            Self::source_content_pieces(entries)
-        } else {
-            Vec::new()
-        };
+
+        const PART: usize = 1 << 17;
+        enum EscapeEntry {
+            Empty,
+            Content(SourceContent),
+            Utf8Whole(Vec<u8>),
+        }
+        enum EscapedPayload {
+            Empty,
+            Owned(String),
+            Shared(Arc<String>),
+        }
+        impl EscapedPayload {
+            fn byte_len(&self) -> usize {
+                match self {
+                    Self::Empty => 0,
+                    Self::Owned(s) => s.len(),
+                    Self::Shared(s) => s.len(),
+                }
+            }
+            fn as_str(&self) -> &str {
+                match self {
+                    Self::Empty => "\"\"",
+                    Self::Owned(s) => s.as_str(),
+                    Self::Shared(s) => s.as_str(),
+                }
+            }
+        }
+
+        // When a map has few entries (< 4, e.g. single-file bundles / input maps like
+        // `three-srcmap` or `d3-bundle-srcmap`), materialize `ReadLaterRaw` once so large UTF-8
+        // sources (>= 256 KiB) can be split into parallel 128 KiB UTF-8 parts.
+        let use_parallel_plan = mode != ParallelSourcemapMode::Off && threads >= 2;
+        let mut materialized: Vec<EscapeEntry> = Vec::new();
+        let mut pieces: Vec<(usize, Option<std::ops::Range<usize>>)> = Vec::new();
+        if use_parallel_plan {
+            let split_raw = entries.len() < 4 && shared_escaped.is_none();
+            materialized.reserve(entries.len());
+            pieces.reserve(entries.len());
+            for (index, entry) in entries.iter().enumerate() {
+                match entry {
+                    None => {
+                        materialized.push(EscapeEntry::Empty);
+                        pieces.push((index, None));
+                    }
+                    Some(SourceContent::Text(text)) if text.length() >= 2 * PART => {
+                        materialized.push(EscapeEntry::Content(SourceContent::Text(text.clone())));
+                        let parts = (0..text.length()).step_by(PART);
+                        pieces.extend(
+                            parts.map(|from| (index, Some(from..(from + PART).min(text.length())))),
+                        );
+                    }
+                    Some(SourceContent::ReadLaterRaw(read)) if split_raw => match read() {
+                        RawSourceContent::Utf8(bytes) => {
+                            let bom = usize::from(bytes.starts_with(&[0xEF, 0xBB, 0xBF]));
+                            let text = std::str::from_utf8(&bytes[bom..]).expect("validated UTF-8");
+                            let text_len = text.len();
+                            if text_len >= 2 * PART {
+                                let mut from = 0usize;
+                                while from < text_len {
+                                    let mut to = (from + PART).min(text_len);
+                                    while to < text_len && !text.is_char_boundary(to) {
+                                        to += 1;
+                                    }
+                                    pieces.push((index, Some(from..to)));
+                                    from = to;
+                                }
+                            } else {
+                                pieces.push((index, None));
+                            }
+                            materialized.push(EscapeEntry::Utf8Whole(bytes));
+                        }
+                        RawSourceContent::Text(text) => {
+                            let len = text.length();
+                            materialized.push(EscapeEntry::Content(SourceContent::Text(text)));
+                            if len >= 2 * PART {
+                                let parts = (0..len).step_by(PART);
+                                pieces.extend(
+                                    parts.map(|from| (index, Some(from..(from + PART).min(len)))),
+                                );
+                            } else {
+                                pieces.push((index, None));
+                            }
+                        }
+                    },
+                    Some(content) => {
+                        materialized.push(EscapeEntry::Content(content.clone()));
+                        pieces.push((index, None));
+                    }
+                }
+            }
+        }
+
         if pieces.len() >= 4 && (non_empty >= 4 || pieces.len() > entries.len()) {
-            // Rust-only (performance divergence): single persistent worker scope with a bounded
-            // ring window overlaps parallel disk reads + JSON escaping with sequential output writes,
-            // avoiding repeated OS thread spawn/join barriers across batches.
-            type EscapedResult = Result<Option<String>, Box<dyn std::any::Any + Send>>;
+            // Non-blocking auto-respawning bounded ring-buffer pipeline on the persistent worker
+            // pool: helpers claim consecutive items in a tight loop with zero per-item pool
+            // allocations, and immediately return to the global pool (never blocking on a condvar)
+            // if the sliding window or 8 MiB in-flight cap is temporarily full. Whenever the
+            // writer frees space, it respawns only the missing helpers. Calling-thread self-claim
+            // guarantees zero deadlock even under heavy cross-chunk concurrency.
+            type EscapedResult = Result<EscapedPayload, Box<dyn std::any::Any + Send>>;
+            const MAX_IN_FLIGHT_BYTES: usize = 8 * 1024 * 1024;
             struct PipelineState {
                 next_to_claim: usize,
                 next_to_write: usize,
+                in_flight_bytes: usize,
+                active_helpers: usize,
                 aborted: bool,
                 slots: Vec<Option<EscapedResult>>,
             }
-            let escape = |(entry, part): &(usize, Option<std::ops::Range<usize>>)| {
-                Some(match (entries[*entry]?, part) {
-                    (SourceContent::Text(text), Some(part)) => {
-                        Util::escape_part(text, part.clone())
+            struct SharedPlan {
+                names: Arc<[JsString]>,
+                entries: Vec<EscapeEntry>,
+                pieces: Vec<(usize, Option<std::ops::Range<usize>>)>,
+                shared_escaped: Option<Arc<SharedEscapedSources>>,
+                verify: bool,
+                total: usize,
+                window: usize,
+                workers: usize,
+                max_helpers: usize,
+                state: Mutex<PipelineState>,
+                cvar_ready: Condvar,
+            }
+            fn escape_piece(plan: &SharedPlan, idx: usize) -> EscapedPayload {
+                let (entry_idx, part) = &plan.pieces[idx];
+                match (&plan.entries[*entry_idx], part) {
+                    (EscapeEntry::Empty, _) => EscapedPayload::Empty,
+                    (EscapeEntry::Content(SourceContent::Text(text)), Some(part)) => {
+                        EscapedPayload::Owned(Util::escape_part(text, part.clone()))
                     }
-                    (content, _) => Self::escape_source_content_to_string(content, verify),
-                })
-            };
-            let total = pieces.len();
-            let workers = threads.min(total);
-            let window = (workers * 4).min(total).max(1);
-            let state = std::sync::Mutex::new(PipelineState {
-                next_to_claim: 0,
-                next_to_write: 0,
-                aborted: false,
-                slots: (0..window).map(|_| None).collect(),
-            });
-            let cvar_space = std::sync::Condvar::new();
-            let cvar_ready = std::sync::Condvar::new();
-            let mut write_res: Result<(), Result<fmt::Error, Box<dyn std::any::Any + Send>>> =
-                Ok(());
-            std::thread::scope(|scope| {
-                let mut helpers = 0;
-                for _ in 0..workers {
-                    let helper = std::thread::Builder::new().spawn_scoped(scope, || {
-                        loop {
-                            let idx = {
-                                let mut guard = state.lock().unwrap();
-                                loop {
-                                    if guard.aborted || guard.next_to_claim >= total {
-                                        return;
-                                    }
-                                    if guard.next_to_claim < guard.next_to_write + window {
-                                        let claimed = guard.next_to_claim;
-                                        guard.next_to_claim += 1;
-                                        break claimed;
-                                    }
-                                    guard = cvar_space.wait(guard).unwrap();
-                                }
-                            };
-                            let res =
-                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                    escape(&pieces[idx])
-                                }));
-                            let mut guard = state.lock().unwrap();
-                            if guard.aborted {
-                                return;
-                            }
-                            guard.slots[idx % window] = Some(res);
-                            if idx == guard.next_to_write {
-                                cvar_ready.notify_one();
-                            }
+                    (EscapeEntry::Utf8Whole(bytes), part) => {
+                        let slice = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+                        let text = std::str::from_utf8(slice).expect("validated UTF-8");
+                        let escaped = match part {
+                            Some(part) => Util::escape_utf8_part(text, part.clone()),
+                            None => Util::escape_utf8_bytes_to_string(text),
+                        };
+                        if plan.verify && part.is_none() {
+                            let mut expected = String::with_capacity(escaped.len());
+                            Util::write_escaped_string(&mut expected, &JsString::from(text))
+                                .unwrap();
+                            assert_eq!(
+                                escaped, expected,
+                                "CLOSURE_RS_PARALLEL_SOURCEMAP=verify: direct UTF-8 escape mismatch"
+                            );
                         }
-                    });
-                    match helper {
-                        Ok(_) => helpers += 1,
-                        // Another one would not start either.
-                        Err(_) => break,
+                        EscapedPayload::Owned(escaped)
+                    }
+                    (EscapeEntry::Content(content), _) => {
+                        if let Some(shared) = &plan.shared_escaped
+                            && let Some(name) = plan.names.get(*entry_idx)
+                            && let Some(cached) = shared.get_or_compute(name, || {
+                                SourceMapGeneratorV3::escape_source_content_to_string(
+                                    content,
+                                    plan.verify,
+                                )
+                            })
+                        {
+                            return EscapedPayload::Shared(cached);
+                        }
+                        EscapedPayload::Owned(
+                            SourceMapGeneratorV3::escape_source_content_to_string(
+                                content,
+                                plan.verify,
+                            ),
+                        )
                     }
                 }
-                for write_idx in 0..total {
-                    let res = if helpers == 0 {
-                        // No helper could be started: this thread does their work too.
-                        Ok(escape(&pieces[write_idx]))
-                    } else {
-                        let mut guard = state.lock().unwrap();
-                        loop {
-                            if let Some(res) = guard.slots[write_idx % window].take() {
-                                guard.next_to_write = write_idx + 1;
-                                cvar_space.notify_one();
-                                break res;
-                            }
-                            guard = cvar_ready.wait(guard).unwrap();
+            }
+            fn run_helper(plan: Arc<SharedPlan>) {
+                struct ActiveGuard(Arc<SharedPlan>);
+                impl Drop for ActiveGuard {
+                    fn drop(&mut self) {
+                        let mut guard = self.0.state.lock().unwrap();
+                        guard.active_helpers -= 1;
+                        if guard.active_helpers == 0 {
+                            self.0.cvar_ready.notify_all();
                         }
+                    }
+                }
+                let _guard = ActiveGuard(Arc::clone(&plan));
+                loop {
+                    let idx = {
+                        let mut guard = plan.state.lock().unwrap();
+                        if guard.aborted || guard.next_to_claim >= plan.total {
+                            return;
+                        }
+                        let within_window = guard.next_to_claim < guard.next_to_write + plan.window;
+                        let within_bytes = guard.in_flight_bytes < MAX_IN_FLIGHT_BYTES
+                            || guard.next_to_claim <= guard.next_to_write + 1;
+                        if !within_window || !within_bytes {
+                            return;
+                        }
+                        let claimed = guard.next_to_claim;
+                        guard.next_to_claim += 1;
+                        claimed
                     };
-                    let step =
-                        (|| -> Result<(), Result<fmt::Error, Box<dyn std::any::Any + Send>>> {
-                            let (entry, part) = &pieces[write_idx];
-                            if *entry != 0 && part.as_ref().is_none_or(|part| part.start == 0) {
-                                out.write_char(',').map_err(Ok)?;
-                            }
-                            match res {
-                                Ok(Some(escaped)) => out.write_str(&escaped).map_err(Ok),
-                                Ok(None) => out.write_str("\"\"").map_err(Ok),
-                                Err(panic) => Err(Err(panic)),
-                            }
-                        })();
-                    if let Err(err) = step {
-                        let mut guard = state.lock().unwrap();
-                        guard.aborted = true;
-                        cvar_space.notify_all();
-                        write_res = Err(err);
+                    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        escape_piece(&plan, idx)
+                    }));
+                    let added_bytes = res.as_ref().map_or(0, EscapedPayload::byte_len);
+                    let mut guard = plan.state.lock().unwrap();
+                    if guard.aborted {
+                        return;
+                    }
+                    guard.in_flight_bytes = guard.in_flight_bytes.saturating_add(added_bytes);
+                    guard.slots[idx % plan.window] = Some(res);
+                    if idx == guard.next_to_write {
+                        plan.cvar_ready.notify_one();
+                    }
+                }
+            }
+            fn spawn_missing_helpers(plan: &Arc<SharedPlan>, count: usize) {
+                for i in 0..count {
+                    let plan_ref = Arc::clone(plan);
+                    if !spawn_detached_on_pool(plan.workers, move || run_helper(plan_ref)) {
+                        let mut guard = plan.state.lock().unwrap();
+                        guard.active_helpers -= count - i;
+                        if guard.active_helpers == 0 {
+                            plan.cvar_ready.notify_all();
+                        }
                         break;
                     }
                 }
+            }
+            fn claimable_helpers_needed(guard: &PipelineState, plan: &SharedPlan) -> usize {
+                if guard.aborted || guard.next_to_claim >= plan.total {
+                    return 0;
+                }
+                let window_end = (guard.next_to_write + plan.window).min(plan.total);
+                let avail = window_end.saturating_sub(guard.next_to_claim);
+                if avail == 0 {
+                    return 0;
+                }
+                let allowed = if guard.in_flight_bytes < MAX_IN_FLIGHT_BYTES {
+                    avail
+                } else {
+                    (guard.next_to_write + 2)
+                        .min(plan.total)
+                        .saturating_sub(guard.next_to_claim)
+                };
+                plan.max_helpers
+                    .min(allowed)
+                    .saturating_sub(guard.active_helpers)
+            }
+
+            let total = pieces.len();
+            let workers = threads.min(total);
+            let window = (workers * 2).min(total).max(1);
+            let max_helpers = workers.saturating_sub(1).max(1).min(total);
+            let plan = Arc::new(SharedPlan {
+                names: Arc::clone(names),
+                entries: materialized,
+                pieces,
+                shared_escaped,
+                verify,
+                total,
+                window,
+                workers,
+                max_helpers,
+                state: Mutex::new(PipelineState {
+                    next_to_claim: 0,
+                    next_to_write: 0,
+                    in_flight_bytes: 0,
+                    active_helpers: max_helpers,
+                    aborted: false,
+                    slots: (0..window).map(|_| None).collect(),
+                }),
+                cvar_ready: Condvar::new(),
             });
+            spawn_missing_helpers(&plan, max_helpers);
+
+            let mut write_res: Result<(), Result<fmt::Error, Box<dyn std::any::Any + Send>>> =
+                Ok(());
+            for write_idx in 0..total {
+                let (res, to_spawn) = {
+                    let mut guard = plan.state.lock().unwrap();
+                    loop {
+                        if let Some(res) = guard.slots[write_idx % plan.window].take() {
+                            let freed = res.as_ref().map_or(0, EscapedPayload::byte_len);
+                            guard.in_flight_bytes = guard.in_flight_bytes.saturating_sub(freed);
+                            guard.next_to_write = write_idx + 1;
+                            let need = claimable_helpers_needed(&guard, &plan);
+                            guard.active_helpers += need;
+                            break (res, need);
+                        }
+                        if guard.next_to_claim == write_idx {
+                            guard.next_to_claim = write_idx + 1;
+                            drop(guard);
+                            let res =
+                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                    escape_piece(&plan, write_idx)
+                                }));
+                            let mut guard = plan.state.lock().unwrap();
+                            guard.next_to_write = write_idx + 1;
+                            let need = claimable_helpers_needed(&guard, &plan);
+                            guard.active_helpers += need;
+                            break (res, need);
+                        }
+                        guard = plan.cvar_ready.wait(guard).unwrap();
+                    }
+                };
+                if to_spawn > 0 {
+                    spawn_missing_helpers(&plan, to_spawn);
+                }
+                let step = (|| -> Result<(), Result<fmt::Error, Box<dyn std::any::Any + Send>>> {
+                    let (entry, part) = &plan.pieces[write_idx];
+                    if *entry != 0 && part.as_ref().is_none_or(|part| part.start == 0) {
+                        out.write_char(',').map_err(Ok)?;
+                    }
+                    match res {
+                        Ok(payload) => out.write_str(payload.as_str()).map_err(Ok),
+                        Err(panic) => Err(Err(panic)),
+                    }
+                })();
+                if let Err(err) = step {
+                    let mut guard = plan.state.lock().unwrap();
+                    guard.aborted = true;
+                    write_res = Err(err);
+                    break;
+                }
+            }
+            {
+                let mut guard = plan.state.lock().unwrap();
+                guard.aborted = true;
+                while guard.active_helpers > 0 {
+                    guard = plan.cvar_ready.wait(guard).unwrap();
+                }
+            }
             match write_res {
                 Ok(()) => {}
                 Err(Ok(fmt_err)) => return Err(fmt_err),
@@ -720,6 +917,15 @@ impl SourceMapGeneratorV3 {
                     out.write_char(',')?;
                 }
                 if let Some(content) = content {
+                    if let Some(shared) = &shared_escaped
+                        && let Some(name) = names.get(i)
+                        && let Some(cached) = shared.get_or_compute(name, || {
+                            Self::escape_source_content_to_string(content, verify)
+                        })
+                    {
+                        out.write_str(&cached)?;
+                        continue;
+                    }
                     Self::write_source_content_direct(out, content, verify)?;
                 } else {
                     out.write_str("\"\"")?;
@@ -736,13 +942,7 @@ impl SourceMapGeneratorV3 {
     }
     // port: SourceMapGeneratorV3#addNameMap
     fn add_name_map(out: &mut JavaAppendable<'_>, map: &MappingNames) -> fmt::Result {
-        for (i, key) in map.emitted_names().enumerate() {
-            if i != 0 {
-                out.write_char(',')?;
-            }
-            Util::write_escaped_string(out, key)?;
-        }
-        Ok(())
+        Util::write_escaped_string_list(out, map.emitted_names(), false)
     }
     // port: SourceMapGeneratorV3#escapeString
     fn append_escaped_field(
@@ -911,6 +1111,16 @@ struct MappingNames {
     emitted: Vec<i32>,
 }
 impl MappingNames {
+    fn with_capacity(cap: usize) -> Self {
+        let mut out = Self::default();
+        if cap > 0 {
+            out.interned_by_id.reserve(cap);
+            out.names.reserve(cap);
+            out.emitted_ids.reserve(cap);
+        }
+        out
+    }
+
     fn clear(&mut self) {
         self.interned_by_id.clear();
         self.interned.clear();
@@ -1563,7 +1773,7 @@ impl Write for JavaAppendable<'_> {
 
 /// Rust-only (performance divergence): one emitted V3 mapping segment after `MappingTraversal`
 /// and `merge_identical_segments`, ready for parallel Base64-VLQ encoding.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct EmittedSeg {
     line: i32,
     col: i32,
@@ -1573,6 +1783,371 @@ struct EmittedSeg {
     orig_col: i32,
     /// Local emitted name ID, or `UNMAPPED` (-1) when unnamed.
     original_name: i32,
+}
+
+/// Rust-only (performance divergence): compact delta-encoded varint byte stream of `EmittedSeg`s
+/// (~4–5 bytes/segment vs 24 bytes/segment), cutting multi-million-mapping peak RSS by ~5x.
+#[derive(Default)]
+struct CompactSegments {
+    bytes: Vec<u8>,
+    len: usize,
+    first: Option<EmittedSeg>,
+    last: Option<EmittedSeg>,
+    enc_line: i32,
+    enc_col: i32,
+    enc_src: i32,
+    enc_orig_line: i32,
+    enc_orig_col: i32,
+    enc_name: i32,
+}
+
+impl CompactSegments {
+    const TAG_MAPPED: u8 = 1 << 0;
+    const TAG_LINE_CHANGED: u8 = 1 << 1;
+    const TAG_SRC_CHANGED: u8 = 1 << 2;
+    const TAG_ORIG_LINE_CHANGED: u8 = 1 << 3;
+    const TAG_HAS_NAME: u8 = 1 << 4;
+
+    fn with_estimated_segments(estimated: usize) -> Self {
+        Self {
+            // Typical emitted segment after merging takes ~4 bytes; avoid over-reserving on raw
+            // pre-merge mapping counts.
+            bytes: Vec::with_capacity(estimated.saturating_mul(3)),
+            ..Self::default()
+        }
+    }
+
+    #[inline(always)]
+    fn zigzag32(v: i32) -> u32 {
+        ((v << 1) ^ (v >> 31)) as u32
+    }
+
+    #[inline(always)]
+    fn unzigzag32(v: u32) -> i32 {
+        ((v >> 1) as i32) ^ -((v & 1) as i32)
+    }
+
+    #[inline(always)]
+    fn push_varint(buf: &mut Vec<u8>, mut v: u32) {
+        if v < 0x80 {
+            buf.push(v as u8);
+            return;
+        }
+        while v >= 0x80 {
+            buf.push((v as u8) | 0x80);
+            v >>= 7;
+        }
+        buf.push(v as u8);
+    }
+
+    #[inline(always)]
+    fn read_varint(bytes: &[u8], pos: &mut usize) -> u32 {
+        let b0 = bytes[*pos];
+        *pos += 1;
+        if b0 < 0x80 {
+            return u32::from(b0);
+        }
+        let mut value = u32::from(b0 & 0x7f);
+        let mut shift = 7u32;
+        loop {
+            let b = bytes[*pos];
+            *pos += 1;
+            value |= u32::from(b & 0x7f) << shift;
+            if b < 0x80 {
+                return value;
+            }
+            shift += 7;
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, seg: EmittedSeg) {
+        if self.first.is_none() {
+            self.first = Some(seg);
+        }
+        self.last = Some(seg);
+        self.len += 1;
+
+        let is_mapped = seg.source_file != UNMAPPED;
+        let line_changed = seg.line != self.enc_line;
+        let src_changed = is_mapped && seg.source_file != self.enc_src;
+        let orig_line_changed = is_mapped && seg.orig_line != self.enc_orig_line;
+        let has_name = is_mapped && seg.original_name != UNMAPPED;
+
+        let mut tag = 0u8;
+        if is_mapped {
+            tag |= Self::TAG_MAPPED;
+        }
+        if line_changed {
+            tag |= Self::TAG_LINE_CHANGED;
+        }
+        if src_changed {
+            tag |= Self::TAG_SRC_CHANGED;
+        }
+        if orig_line_changed {
+            tag |= Self::TAG_ORIG_LINE_CHANGED;
+        }
+        if has_name {
+            tag |= Self::TAG_HAS_NAME;
+        }
+        self.bytes.push(tag);
+        let base_col = if line_changed {
+            Self::push_varint(
+                &mut self.bytes,
+                Self::zigzag32(seg.line.wrapping_sub(self.enc_line)),
+            );
+            self.enc_line = seg.line;
+            0
+        } else {
+            self.enc_col
+        };
+        Self::push_varint(
+            &mut self.bytes,
+            Self::zigzag32(seg.col.wrapping_sub(base_col)),
+        );
+        self.enc_col = seg.col;
+        if is_mapped {
+            if src_changed {
+                Self::push_varint(
+                    &mut self.bytes,
+                    Self::zigzag32(seg.source_file.wrapping_sub(self.enc_src)),
+                );
+                self.enc_src = seg.source_file;
+            }
+            if orig_line_changed {
+                Self::push_varint(
+                    &mut self.bytes,
+                    Self::zigzag32(seg.orig_line.wrapping_sub(self.enc_orig_line)),
+                );
+                self.enc_orig_line = seg.orig_line;
+            }
+            Self::push_varint(
+                &mut self.bytes,
+                Self::zigzag32(seg.orig_col.wrapping_sub(self.enc_orig_col)),
+            );
+            self.enc_orig_col = seg.orig_col;
+            if has_name {
+                Self::push_varint(
+                    &mut self.bytes,
+                    Self::zigzag32(seg.original_name.wrapping_sub(self.enc_name)),
+                );
+                self.enc_name = seg.original_name;
+            }
+        }
+    }
+
+    fn shrink_excess(&mut self) {
+        if self.bytes.capacity() - self.bytes.len() > self.bytes.len() / 2 + 4096 {
+            self.bytes.shrink_to_fit();
+        }
+    }
+
+    fn iter(&self) -> CompactSegIter<'_> {
+        CompactSegIter {
+            bytes: &self.bytes,
+            pos: 0,
+            remaining: self.len,
+            line: 0,
+            col: 0,
+            src: 0,
+            orig_line: 0,
+            orig_col: 0,
+            name: 0,
+        }
+    }
+}
+
+struct CompactSegIter<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+    remaining: usize,
+    line: i32,
+    col: i32,
+    src: i32,
+    orig_line: i32,
+    orig_col: i32,
+    name: i32,
+}
+
+impl Iterator for CompactSegIter<'_> {
+    type Item = EmittedSeg;
+
+    #[inline]
+    fn next(&mut self) -> Option<EmittedSeg> {
+        if self.remaining == 0 {
+            return None;
+        }
+        self.remaining -= 1;
+        let tag = self.bytes[self.pos];
+        self.pos += 1;
+        let base_col = if tag & CompactSegments::TAG_LINE_CHANGED != 0 {
+            let d = CompactSegments::unzigzag32(CompactSegments::read_varint(
+                self.bytes,
+                &mut self.pos,
+            ));
+            self.line = self.line.wrapping_add(d);
+            0
+        } else {
+            self.col
+        };
+        let d_col =
+            CompactSegments::unzigzag32(CompactSegments::read_varint(self.bytes, &mut self.pos));
+        self.col = base_col.wrapping_add(d_col);
+        if tag & CompactSegments::TAG_MAPPED != 0 {
+            if tag & CompactSegments::TAG_SRC_CHANGED != 0 {
+                let d = CompactSegments::unzigzag32(CompactSegments::read_varint(
+                    self.bytes,
+                    &mut self.pos,
+                ));
+                self.src = self.src.wrapping_add(d);
+            }
+            if tag & CompactSegments::TAG_ORIG_LINE_CHANGED != 0 {
+                let d = CompactSegments::unzigzag32(CompactSegments::read_varint(
+                    self.bytes,
+                    &mut self.pos,
+                ));
+                self.orig_line = self.orig_line.wrapping_add(d);
+            }
+            let d_oc = CompactSegments::unzigzag32(CompactSegments::read_varint(
+                self.bytes,
+                &mut self.pos,
+            ));
+            self.orig_col = self.orig_col.wrapping_add(d_oc);
+            let original_name = if tag & CompactSegments::TAG_HAS_NAME != 0 {
+                let d = CompactSegments::unzigzag32(CompactSegments::read_varint(
+                    self.bytes,
+                    &mut self.pos,
+                ));
+                self.name = self.name.wrapping_add(d);
+                self.name
+            } else {
+                UNMAPPED
+            };
+            Some(EmittedSeg {
+                line: self.line,
+                col: self.col,
+                source_file: self.src,
+                orig_line: self.orig_line,
+                orig_col: self.orig_col,
+                original_name,
+            })
+        } else {
+            Some(EmittedSeg {
+                line: self.line,
+                col: self.col,
+                source_file: UNMAPPED,
+                orig_line: 0,
+                orig_col: 0,
+                original_name: UNMAPPED,
+            })
+        }
+    }
+}
+
+/// Rust-only (performance divergence): ref-counted cross-chunk cache of JSON-escaped
+/// `sourcesContent` strings for source files referenced by multiple chunks in the same output
+/// batch. Avoids reading and escaping shared files multiple times while releasing each entry's
+/// memory as soon as its final chunk consumes it.
+pub struct SharedEscapedSources {
+    slots: LookupMap<JsString, (Mutex<SharedSlotState>, Condvar)>,
+}
+
+enum SharedSlotState {
+    Empty { remaining: u32 },
+    Computing,
+    Ready { text: Arc<String>, remaining: u32 },
+}
+
+impl SharedEscapedSources {
+    /// Builds a shared cache for all source names appearing in `>= 2` chunks.
+    pub fn from_source_counts(counts: IndexMap<JsString, u32>) -> Option<Arc<Self>> {
+        let mut slots = LookupMap::default();
+        for (name, count) in counts {
+            if count >= 2 {
+                slots.insert(
+                    name,
+                    (
+                        Mutex::new(SharedSlotState::Empty { remaining: count }),
+                        Condvar::new(),
+                    ),
+                );
+            }
+        }
+        if slots.is_empty() {
+            None
+        } else {
+            Some(Arc::new(Self { slots }))
+        }
+    }
+
+    fn get_or_compute(
+        &self,
+        name: &JsString,
+        compute: impl FnOnce() -> String,
+    ) -> Option<Arc<String>> {
+        let (lock, cvar) = self.slots.get(name)?;
+        let mut guard = lock.lock().unwrap();
+        loop {
+            match &mut *guard {
+                SharedSlotState::Ready { text, remaining } => {
+                    let out = Arc::clone(text);
+                    *remaining -= 1;
+                    if *remaining == 0 {
+                        *guard = SharedSlotState::Empty { remaining: 0 };
+                    }
+                    return Some(out);
+                }
+                SharedSlotState::Computing => {
+                    guard = cvar.wait(guard).unwrap();
+                }
+                SharedSlotState::Empty { remaining } => {
+                    let rem = *remaining;
+                    if rem == 0 {
+                        return None;
+                    }
+                    *guard = SharedSlotState::Computing;
+                    drop(guard);
+                    struct ResetOnPanic<'a> {
+                        lock: &'a Mutex<SharedSlotState>,
+                        cvar: &'a Condvar,
+                        remaining: u32,
+                        done: bool,
+                    }
+                    impl Drop for ResetOnPanic<'_> {
+                        fn drop(&mut self) {
+                            if !self.done {
+                                let mut g = self.lock.lock().unwrap();
+                                *g = SharedSlotState::Empty {
+                                    remaining: self.remaining,
+                                };
+                                self.cvar.notify_all();
+                            }
+                        }
+                    }
+                    let mut panic_guard = ResetOnPanic {
+                        lock,
+                        cvar,
+                        remaining: rem,
+                        done: false,
+                    };
+                    let escaped = Arc::new(compute());
+                    let mut g = lock.lock().unwrap();
+                    let next_rem = rem - 1;
+                    if next_rem == 0 {
+                        *g = SharedSlotState::Empty { remaining: 0 };
+                    } else {
+                        *g = SharedSlotState::Ready {
+                            text: Arc::clone(&escaped),
+                            remaining: next_rem,
+                        };
+                    }
+                    panic_guard.done = true;
+                    cvar.notify_all();
+                    return Some(escaped);
+                }
+            }
+        }
+    }
 }
 
 /// Rust-only (performance divergence): single-pass streaming `MappingTraversal` +
@@ -1598,7 +2173,7 @@ pub struct SliceSegmentBuilder {
     last_source_idx: i32,
     last_emitted_source_in: i32,
     last_emitted_source_out: i32,
-    segments: Vec<EmittedSeg>,
+    segments: CompactSegments,
     prev_emitted_line: i32,
     // An unmapped source (-1) cannot compare equal to any mapped segment.
     prev_emitted_origin: (i32, i32, i32, i32),
@@ -1620,7 +2195,7 @@ pub struct BuiltMappingSlice {
     max_used_end_line: i32,
     emitted_sources: Vec<JsString>,
     emitted_names: Vec<JsString>,
-    segments: Vec<EmittedSeg>,
+    segments: CompactSegments,
     last_mapped: Option<(i32, i32, i32)>,
     last_named: Option<i32>,
 }
@@ -1645,50 +2220,518 @@ struct SliceVlqPlan {
     final_end_line: i32,
 }
 
-/// Rust-only (performance divergence): deferred tail of a parallel-built V3 source map
-/// (`sources`, `sourcesContent`, `names`, extensions, closing brace). Written directly to the
-/// destination stream so multi-megabyte `sourcesContent` is escaped in small parallel batches
-/// without buffering the entire escaped source text in RAM.
+struct PendingVlq {
+    max_line: i32,
+    slices: Vec<CompactSegments>,
+    plans: Vec<SliceVlqPlan>,
+    source_remaps: Vec<Vec<i32>>,
+    name_remaps: Vec<Vec<i32>>,
+}
+
+/// Rust-only (performance divergence): deferred streaming body + tail of a parallel-built V3
+/// source map (streaming Base64-VLQ `mappings`, `sources`, `sourcesContent`, `names`, extensions,
+/// closing brace). Streams VLQ slices and `sourcesContent` directly to the destination writer in
+/// bounded parallel windows so neither 25+ MB of VLQ strings nor escaped sources sit in RAM at
+/// once.
 pub struct ParallelV3Tail {
-    emitted_sources: Vec<JsString>,
+    pending_vlq: Option<PendingVlq>,
+    emitted_sources: Arc<[JsString]>,
     emitted_names: Vec<JsString>,
-    sources_content: Vec<Option<SourceContent>>,
+    sources_content: Arc<[Option<SourceContent>]>,
     extensions: IndexMap<JsString, ExtensionValue>,
     threads: usize,
+    shared_escaped: Option<Arc<SharedEscapedSources>>,
 }
 
 impl ParallelV3Tail {
     /// Rust-only (performance divergence): overrides the worker thread budget used when
-    /// `write_to` streams `sourcesContent` in parallel batches.
+    /// streaming VLQ and `sourcesContent` in parallel batches.
     pub fn set_threads(&mut self, threads: usize) {
         self.threads = threads;
     }
 
-    pub fn write_to(&self, out: &mut dyn Write) -> fmt::Result {
-        let mut appendable = JavaAppendable::new(out, None);
-        let out = &mut appendable;
+    /// Rust-only (performance divergence): emitted source names of this chunk's source map.
+    pub fn emitted_sources(&self) -> &[JsString] {
+        &self.emitted_sources
+    }
+
+    /// Rust-only (performance divergence): attaches a ref-counted cross-chunk cache for source
+    /// files shared by multiple chunks in the same output batch.
+    pub fn set_shared_escaped_sources(&mut self, shared: Arc<SharedEscapedSources>) {
+        self.shared_escaped = Some(shared);
+    }
+
+    fn encode_slice_to_blocks(
+        segments: &CompactSegments,
+        max_line: i32,
+        plan: SliceVlqPlan,
+        s_remap: &[i32],
+        n_remap: &[i32],
+    ) -> Vec<String> {
+        const BLOCK: usize = 65_536;
+        const BATCH: usize = 128;
+        const MAX_SEGMENT: usize = 1 + 5 * 7;
+        let mut blocks: Vec<String> = Vec::new();
+        let mut buf: Vec<u8> = Vec::with_capacity(BLOCK + BATCH + MAX_SEGMENT);
+        let flush = |blocks: &mut Vec<String>, buf: &mut Vec<u8>| {
+            if !buf.is_empty() {
+                let owned = std::mem::replace(buf, Vec::with_capacity(BLOCK + BATCH + MAX_SEGMENT));
+                blocks.push(String::from_utf8(owned).expect("VLQ output is ASCII"));
+            }
+        };
+        let mut st = plan.start_state;
+        if let Some((gl, gc)) = plan.leading_gap
+            && gl < max_line
+        {
+            if st.prev_line != gl {
+                let semis = (gl - st.emitted_semicolons) as usize;
+                if semis > 0 {
+                    buf.resize(buf.len() + semis, b';');
+                }
+                st.emitted_semicolons = gl;
+                st.prev_col = 0;
+            } else {
+                buf.push(b',');
+            }
+            Base64VLQ::encode_to_bytes(&mut buf, gc.wrapping_sub(st.prev_col));
+            st.prev_line = gl;
+            st.prev_col = gc;
+        }
+        let mut seg_buf = [0u8; BATCH + MAX_SEGMENT];
+        let mut seg_len = 0usize;
+        let mut iter = segments.iter();
+        if plan.skip_first {
+            let _ = iter.next();
+        }
+        for seg in iter {
+            if seg.line >= max_line {
+                assert!(
+                    seg.source_file == UNMAPPED,
+                    "java.lang.IllegalStateException"
+                );
+                continue;
+            }
+            if seg_len >= BATCH || st.prev_line != seg.line {
+                buf.extend_from_slice(&seg_buf[..seg_len]);
+                seg_len = 0;
+                if buf.len() >= BLOCK {
+                    flush(&mut blocks, &mut buf);
+                }
+            }
+            if st.prev_line != seg.line {
+                let semis = (seg.line - st.emitted_semicolons) as usize;
+                if semis > 0 {
+                    buf.resize(buf.len() + semis, b';');
+                }
+                st.emitted_semicolons = seg.line;
+                st.prev_col = 0;
+            } else {
+                seg_buf[seg_len] = b',';
+                seg_len += 1;
+            }
+            Base64VLQ::encode_into_slice(
+                &mut seg_buf,
+                &mut seg_len,
+                seg.col.wrapping_sub(st.prev_col),
+            );
+            st.prev_col = seg.col;
+            if seg.source_file != UNMAPPED {
+                let src_id = s_remap[seg.source_file as usize];
+                Base64VLQ::encode_into_slice(
+                    &mut seg_buf,
+                    &mut seg_len,
+                    src_id.wrapping_sub(st.prev_source_id),
+                );
+                st.prev_source_id = src_id;
+                Base64VLQ::encode_into_slice(
+                    &mut seg_buf,
+                    &mut seg_len,
+                    seg.orig_line.wrapping_sub(st.prev_source_line),
+                );
+                st.prev_source_line = seg.orig_line;
+                Base64VLQ::encode_into_slice(
+                    &mut seg_buf,
+                    &mut seg_len,
+                    seg.orig_col.wrapping_sub(st.prev_source_col),
+                );
+                st.prev_source_col = seg.orig_col;
+                if seg.original_name != UNMAPPED {
+                    let name_id = n_remap[seg.original_name as usize];
+                    Base64VLQ::encode_into_slice(
+                        &mut seg_buf,
+                        &mut seg_len,
+                        name_id.wrapping_sub(st.prev_name_id),
+                    );
+                    st.prev_name_id = name_id;
+                }
+            }
+            st.prev_line = seg.line;
+        }
+        buf.extend_from_slice(&seg_buf[..seg_len]);
+        if plan.is_last {
+            let trailing_semis =
+                (plan.final_end_line.min(max_line) - st.emitted_semicolons) as usize;
+            if trailing_semis > 0 {
+                buf.resize(buf.len() + trailing_semis, b';');
+            }
+            buf.push(b';');
+            buf.push(b'"');
+        }
+        if !buf.is_empty() {
+            buf.shrink_to_fit();
+            blocks.push(String::from_utf8(buf).expect("VLQ output is ASCII"));
+        }
+        blocks
+    }
+
+    fn stream_slice_direct(
+        out: &mut JavaAppendable<'_>,
+        segments: &CompactSegments,
+        max_line: i32,
+        plan: SliceVlqPlan,
+        s_remap: &[i32],
+        n_remap: &[i32],
+        buf: &mut Vec<u8>,
+    ) -> fmt::Result {
+        const BLOCK: usize = 65_536;
+        const BATCH: usize = 128;
+        const MAX_SEGMENT: usize = 1 + 5 * 7;
+        buf.clear();
+        let mut st = plan.start_state;
+        if let Some((gl, gc)) = plan.leading_gap
+            && gl < max_line
+        {
+            if st.prev_line != gl {
+                let semis = (gl - st.emitted_semicolons) as usize;
+                if semis > 0 {
+                    buf.resize(buf.len() + semis, b';');
+                }
+                st.emitted_semicolons = gl;
+                st.prev_col = 0;
+            } else {
+                buf.push(b',');
+            }
+            Base64VLQ::encode_to_bytes(buf, gc.wrapping_sub(st.prev_col));
+            st.prev_line = gl;
+            st.prev_col = gc;
+        }
+        let mut seg_buf = [0u8; BATCH + MAX_SEGMENT];
+        let mut seg_len = 0usize;
+        let mut iter = segments.iter();
+        if plan.skip_first {
+            let _ = iter.next();
+        }
+        for seg in iter {
+            if seg.line >= max_line {
+                assert!(
+                    seg.source_file == UNMAPPED,
+                    "java.lang.IllegalStateException"
+                );
+                continue;
+            }
+            if seg_len >= BATCH || st.prev_line != seg.line {
+                buf.extend_from_slice(&seg_buf[..seg_len]);
+                seg_len = 0;
+                if buf.len() >= BLOCK {
+                    out.write_str(std::str::from_utf8(buf).expect("VLQ output is ASCII"))?;
+                    buf.clear();
+                }
+            }
+            if st.prev_line != seg.line {
+                let semis = (seg.line - st.emitted_semicolons) as usize;
+                if semis > 0 {
+                    buf.resize(buf.len() + semis, b';');
+                }
+                st.emitted_semicolons = seg.line;
+                st.prev_col = 0;
+            } else {
+                seg_buf[seg_len] = b',';
+                seg_len += 1;
+            }
+            Base64VLQ::encode_into_slice(
+                &mut seg_buf,
+                &mut seg_len,
+                seg.col.wrapping_sub(st.prev_col),
+            );
+            st.prev_col = seg.col;
+            if seg.source_file != UNMAPPED {
+                let src_id = s_remap[seg.source_file as usize];
+                Base64VLQ::encode_into_slice(
+                    &mut seg_buf,
+                    &mut seg_len,
+                    src_id.wrapping_sub(st.prev_source_id),
+                );
+                st.prev_source_id = src_id;
+                Base64VLQ::encode_into_slice(
+                    &mut seg_buf,
+                    &mut seg_len,
+                    seg.orig_line.wrapping_sub(st.prev_source_line),
+                );
+                st.prev_source_line = seg.orig_line;
+                Base64VLQ::encode_into_slice(
+                    &mut seg_buf,
+                    &mut seg_len,
+                    seg.orig_col.wrapping_sub(st.prev_source_col),
+                );
+                st.prev_source_col = seg.orig_col;
+                if seg.original_name != UNMAPPED {
+                    let name_id = n_remap[seg.original_name as usize];
+                    Base64VLQ::encode_into_slice(
+                        &mut seg_buf,
+                        &mut seg_len,
+                        name_id.wrapping_sub(st.prev_name_id),
+                    );
+                    st.prev_name_id = name_id;
+                }
+            }
+            st.prev_line = seg.line;
+        }
+        buf.extend_from_slice(&seg_buf[..seg_len]);
+        if plan.is_last {
+            let trailing_semis =
+                (plan.final_end_line.min(max_line) - st.emitted_semicolons) as usize;
+            if trailing_semis > 0 {
+                buf.resize(buf.len() + trailing_semis, b';');
+            }
+            buf.push(b';');
+            buf.push(b'"');
+        }
+        if !buf.is_empty() {
+            out.write_str(std::str::from_utf8(buf).expect("VLQ output is ASCII"))?;
+            buf.clear();
+        }
+        Ok(())
+    }
+
+    fn write_pending_vlq_consuming(
+        out: &mut JavaAppendable<'_>,
+        vlq: PendingVlq,
+        threads: usize,
+    ) -> fmt::Result {
+        let PendingVlq {
+            max_line,
+            slices,
+            plans,
+            source_remaps,
+            name_remaps,
+        } = vlq;
+        let num_slices = slices.len();
+        if num_slices <= 1 || threads < 2 {
+            let mut buf = Vec::with_capacity(65_536 + 256);
+            for (idx, slice) in slices.into_iter().enumerate() {
+                Self::stream_slice_direct(
+                    out,
+                    &slice,
+                    max_line,
+                    plans[idx],
+                    &source_remaps[idx],
+                    &name_remaps[idx],
+                    &mut buf,
+                )?;
+                drop(slice);
+            }
+            return Ok(());
+        }
+        // Non-blocking auto-respawning bounded sliding-window VLQ pipeline on the persistent
+        // worker pool: helpers drop each `CompactSegments` immediately after encoding, exit back
+        // to the pool without blocking whenever the window is full, and respawn automatically as
+        // slices flush to disk.
+        type VlqResult = Result<Vec<String>, Box<dyn std::any::Any + Send>>;
+        struct PipelineState {
+            next_to_claim: usize,
+            next_to_write: usize,
+            active_helpers: usize,
+            aborted: bool,
+            slots: Vec<Option<VlqResult>>,
+        }
+        struct SharedVlq {
+            max_line: i32,
+            num_slices: usize,
+            inputs: Vec<Mutex<Option<CompactSegments>>>,
+            plans: Vec<SliceVlqPlan>,
+            source_remaps: Vec<Vec<i32>>,
+            name_remaps: Vec<Vec<i32>>,
+            window: usize,
+            workers: usize,
+            max_helpers: usize,
+            state: Mutex<PipelineState>,
+            cvar_ready: Condvar,
+        }
+        fn encode_one(shared: &SharedVlq, idx: usize) -> Vec<String> {
+            let slice = shared.inputs[idx].lock().unwrap().take().unwrap();
+            let blocks = ParallelV3Tail::encode_slice_to_blocks(
+                &slice,
+                shared.max_line,
+                shared.plans[idx],
+                &shared.source_remaps[idx],
+                &shared.name_remaps[idx],
+            );
+            drop(slice);
+            blocks
+        }
+        fn run_vlq_helper(shared: Arc<SharedVlq>) {
+            struct ActiveGuard(Arc<SharedVlq>);
+            impl Drop for ActiveGuard {
+                fn drop(&mut self) {
+                    let mut guard = self.0.state.lock().unwrap();
+                    guard.active_helpers -= 1;
+                    if guard.active_helpers == 0 {
+                        self.0.cvar_ready.notify_all();
+                    }
+                }
+            }
+            let _guard = ActiveGuard(Arc::clone(&shared));
+            loop {
+                let idx = {
+                    let mut guard = shared.state.lock().unwrap();
+                    if guard.aborted
+                        || guard.next_to_claim >= shared.num_slices
+                        || guard.next_to_claim >= guard.next_to_write + shared.window
+                    {
+                        return;
+                    }
+                    let claimed = guard.next_to_claim;
+                    guard.next_to_claim += 1;
+                    claimed
+                };
+                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    encode_one(&shared, idx)
+                }));
+                let mut guard = shared.state.lock().unwrap();
+                if guard.aborted {
+                    return;
+                }
+                guard.slots[idx % shared.window] = Some(res);
+                if idx == guard.next_to_write {
+                    shared.cvar_ready.notify_one();
+                }
+            }
+        }
+        fn spawn_missing_vlq_helpers(shared: &Arc<SharedVlq>, count: usize) {
+            for i in 0..count {
+                let shared_ref = Arc::clone(shared);
+                if !spawn_detached_on_pool(shared.workers, move || run_vlq_helper(shared_ref)) {
+                    let mut guard = shared.state.lock().unwrap();
+                    guard.active_helpers -= count - i;
+                    if guard.active_helpers == 0 {
+                        shared.cvar_ready.notify_all();
+                    }
+                    break;
+                }
+            }
+        }
+        fn vlq_helpers_needed(guard: &PipelineState, shared: &SharedVlq) -> usize {
+            if guard.aborted || guard.next_to_claim >= shared.num_slices {
+                return 0;
+            }
+            let window_end = (guard.next_to_write + shared.window).min(shared.num_slices);
+            let avail = window_end.saturating_sub(guard.next_to_claim);
+            shared
+                .max_helpers
+                .min(avail)
+                .saturating_sub(guard.active_helpers)
+        }
+
+        let workers = threads.min(num_slices);
+        let window = workers.min(num_slices);
+        let max_helpers = workers.saturating_sub(1).max(1).min(num_slices);
+        let shared = Arc::new(SharedVlq {
+            max_line,
+            num_slices,
+            inputs: slices.into_iter().map(|s| Mutex::new(Some(s))).collect(),
+            plans,
+            source_remaps,
+            name_remaps,
+            window,
+            workers,
+            max_helpers,
+            state: Mutex::new(PipelineState {
+                next_to_claim: 0,
+                next_to_write: 0,
+                active_helpers: max_helpers,
+                aborted: false,
+                slots: (0..window).map(|_| None).collect(),
+            }),
+            cvar_ready: Condvar::new(),
+        });
+        spawn_missing_vlq_helpers(&shared, max_helpers);
+
+        let mut write_res: Result<(), Result<fmt::Error, Box<dyn std::any::Any + Send>>> = Ok(());
+        for write_idx in 0..num_slices {
+            let (res, to_spawn) = {
+                let mut guard = shared.state.lock().unwrap();
+                loop {
+                    if let Some(res) = guard.slots[write_idx % shared.window].take() {
+                        guard.next_to_write = write_idx + 1;
+                        let need = vlq_helpers_needed(&guard, &shared);
+                        guard.active_helpers += need;
+                        break (res, need);
+                    }
+                    if guard.next_to_claim == write_idx {
+                        guard.next_to_claim = write_idx + 1;
+                        drop(guard);
+                        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            encode_one(&shared, write_idx)
+                        }));
+                        let mut guard = shared.state.lock().unwrap();
+                        guard.next_to_write = write_idx + 1;
+                        let need = vlq_helpers_needed(&guard, &shared);
+                        guard.active_helpers += need;
+                        break (res, need);
+                    }
+                    guard = shared.cvar_ready.wait(guard).unwrap();
+                }
+            };
+            if to_spawn > 0 {
+                spawn_missing_vlq_helpers(&shared, to_spawn);
+            }
+            let step = match res {
+                Ok(blocks) => {
+                    let mut r = Ok(());
+                    for block in blocks {
+                        if let Err(e) = out.write_str(&block) {
+                            r = Err(Ok(e));
+                            break;
+                        }
+                    }
+                    r
+                }
+                Err(panic) => Err(Err(panic)),
+            };
+            if let Err(err) = step {
+                let mut guard = shared.state.lock().unwrap();
+                guard.aborted = true;
+                write_res = Err(err);
+                break;
+            }
+        }
+        {
+            let mut guard = shared.state.lock().unwrap();
+            guard.aborted = true;
+            while guard.active_helpers > 0 {
+                guard = shared.cvar_ready.wait(guard).unwrap();
+            }
+        }
+        match write_res {
+            Ok(()) => Ok(()),
+            Err(Ok(fmt_err)) => Err(fmt_err),
+            Err(Err(panic)) => std::panic::resume_unwind(panic),
+        }
+    }
+
+    fn write_tail_fields(&self, out: &mut JavaAppendable<'_>) -> fmt::Result {
         SourceMapGeneratorV3::append_field_start(out, "sources")?;
-        out.write_char('[')?;
-        for (i, key) in self.emitted_sources.iter().enumerate() {
-            if i != 0 {
-                out.write_char(',')?;
-            }
-            Util::write_escaped_string(out, key)?;
-        }
-        out.write_char(']')?;
+        Util::write_escaped_string_list(out, self.emitted_sources.iter(), true)?;
         SourceMapGeneratorV3::append_field_end(out);
-        let entries: Vec<Option<&SourceContent>> =
-            self.sources_content.iter().map(Option::as_ref).collect();
-        SourceMapGeneratorV3::write_sources_content_entries(out, &entries, self.threads)?;
+        SourceMapGeneratorV3::write_sources_content_entries(
+            out,
+            &self.emitted_sources,
+            Arc::clone(&self.sources_content),
+            self.threads,
+            self.shared_escaped.clone(),
+        )?;
         SourceMapGeneratorV3::append_field_start(out, "names")?;
-        out.write_char('[')?;
-        for (i, key) in self.emitted_names.iter().enumerate() {
-            if i != 0 {
-                out.write_char(',')?;
-            }
-            Util::write_escaped_string(out, key)?;
-        }
-        out.write_char(']')?;
+        Util::write_escaped_string_list(out, self.emitted_names.iter(), true)?;
         SourceMapGeneratorV3::append_field_end(out);
         for (key, value) in &self.extensions {
             match value {
@@ -1704,6 +2747,35 @@ impl ParallelV3Tail {
             }
         }
         out.write_str("\n}\n")
+    }
+
+    /// Consumes this tail, streaming parallel VLQ segments directly to `out` (freeing each slice
+    /// as it encodes) followed by `sources`, `sourcesContent`, `names`, and extensions.
+    pub fn write_to_consuming(mut self, out: &mut dyn Write) -> fmt::Result {
+        let mut appendable = JavaAppendable::new(out, None);
+        if let Some(vlq) = self.pending_vlq.take() {
+            Self::write_pending_vlq_consuming(&mut appendable, vlq, self.threads)?;
+        }
+        self.write_tail_fields(&mut appendable)
+    }
+
+    pub fn write_to(&self, out: &mut dyn Write) -> fmt::Result {
+        let mut appendable = JavaAppendable::new(out, None);
+        if let Some(vlq) = &self.pending_vlq {
+            let mut buf = Vec::with_capacity(65_536 + 256);
+            for (idx, slice) in vlq.slices.iter().enumerate() {
+                Self::stream_slice_direct(
+                    &mut appendable,
+                    slice,
+                    vlq.max_line,
+                    vlq.plans[idx],
+                    &vlq.source_remaps[idx],
+                    &vlq.name_remaps[idx],
+                    &mut buf,
+                )?;
+            }
+        }
+        self.write_tail_fields(&mut appendable)
     }
 }
 
@@ -2019,6 +3091,7 @@ impl SliceSegmentBuilder {
         while let Some(m) = self.stack.pop() {
             self.maybe_visit(&m);
         }
+        self.segments.shrink_excess();
         let emitted_sources = self.local_sources.take_emitted_names();
         let emitted_names = self.local_names.take_emitted_names();
         BuiltMappingSlice {
@@ -2078,6 +3151,7 @@ impl SliceSegmentBuilder {
                 self.visit(parent.as_ref(), next_line, next_col);
             }
         }
+        self.segments.shrink_excess();
         let emitted_sources = self.local_sources.take_emitted_names();
         let emitted_names = self.local_names.take_emitted_names();
         BuiltMappingSlice {
@@ -2133,7 +3207,7 @@ impl SourceMapGeneratorV3 {
             last_source_idx: UNMAPPED,
             last_emitted_source_in: UNMAPPED,
             last_emitted_source_out: UNMAPPED,
-            segments: Vec::with_capacity(estimated_mappings),
+            segments: CompactSegments::with_estimated_segments(estimated_mappings),
             prev_emitted_line: -1,
             prev_emitted_origin: (UNMAPPED, 0, 0, 0),
             last_mapped: None,
@@ -2207,19 +3281,31 @@ impl SourceMapGeneratorV3 {
         if non_empty.is_empty() {
             header.push_str(";\"");
             let tail = ParallelV3Tail {
-                emitted_sources: Vec::new(),
+                pending_vlq: None,
+                emitted_sources: Arc::from([]),
                 emitted_names: Vec::new(),
-                sources_content: Vec::new(),
+                sources_content: Arc::from([]),
                 extensions: self.extensions.clone(),
                 threads,
+                shared_escaped: None,
             };
             return Some((vec![header], tail));
         }
 
         // Sequential canonical ID remap across ordered slices: O(#slices + #unique_names).
-        let mut global_source_names = MappingNames::default();
+        let est_sources = non_empty
+            .iter()
+            .map(|s| s.emitted_sources.len())
+            .max()
+            .unwrap_or(0);
+        let est_names = non_empty
+            .iter()
+            .map(|s| s.emitted_names.len())
+            .max()
+            .unwrap_or(0);
+        let mut global_source_names = MappingNames::with_capacity(est_sources);
         let mut source_remaps: Vec<Vec<i32>> = Vec::with_capacity(non_empty.len());
-        let mut global_symbol_names = MappingNames::default();
+        let mut global_symbol_names = MappingNames::with_capacity(est_names);
         let mut name_remaps: Vec<Vec<i32>> = Vec::with_capacity(non_empty.len());
         for slice in &non_empty {
             let mut s_remap = Vec::with_capacity(slice.emitted_sources.len());
@@ -2233,7 +3319,7 @@ impl SourceMapGeneratorV3 {
             }
             name_remaps.push(n_remap);
         }
-        let global_sources = global_source_names.names;
+        let global_sources: Arc<[JsString]> = global_source_names.names.into();
         let global_names = global_symbol_names.names;
 
         // Sequential VLQ boundary state computation across ordered slices.
@@ -2262,7 +3348,7 @@ impl SourceMapGeneratorV3 {
             let skip_first = if leading_gap.is_none()
                 && self.merge_identical_segments
                 && let Some(prev_orig) = prev_origin
-                && let Some(first) = slice.segments.first()
+                && let Some(first) = slice.segments.first
                 && first.line == cur_state.prev_line
                 && first.line < max_line
                 && first.source_file != UNMAPPED
@@ -2292,8 +3378,21 @@ impl SourceMapGeneratorV3 {
                 cur_state.emitted_semicolons = gl;
                 prev_origin = None;
             }
-            let segs = &slice.segments[usize::from(skip_first)..];
-            if let Some(last) = segs.iter().rfind(|seg| seg.line < max_line) {
+            let last_emitted = if slice.segments.len <= usize::from(skip_first) {
+                None
+            } else if let Some(last) = slice.segments.last
+                && last.line < max_line
+            {
+                Some(last)
+            } else {
+                slice
+                    .segments
+                    .iter()
+                    .skip(usize::from(skip_first))
+                    .filter(|seg| seg.line < max_line)
+                    .last()
+            };
+            if let Some(last) = last_emitted {
                 cur_state.prev_line = last.line;
                 cur_state.prev_col = last.col;
                 cur_state.emitted_semicolons = last.line;
@@ -2321,187 +3420,36 @@ impl SourceMapGeneratorV3 {
             had_prev = true;
         }
 
-        // Parallel Base64-VLQ encoding across slices, freeing each slice's `Vec<EmittedSeg>`
-        // immediately after it finishes encoding.
-        let encode_slice = |slice: BuiltMappingSlice,
-                            plan: SliceVlqPlan,
-                            s_remap: &[i32],
-                            n_remap: &[i32]|
-         -> Vec<String> {
-            const BLOCK: usize = 65_536;
-            // Rust-only (performance divergence): copy many VLQ segments at a time.
-            // A comma and up to five 32-bit values fit in 36 bytes (7 digits each).
-            const BATCH: usize = 128;
-            const MAX_SEGMENT: usize = 1 + 5 * 7;
-            let mut blocks: Vec<String> = Vec::new();
-            let mut buf: Vec<u8> = Vec::with_capacity(BLOCK + BATCH + MAX_SEGMENT);
-            let flush = |blocks: &mut Vec<String>, buf: &mut Vec<u8>| {
-                if !buf.is_empty() {
-                    let owned =
-                        std::mem::replace(buf, Vec::with_capacity(BLOCK + BATCH + MAX_SEGMENT));
-                    blocks.push(String::from_utf8(owned).expect("VLQ output is ASCII"));
-                }
+        // Defer Base64-VLQ encoding into `ParallelV3Tail` so `write_to_consuming` streams VLQ
+        // blocks directly to disk without materializing 25+ MB of VLQ strings in RAM. Drop
+        // per-slice local name vectors now that global remaps are built.
+        let compact_slices: Vec<CompactSegments> =
+            non_empty.into_iter().map(|s| s.segments).collect();
+        let sources_content: Arc<[Option<SourceContent>]> =
+            if self.source_file_content_map.is_empty() {
+                Arc::from([])
+            } else {
+                global_sources
+                    .iter()
+                    .map(|src| self.source_file_content_map.get(src).cloned().flatten())
+                    .collect()
             };
-            let mut st = plan.start_state;
-            if let Some((gl, gc)) = plan.leading_gap
-                && gl < max_line
-            {
-                if st.prev_line != gl {
-                    let semis = (gl - st.emitted_semicolons) as usize;
-                    if semis > 0 {
-                        buf.resize(buf.len() + semis, b';');
-                    }
-                    st.emitted_semicolons = gl;
-                    st.prev_col = 0;
-                } else {
-                    buf.push(b',');
-                }
-                Base64VLQ::encode_to_bytes(&mut buf, gc.wrapping_sub(st.prev_col));
-                st.prev_line = gl;
-                st.prev_col = gc;
-            }
-            let mut seg_buf = [0u8; BATCH + MAX_SEGMENT];
-            let mut seg_len = 0usize;
-            for seg in &slice.segments[usize::from(plan.skip_first)..] {
-                if seg.line >= max_line {
-                    assert!(
-                        seg.source_file == UNMAPPED,
-                        "java.lang.IllegalStateException"
-                    );
-                    continue;
-                }
-                if seg_len >= BATCH || st.prev_line != seg.line {
-                    buf.extend_from_slice(&seg_buf[..seg_len]);
-                    seg_len = 0;
-                    if buf.len() >= BLOCK {
-                        flush(&mut blocks, &mut buf);
-                    }
-                }
-                if st.prev_line != seg.line {
-                    let semis = (seg.line - st.emitted_semicolons) as usize;
-                    if semis > 0 {
-                        buf.resize(buf.len() + semis, b';');
-                    }
-                    st.emitted_semicolons = seg.line;
-                    st.prev_col = 0;
-                } else {
-                    seg_buf[seg_len] = b',';
-                    seg_len += 1;
-                }
-                Base64VLQ::encode_into_slice(
-                    &mut seg_buf,
-                    &mut seg_len,
-                    seg.col.wrapping_sub(st.prev_col),
-                );
-                st.prev_col = seg.col;
-                if seg.source_file != UNMAPPED {
-                    let src_id = s_remap[seg.source_file as usize];
-                    Base64VLQ::encode_into_slice(
-                        &mut seg_buf,
-                        &mut seg_len,
-                        src_id.wrapping_sub(st.prev_source_id),
-                    );
-                    st.prev_source_id = src_id;
-                    Base64VLQ::encode_into_slice(
-                        &mut seg_buf,
-                        &mut seg_len,
-                        seg.orig_line.wrapping_sub(st.prev_source_line),
-                    );
-                    st.prev_source_line = seg.orig_line;
-                    Base64VLQ::encode_into_slice(
-                        &mut seg_buf,
-                        &mut seg_len,
-                        seg.orig_col.wrapping_sub(st.prev_source_col),
-                    );
-                    st.prev_source_col = seg.orig_col;
-                    if seg.original_name != UNMAPPED {
-                        let name_id = n_remap[seg.original_name as usize];
-                        Base64VLQ::encode_into_slice(
-                            &mut seg_buf,
-                            &mut seg_len,
-                            name_id.wrapping_sub(st.prev_name_id),
-                        );
-                        st.prev_name_id = name_id;
-                    }
-                }
-                st.prev_line = seg.line;
-            }
-            buf.extend_from_slice(&seg_buf[..seg_len]);
-            drop(slice);
-            if plan.is_last {
-                let trailing_semis =
-                    (plan.final_end_line.min(max_line) - st.emitted_semicolons) as usize;
-                if trailing_semis > 0 {
-                    buf.resize(buf.len() + trailing_semis, b';');
-                }
-                buf.push(b';');
-                buf.push(b'"');
-            }
-            if !buf.is_empty() {
-                buf.shrink_to_fit();
-                blocks.push(String::from_utf8(buf).expect("VLQ output is ASCII"));
-            }
-            blocks
-        };
-
-        let encoded_slices: Vec<Vec<String>> = if num_slices >= 2 && threads >= 2 {
-            let workers = threads.min(num_slices);
-            let inputs: Vec<std::sync::Mutex<Option<BuiltMappingSlice>>> = non_empty
-                .into_iter()
-                .map(|s| std::sync::Mutex::new(Some(s)))
-                .collect();
-            let outputs: Vec<std::sync::Mutex<Option<Vec<String>>>> = (0..num_slices)
-                .map(|_| std::sync::Mutex::new(None))
-                .collect();
-            let next_idx = AtomicUsize::new(0);
-            run_on_threads(workers, std::thread::Builder::new, || {
-                loop {
-                    let idx = next_idx.fetch_add(1, Ordering::Relaxed);
-                    if idx >= num_slices {
-                        break;
-                    }
-                    let slice = inputs[idx].lock().unwrap().take().unwrap();
-                    let blocks =
-                        encode_slice(slice, plans[idx], &source_remaps[idx], &name_remaps[idx]);
-                    *outputs[idx].lock().unwrap() = Some(blocks);
-                }
-            });
-            outputs
-                .into_iter()
-                .map(|slot| slot.into_inner().unwrap().unwrap())
-                .collect()
-        } else {
-            non_empty
-                .into_iter()
-                .enumerate()
-                .map(|(idx, slice)| {
-                    encode_slice(slice, plans[idx], &source_remaps[idx], &name_remaps[idx])
-                })
-                .collect()
-        };
-
-        let mut prefix_blocks =
-            Vec::with_capacity(1 + encoded_slices.iter().map(Vec::len).sum::<usize>());
-        prefix_blocks.push(header);
-        for mut slice_blocks in encoded_slices {
-            prefix_blocks.append(&mut slice_blocks);
-        }
-        let sources_content = if self.source_file_content_map.is_empty() {
-            Vec::new()
-        } else {
-            global_sources
-                .iter()
-                .map(|src| self.source_file_content_map.get(src).cloned().flatten())
-                .collect()
-        };
         let tail = ParallelV3Tail {
+            pending_vlq: Some(PendingVlq {
+                max_line,
+                slices: compact_slices,
+                plans,
+                source_remaps,
+                name_remaps,
+            }),
             emitted_sources: global_sources,
             emitted_names: global_names,
             sources_content,
             extensions: self.extensions.clone(),
             threads,
+            shared_escaped: None,
         };
-        Some((prefix_blocks, tail))
+        Some((vec![header], tail))
     }
 }
 
@@ -2536,10 +3484,13 @@ mod fast_path_tests {
         let mut expected = String::new();
         serial.write_to(&mut expected, None).unwrap();
         let (blocks, tail) = parallel.assemble_parallel(None, slices, 2).unwrap();
-        let mut actual = blocks.concat();
-        tail.write_to(&mut actual).unwrap();
+        let mut actual_ref = blocks.concat();
+        tail.write_to(&mut actual_ref).unwrap();
+        let mut actual_stream = blocks.concat();
+        tail.write_to_consuming(&mut actual_stream).unwrap();
         assert!(expected.len() > 2 * 65_536);
-        assert_eq!(actual, expected);
+        assert_eq!(actual_ref, expected);
+        assert_eq!(actual_stream, expected);
     }
 
     #[test]
@@ -2554,19 +3505,47 @@ mod fast_path_tests {
                     .collect::<Vec<_>>(),
             ))
         };
+        let long_utf8 = |seed: usize, length: usize| {
+            let sample = "x</script>\n<!-- \"q\" --> ]]> \u{e9}\u{1f600}\\";
+            let mut s = String::with_capacity(length + sample.len());
+            let mut i = seed;
+            while s.len() < length {
+                s.push_str(sample);
+                if i.is_multiple_of(7) {
+                    s.push('\n');
+                }
+                i += 1;
+            }
+            let bytes = s.into_bytes();
+            SourceContent::ReadLaterRaw(Arc::new(move || RawSourceContent::Utf8(bytes.clone())))
+        };
         let (a, b, c) = (long(0, 700_001), long(5, 1 << 18), long(9, 40));
+        let u = long_utf8(3, 600_000);
         let empty = SourceContent::Text(JsString::from(""));
         for entries in [
-            vec![Some(&a)],
-            vec![None, Some(&a), None],
-            vec![Some(&c), Some(&b), Some(&empty), Some(&a), None, Some(&c)],
+            vec![Some(a.clone())],
+            vec![Some(u.clone())],
+            vec![None, Some(a.clone()), None],
+            vec![
+                Some(c.clone()),
+                Some(b.clone()),
+                Some(empty.clone()),
+                Some(a.clone()),
+                None,
+                Some(c.clone()),
+            ],
         ] {
+            let names: Arc<[JsString]> = (0..entries.len())
+                .map(|i| JsString::from(format!("f{i}.js")))
+                .collect();
             let write = |threads| {
                 let mut out = String::new();
                 SourceMapGeneratorV3::write_sources_content_entries(
                     &mut JavaAppendable::new(&mut out, None),
-                    &entries,
+                    &names,
+                    Arc::from(entries.as_slice()),
                     threads,
+                    None,
                 )
                 .unwrap();
                 out
@@ -2645,5 +3624,86 @@ mod fast_path_tests {
                 "encode_into_slice({v})"
             );
         }
+    }
+
+    #[test]
+    fn compact_segments_round_trip_and_shared_escaped_sources_release() {
+        let input = vec![
+            EmittedSeg {
+                line: 0,
+                col: 0,
+                source_file: 0,
+                orig_line: 10,
+                orig_col: 4,
+                original_name: UNMAPPED,
+            },
+            EmittedSeg {
+                line: 0,
+                col: 5,
+                source_file: 0,
+                orig_line: 10,
+                orig_col: 9,
+                original_name: 2,
+            },
+            EmittedSeg {
+                line: 0,
+                col: 12,
+                source_file: UNMAPPED,
+                orig_line: 0,
+                orig_col: 0,
+                original_name: UNMAPPED,
+            },
+            EmittedSeg {
+                line: 3,
+                col: 0,
+                source_file: 5,
+                orig_line: 0,
+                orig_col: 100_000,
+                original_name: 0,
+            },
+            EmittedSeg {
+                line: 3,
+                col: 20,
+                source_file: 1,
+                orig_line: 2,
+                orig_col: 0,
+                original_name: 42,
+            },
+        ];
+        let mut compact = CompactSegments::with_estimated_segments(input.len());
+        for &seg in &input {
+            compact.push(seg);
+        }
+        assert_eq!(compact.len, input.len());
+        assert_eq!(compact.first, Some(input[0]));
+        assert_eq!(compact.last, Some(*input.last().unwrap()));
+        let decoded: Vec<EmittedSeg> = compact.iter().collect();
+        assert_eq!(decoded, input);
+
+        // SharedEscapedSources computes once across 2 chunks and releases after the 2nd read.
+        let shared_name = JsString::from("shared.js");
+        let unique_name = JsString::from("unique.js");
+        let mut counts = IndexMap::default();
+        counts.insert(shared_name.clone(), 2);
+        counts.insert(unique_name.clone(), 1);
+        let cache = SharedEscapedSources::from_source_counts(counts).expect("shared slot");
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let first = cache
+            .get_or_compute(&shared_name, || {
+                calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                "\"escaped\"".to_owned()
+            })
+            .expect("first hit");
+        let second = cache
+            .get_or_compute(&shared_name, || {
+                calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                "\"should_not_run\"".to_owned()
+            })
+            .expect("second hit");
+        assert_eq!(first.as_str(), "\"escaped\"");
+        assert_eq!(second.as_str(), "\"escaped\"");
+        assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert!(cache.get_or_compute(&unique_name, String::new).is_none());
+        assert!(cache.get_or_compute(&shared_name, String::new).is_none());
     }
 }

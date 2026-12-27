@@ -50,7 +50,7 @@
 //   java.base/jdk/internal/math/FloatingDecimal.java.
 
 //! JDK 21 Double.parseDouble lexical rules and IEEE round-to-nearest conversions.
-use super::{NumberFormatException, trim};
+use super::NumberFormatException;
 use crate::js_string::JsString;
 use num_bigint::BigUint;
 fn failure(message: JsString) -> NumberFormatException {
@@ -60,48 +60,72 @@ fn failure(message: JsString) -> NumberFormatException {
 }
 // port: Double#parseDouble
 pub fn parse_double(s: &JsString) -> Result<f64, NumberFormatException> {
-    read_java_format_string(s)
+    parse_double_units(s.as_units())
 }
+
+/// Rust-only (performance divergence): parses a Java `Double.parseDouble` string directly from
+/// UTF-16 code units using a stack buffer for the common ASCII decimal path (zero heap
+/// allocations on valid floats up to 64 code units), preserving exact JDK lexical validation and
+/// error messages.
 // port: FloatingDecimal#readJavaFormatString
-fn read_java_format_string(s: &JsString) -> Result<f64, NumberFormatException> {
-    let input = trim(s);
-    let len = input.length();
+pub fn parse_double_units(units: &[u16]) -> Result<f64, NumberFormatException> {
+    let mut start = 0usize;
+    let mut trimmed_end = units.len();
+    while start < trimmed_end && units[start] <= u16::from(b' ') {
+        start += 1;
+    }
+    while start < trimmed_end && units[trimmed_end - 1] <= u16::from(b' ') {
+        trimmed_end -= 1;
+    }
+    let input = &units[start..trimmed_end];
+    let len = input.len();
     if len == 0 {
         return Err(failure("empty String".into()));
     }
     let bad = || {
         failure(
             JsString::from("For input string: \"")
-                .concat(&input)
+                .concat(&JsString::from_slice(input))
                 .concat(&JsString::from("\"")),
         )
     };
-    let mut i = 0;
-    let negative = input.char_at(0) == 45;
-    if matches!(input.char_at(0), 43 | 45) {
+    let mut i = 0usize;
+    let negative = input[0] == u16::from(b'-');
+    if matches!(input[0], 43 | 45) {
         i += 1;
     }
     if i == len {
         return Err(bad());
     }
-    let rest = input.substring_from(i);
-    if rest == "NaN" {
+    let rest = &input[i..];
+    if rest == [b'N' as u16, b'a' as u16, b'N' as u16] {
         return Ok(f64::NAN);
     }
-    if rest == "Infinity" {
+    if rest
+        == [
+            b'I' as u16,
+            b'n' as u16,
+            b'f' as u16,
+            b'i' as u16,
+            b'n' as u16,
+            b'i' as u16,
+            b't' as u16,
+            b'y' as u16,
+        ]
+    {
         return Ok(if negative {
             f64::NEG_INFINITY
         } else {
             f64::INFINITY
         });
     }
-    if rest.length() > 1 && rest.char_at(0) == 48 && matches!(rest.char_at(1), 120 | 88) {
-        return parse_hex_string(&input).ok_or_else(bad);
+    if rest.len() > 1 && rest[0] == u16::from(b'0') && matches!(rest[1], 120 | 88) {
+        return parse_hex_string(&JsString::from_slice(input)).ok_or_else(bad);
     }
     let mut dec_seen = false;
-    let mut digits = 0;
+    let mut digits = 0usize;
     while i < len {
-        let c = input.char_at(i);
+        let c = input[i];
         if (48..=57).contains(&c) {
             digits += 1;
         } else if c == 46 {
@@ -117,13 +141,13 @@ fn read_java_format_string(s: &JsString) -> Result<f64, NumberFormatException> {
     if digits == 0 {
         return Err(bad());
     }
-    if i < len && matches!(input.char_at(i), 101 | 69) {
+    if i < len && matches!(input[i], 101 | 69) {
         i += 1;
-        if i < len && matches!(input.char_at(i), 43 | 45) {
+        if i < len && matches!(input[i], 43 | 45) {
             i += 1;
         }
         let exp_at = i;
-        while i < len && (48..=57).contains(&input.char_at(i)) {
+        while i < len && (48..=57).contains(&input[i]) {
             i += 1;
         }
         if i == exp_at {
@@ -131,17 +155,28 @@ fn read_java_format_string(s: &JsString) -> Result<f64, NumberFormatException> {
         }
     }
     let end = i;
-    if i < len && (i != len - 1 || !matches!(input.char_at(i), 102 | 70 | 100 | 68)) {
+    if i < len && (i != len - 1 || !matches!(input[i], 102 | 70 | 100 | 68)) {
         return Err(bad());
     }
     // Both Java's ASCIIToBinaryBuffer and Rust's decimal primitive implement correctly rounded
     // IEEE conversion. The JDK lexical validation above excludes Rust-only spellings.
     // The lexical checks above admit only ASCII signs, digits, a dot and exponent letters.
-    input
-        .substring(0, end)
-        .to_string_lossy()
-        .parse::<f64>()
-        .map_err(|_| bad())
+    if end <= 64 {
+        let mut stack = [0u8; 64];
+        for (dst, &u) in stack[..end].iter_mut().zip(&input[..end]) {
+            *dst = u as u8;
+        }
+        std::str::from_utf8(&stack[..end])
+            .unwrap()
+            .parse::<f64>()
+            .map_err(|_| bad())
+    } else {
+        let mut ascii = String::with_capacity(end);
+        for &u in &input[..end] {
+            ascii.push(u as u8 as char);
+        }
+        ascii.parse::<f64>().map_err(|_| bad())
+    }
 }
 // port: FloatingDecimal#parseHexString
 fn parse_hex_string(input: &JsString) -> Option<f64> {
@@ -264,5 +299,14 @@ mod tests {
         for s in ["inf", "infinity", "nan", "1_0", "0x1", "0x1p", "1e+", "  "] {
             assert!(parse_double(&s.into()).is_err(), "{s}");
         }
+        // Exercise `parse_double_units` directly: stack path, >64-char heap path, control trimming,
+        // non-ASCII rejection, and leading-dot float.
+        let long_dec = format!("{}.5", "0".repeat(70));
+        let long_units: Vec<u16> = long_dec.encode_utf16().collect();
+        assert_eq!(parse_double_units(&long_units).unwrap(), 0.5);
+        let ctrl_units: Vec<u16> = "\x01\x1f 3.25d \x00".encode_utf16().collect();
+        assert_eq!(parse_double_units(&ctrl_units).unwrap(), 3.25);
+        let non_ascii: Vec<u16> = "1.5\u{00a0}".encode_utf16().collect();
+        assert!(parse_double_units(&non_ascii).is_err());
     }
 }

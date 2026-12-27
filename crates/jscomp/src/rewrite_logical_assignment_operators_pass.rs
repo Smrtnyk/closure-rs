@@ -20,13 +20,17 @@
 use crate::{
     AbstractCompiler,
     compiler_pass::CompilerPass,
+    focused_traversal::{Focused, FocusedCallback, PathMarks},
     node_traversal::{Callback, NodeTraversal},
     node_util::NodeUtil,
     rewrite_logical_assignment_operators_helper::RewriteLogicalAssignmentOperatorsHelper,
     transpilation_passes::TranspilationPasses,
 };
 use closure_parsing::parser::feature_set::Feature;
-use closure_rhino::{node::NodeId, token::Token};
+use closure_rhino::{
+    node::{Ast, NodeId, TokenSet},
+    token::Token,
+};
 use std::rc::Rc;
 
 /// Replaces the ES2020 `||=`, `&&=`, and `??=` operators.
@@ -48,12 +52,24 @@ impl RewriteLogicalAssignmentOperatorsPass {
 impl CompilerPass for RewriteLogicalAssignmentOperatorsPass {
     // port: RewriteLogicalAssignmentOperatorsPass#process
     fn process(&mut self, compiler: &mut AbstractCompiler, _externs: NodeId, root: NodeId) {
-        NodeTraversal::traverse(compiler, root, self);
+        // Rust-only (performance divergence): only traverse paths to `||=`, `&&=`, `??=`.
+        NodeTraversal::traverse(compiler, root, &mut Focused::new(self));
         TranspilationPasses::maybe_mark_feature_as_transpiled_away(
             compiler,
             root,
             Feature::LOGICAL_ASSIGNMENT,
         );
+    }
+}
+
+impl FocusedCallback for RewriteLogicalAssignmentOperatorsPass {
+    fn mark_script(&mut self, ast: &Ast, script: NodeId, marks: &mut PathMarks) {
+        static TARGETS: TokenSet =
+            TokenSet::of(&[Token::ASSIGN_OR, Token::ASSIGN_AND, Token::ASSIGN_COALESCE]);
+        script.skim_subtree(ast, &TARGETS, |n, _| {
+            marks.mark_path(ast, n);
+            true
+        });
     }
 }
 

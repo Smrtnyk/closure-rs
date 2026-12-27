@@ -298,28 +298,236 @@ pub(crate) enum AcyclicFunctionBody {
 }
 
 const MAX_ACYCLIC_DEPTH: usize = 32;
+const MAX_STRUCTURED_LOOP_ITERS: usize = 200;
 
-/// Returns `Some(falls_through)` if `node` is an acyclic structured statement with no statically
-/// unreachable trailing statements. Static dead code after `return`/`throw` (or after an
-/// all-terminating `if`/`else` or `block`) bails out to the full CFG because `DataFlowAnalysis`
-/// still seeds dead CFG nodes in its initial worklist and runs `branch_flow` on dead `IF` nodes.
-fn classify_acyclic_branch(ast: &Ast, node: NodeId, depth: usize) -> Option<bool> {
+#[derive(Clone, Copy)]
+struct BranchFlow {
+    falls_through: bool,
+    may_break: bool,
+    may_continue: bool,
+}
+
+/// Returns `Some(BranchFlow)` if `node` is a structured statement (straight-line statements,
+/// nested blocks, `if`/`else`, `while`/`do`/`for`/`for-in`/`for-of`/`for-await-of`, unlabeled
+/// `break`/`continue`, `return`, `throw`, `empty`, `debugger`) with no statically unreachable
+/// trailing statements or dead loop conditions/increments. Static dead code bails out to the full
+/// CFG because `DataFlowAnalysis` still seeds dead CFG nodes in its initial worklist and runs
+/// Rust-only: deferred tail `IF` branch inside a structured `WHILE`/`FOR`/`FOR_IN`/`FOR_OF`/
+/// `FOR_AWAIT_OF` loop, held until the lower-priority loop-header path converges so execution
+/// matches `DataFlowAnalysis`'s preorder priority queue.
+struct DeferredLoopTail {
+    branch: NodeId,
+    input: FS,
+    dirty: bool,
+    ran_once: bool,
+    exits: Vec<(FS, bool)>,
+    breaks: Vec<(FS, bool)>,
+    continues: Vec<(FS, bool)>,
+}
+
+/// Rust-only: whether a statement sits at the tail of a `WHILE`/`FOR`/`FOR_IN`/`FOR_OF`/
+/// `FOR_AWAIT_OF` loop body, where a back-edge to the loop header has lower CFG preorder priority
+/// than a sibling `IF` branch.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LoopTail {
+    None,
+    AllowDefer,
+}
+
+/// Rust-only: true if `node` is a bare `break;`, `continue;`, or `return;` (no expression
+/// children), optionally wrapped in `BLOCK`s with no other executable statements.
+fn is_expr_free_jump(ast: &Ast, mut node: NodeId) -> bool {
+    loop {
+        match node.get_token(ast) {
+            Token::BREAK | Token::CONTINUE | Token::RETURN => return !node.has_children(ast),
+            Token::BLOCK => {
+                let mut found = None;
+                let mut c = node.get_first_child(ast);
+                while let Some(ch) = c {
+                    if !ch.is_function(ast) {
+                        if found.is_some() {
+                            return false;
+                        }
+                        found = Some(ch);
+                    }
+                    c = ch.get_next(ast);
+                }
+                match found {
+                    Some(only) => node = only,
+                    None => return false,
+                }
+            }
+            _ => return false,
+        }
+    }
+}
+
+/// Rust-only: true if a structured branch inside a loop can fall through or `continue` to the
+/// enclosing loop header (not counting `continue` inside nested loops).
+fn may_reach_loop_header(ast: &Ast, node: NodeId) -> bool {
+    match node.get_token(ast) {
+        Token::RETURN | Token::THROW | Token::BREAK => false,
+        Token::CONTINUE
+        | Token::EMPTY
+        | Token::DEBUGGER
+        | Token::EXPR_RESULT
+        | Token::VAR
+        | Token::LET
+        | Token::CONST => true,
+        Token::BLOCK => {
+            let mut c = node.get_first_child(ast);
+            while let Some(ch) = c {
+                if !ch.is_function(ast) && !may_reach_loop_header(ast, ch) {
+                    return false;
+                }
+                c = ch.get_next(ast);
+            }
+            true
+        }
+        Token::IF => {
+            let Some(cond) = node.get_first_child(ast) else {
+                return true;
+            };
+            let Some(then_branch) = cond.get_next(ast) else {
+                return true;
+            };
+            match then_branch.get_next(ast) {
+                Some(else_branch) => {
+                    may_reach_loop_header(ast, then_branch)
+                        || may_reach_loop_header(ast, else_branch)
+                }
+                None => true,
+            }
+        }
+        Token::SWITCH => classify_acyclic_branch(ast, node, 0, 1, 0, LoopTail::None)
+            .is_none_or(|bf| bf.falls_through || bf.may_continue),
+        Token::WHILE
+        | Token::DO
+        | Token::FOR
+        | Token::FOR_IN
+        | Token::FOR_OF
+        | Token::FOR_AWAIT_OF => classify_acyclic_branch(ast, node, 0, 1, 0, LoopTail::None)
+            .is_none_or(|bf| bf.falls_through),
+        _ => true,
+    }
+}
+
+/// `branch_flow` on dead branch nodes.
+fn classify_acyclic_branch(
+    ast: &Ast,
+    node: NodeId,
+    depth: usize,
+    loop_depth: usize,
+    switch_depth: usize,
+    loop_tail: LoopTail,
+) -> Option<BranchFlow> {
     if depth > MAX_ACYCLIC_DEPTH {
         return None;
     }
     match node.get_token(ast) {
-        Token::EMPTY | Token::DEBUGGER => (!node.has_children(ast)).then_some(true),
+        Token::EMPTY | Token::DEBUGGER => (!node.has_children(ast)).then_some(BranchFlow {
+            falls_through: true,
+            may_break: false,
+            may_continue: false,
+        }),
         Token::EXPR_RESULT | Token::VAR | Token::LET | Token::CONST => {
-            (!node.children(ast).any(|c| c.is_try(ast))).then_some(true)
+            (!node.children(ast).any(|c| c.is_try(ast))).then_some(BranchFlow {
+                falls_through: true,
+                may_break: false,
+                may_continue: false,
+            })
         }
         Token::RETURN | Token::THROW => {
-            (!node.children(ast).any(|c| c.is_try(ast))).then_some(false)
+            (!node.children(ast).any(|c| c.is_try(ast))).then_some(BranchFlow {
+                falls_through: false,
+                may_break: false,
+                may_continue: false,
+            })
         }
+        Token::BREAK => ((loop_depth > 0 || switch_depth > 0) && !node.has_children(ast))
+            .then_some(BranchFlow {
+                falls_through: false,
+                may_break: true,
+                may_continue: false,
+            }),
+        Token::CONTINUE => (loop_depth > 0 && !node.has_children(ast)).then_some(BranchFlow {
+            falls_through: false,
+            may_break: false,
+            may_continue: true,
+        }),
         Token::BLOCK => {
             if node.is_synthetic_block(ast) {
                 return None;
             }
-            classify_acyclic_stmt_list(ast, node, depth + 1)
+            classify_acyclic_stmt_list(ast, node, depth + 1, loop_depth, switch_depth, loop_tail)
+        }
+        Token::SWITCH => {
+            if loop_tail != LoopTail::None {
+                return None;
+            }
+            let expr = node.get_first_child(ast)?;
+            let body = expr.get_next(ast)?;
+            if expr.is_try(ast) || !body.is_switch_body(ast) {
+                return None;
+            }
+            let mut has_default = false;
+            let mut prev_falls_through = false;
+            let mut may_break_switch = false;
+            let mut may_continue = false;
+            let mut child = body.get_first_child(ast);
+            while let Some(c) = child {
+                match c.get_token(ast) {
+                    Token::CASE => {
+                        if has_default {
+                            return None;
+                        }
+                        let case_expr = c.get_first_child(ast)?;
+                        let case_block = case_expr.get_next(ast)?;
+                        if case_expr.is_try(ast) || !case_block.is_block(ast) {
+                            return None;
+                        }
+                        let bf = classify_acyclic_branch(
+                            ast,
+                            case_block,
+                            depth + 1,
+                            loop_depth,
+                            switch_depth + 1,
+                            LoopTail::None,
+                        )?;
+                        prev_falls_through = bf.falls_through;
+                        may_break_switch |= bf.may_break;
+                        may_continue |= bf.may_continue;
+                    }
+                    Token::DEFAULT_CASE => {
+                        if has_default {
+                            return None;
+                        }
+                        has_default = true;
+                        let def_block = c.get_first_child(ast)?;
+                        if !def_block.is_block(ast) {
+                            return None;
+                        }
+                        let bf = classify_acyclic_branch(
+                            ast,
+                            def_block,
+                            depth + 1,
+                            loop_depth,
+                            switch_depth + 1,
+                            LoopTail::None,
+                        )?;
+                        prev_falls_through = bf.falls_through;
+                        may_break_switch |= bf.may_break;
+                        may_continue |= bf.may_continue;
+                    }
+                    _ => return None,
+                }
+                child = c.get_next(ast);
+            }
+            Some(BranchFlow {
+                falls_through: !has_default || prev_falls_through || may_break_switch,
+                may_break: false,
+                may_continue,
+            })
         }
         Token::IF => {
             let cond = node.get_first_child(ast)?;
@@ -328,32 +536,222 @@ fn classify_acyclic_branch(ast: &Ast, node: NodeId, depth: usize) -> Option<bool
             if cond.is_try(ast) {
                 return None;
             }
-            let then_falls_through = classify_acyclic_branch(ast, then_branch, depth + 1)?;
-            let else_falls_through = match else_branch {
-                Some(e) => classify_acyclic_branch(ast, e, depth + 1)?,
-                None => true,
+            let (t, e) = match loop_tail {
+                LoopTail::None => {
+                    let t = classify_acyclic_branch(
+                        ast,
+                        then_branch,
+                        depth + 1,
+                        loop_depth,
+                        switch_depth,
+                        LoopTail::None,
+                    )?;
+                    let e = match else_branch {
+                        Some(eb) => classify_acyclic_branch(
+                            ast,
+                            eb,
+                            depth + 1,
+                            loop_depth,
+                            switch_depth,
+                            LoopTail::None,
+                        )?,
+                        None => BranchFlow {
+                            falls_through: true,
+                            may_break: false,
+                            may_continue: false,
+                        },
+                    };
+                    (t, e)
+                }
+                LoopTail::AllowDefer => match else_branch {
+                    None => {
+                        let t_tail = if is_expr_free_jump(ast, then_branch) {
+                            LoopTail::None
+                        } else {
+                            LoopTail::AllowDefer
+                        };
+                        let t = classify_acyclic_branch(
+                            ast,
+                            then_branch,
+                            depth + 1,
+                            loop_depth,
+                            switch_depth,
+                            t_tail,
+                        )?;
+                        (
+                            t,
+                            BranchFlow {
+                                falls_through: true,
+                                may_break: false,
+                                may_continue: false,
+                            },
+                        )
+                    }
+                    Some(eb) => {
+                        let t = classify_acyclic_branch(
+                            ast,
+                            then_branch,
+                            depth + 1,
+                            loop_depth,
+                            switch_depth,
+                            LoopTail::AllowDefer,
+                        )?;
+                        let e = classify_acyclic_branch(
+                            ast,
+                            eb,
+                            depth + 1,
+                            loop_depth,
+                            switch_depth,
+                            LoopTail::AllowDefer,
+                        )?;
+                        (t, e)
+                    }
+                },
             };
-            Some(then_falls_through || else_falls_through)
+            Some(BranchFlow {
+                falls_through: t.falls_through || e.falls_through,
+                may_break: t.may_break || e.may_break,
+                may_continue: t.may_continue || e.may_continue,
+            })
+        }
+        Token::WHILE => {
+            let cond = node.get_first_child(ast)?;
+            let body = cond.get_next(ast)?;
+            if cond.is_try(ast) {
+                return None;
+            }
+            let b = classify_acyclic_branch(
+                ast,
+                body,
+                depth + 1,
+                loop_depth + 1,
+                0,
+                LoopTail::AllowDefer,
+            )?;
+            Some(BranchFlow {
+                falls_through: !cond.is_true(ast) || b.may_break,
+                may_break: false,
+                may_continue: false,
+            })
+        }
+        Token::DO => {
+            let body = node.get_first_child(ast)?;
+            let cond = body.get_next(ast)?;
+            if cond.is_try(ast) {
+                return None;
+            }
+            let b =
+                classify_acyclic_branch(ast, body, depth + 1, loop_depth + 1, 0, LoopTail::None)?;
+            if !b.falls_through && !b.may_continue {
+                return None;
+            }
+            Some(BranchFlow {
+                falls_through: !cond.is_true(ast) || b.may_break,
+                may_break: false,
+                may_continue: false,
+            })
+        }
+        Token::FOR => {
+            let init = node.get_first_child(ast)?;
+            let cond = init.get_next(ast)?;
+            let iter = cond.get_next(ast)?;
+            let body = iter.get_next(ast)?;
+            if init.is_try(ast) || cond.is_try(ast) || iter.is_try(ast) {
+                return None;
+            }
+            let b = classify_acyclic_branch(
+                ast,
+                body,
+                depth + 1,
+                loop_depth + 1,
+                0,
+                LoopTail::AllowDefer,
+            )?;
+            if !b.falls_through && !b.may_continue && !iter.is_empty(ast) {
+                return None;
+            }
+            let has_false_exit = !cond.is_empty(ast) && !cond.is_true(ast);
+            Some(BranchFlow {
+                falls_through: has_false_exit || b.may_break,
+                may_break: false,
+                may_continue: false,
+            })
+        }
+        Token::FOR_IN | Token::FOR_OF | Token::FOR_AWAIT_OF => {
+            let item = node.get_first_child(ast)?;
+            let collection = item.get_next(ast)?;
+            let body = collection.get_next(ast)?;
+            if item.is_try(ast) || collection.is_try(ast) {
+                return None;
+            }
+            let _b = classify_acyclic_branch(
+                ast,
+                body,
+                depth + 1,
+                loop_depth + 1,
+                0,
+                LoopTail::AllowDefer,
+            )?;
+            Some(BranchFlow {
+                falls_through: true,
+                may_break: false,
+                may_continue: false,
+            })
         }
         _ => None,
     }
 }
 
-fn classify_acyclic_stmt_list(ast: &Ast, block: NodeId, depth: usize) -> Option<bool> {
+fn classify_acyclic_stmt_list(
+    ast: &Ast,
+    block: NodeId,
+    depth: usize,
+    loop_depth: usize,
+    switch_depth: usize,
+    loop_tail: LoopTail,
+) -> Option<BranchFlow> {
     let mut falls_through = true;
+    let mut may_break = false;
+    let mut may_continue = false;
     let mut child = block.get_first_child(ast);
     while let Some(stmt) = child {
+        let next = stmt.get_next(ast);
         if stmt.is_function(ast) {
-            child = stmt.get_next(ast);
+            child = next;
             continue;
         }
         if !falls_through {
             return None;
         }
-        falls_through = classify_acyclic_branch(ast, stmt, depth)?;
-        child = stmt.get_next(ast);
+        let stmt_tail = if loop_tail != LoopTail::None {
+            let mut scan = next;
+            let mut has_later = false;
+            while let Some(s) = scan {
+                if !s.is_function(ast) {
+                    has_later = true;
+                    break;
+                }
+                scan = s.get_next(ast);
+            }
+            if !has_later {
+                loop_tail
+            } else {
+                LoopTail::None
+            }
+        } else {
+            LoopTail::None
+        };
+        let bf = classify_acyclic_branch(ast, stmt, depth, loop_depth, switch_depth, stmt_tail)?;
+        falls_through = bf.falls_through;
+        may_break |= bf.may_break;
+        may_continue |= bf.may_continue;
+        child = next;
     }
-    Some(falls_through)
+    Some(BranchFlow {
+        falls_through,
+        may_break,
+        may_continue,
+    })
 }
 
 /// Rust-only: tests set the mode of `declare_module_imports` and count its skips.
@@ -381,6 +779,138 @@ fn module_import_cache_mode() -> SkipMode {
 
 fn module_export_cache_mode() -> SkipMode {
     *MODULE_EXPORT_CACHE
+}
+
+/// Rust-only (performance divergence): reusable scratch state shared across all structured
+/// functions in `TypeInferencePass::infer_all_scopes`, avoiding per-function `ModuleImportResolver`,
+/// `bottom_scope`, `Vec`, and `LookupMap`/`LookupSet` allocations.
+pub(crate) struct AcyclicInferenceScratch {
+    bottom_scope: FS,
+    module_import_resolver: ModuleImportResolver,
+    coding_convention: Arc<dyn CodingConvention + Send + Sync>,
+    unknown_type: TypeId,
+    checked_unknown_type: TypeId,
+    number_type: TypeId,
+    string_type: TypeId,
+    boolean_type: TypeId,
+    number_addition_supertype: TypeId,
+    opt_chain_array_deque: VecDeque<OptChainInfo>,
+    inferred_unbound_vars: LookupSet<TypedScope>,
+    ensured_interface_props: EnsuredInterfacePropsCache,
+    loop_cache: LoopFlowCache,
+    exits: Vec<FS>,
+    breaks: Vec<FS>,
+    continues: Vec<FS>,
+}
+
+impl AcyclicInferenceScratch {
+    pub(crate) fn new(compiler: &mut AbstractCompiler, inference_root: NodeId) -> Self {
+        let module_import_resolver = ModuleImportResolver::new(compiler.get_module_map().cloned());
+        let coding_convention: Arc<dyn CodingConvention + Send + Sync> = compiler
+            .get_options()
+            .get_coding_convention()
+            .clone()
+            .unwrap_or_else(|| Arc::new(ClosureCodingConvention::new()));
+        let (
+            unknown_type,
+            checked_unknown_type,
+            number_type,
+            string_type,
+            boolean_type,
+            number_addition_supertype,
+        ) = {
+            let (reg, _) = compiler.get_type_registry_and_ast();
+            (
+                reg.get_native_object_type(JSTypeNative::UNKNOWN_TYPE),
+                reg.get_native_type(JSTypeNative::CHECKED_UNKNOWN_TYPE),
+                reg.get_native_type(JSTypeNative::NUMBER_TYPE),
+                reg.get_native_type(JSTypeNative::STRING_TYPE),
+                reg.get_native_type(JSTypeNative::BOOLEAN_TYPE),
+                reg.get_native_type(JSTypeNative::NUMBER_ADDITION_SUPERTYPE),
+            )
+        };
+        let bottom = TypedScope::create_lattice_bottom(compiler, inference_root);
+        let bottom_scope = LinkedFlowScope::create_entry_lattice(bottom);
+        Self {
+            bottom_scope,
+            module_import_resolver,
+            coding_convention,
+            unknown_type,
+            checked_unknown_type,
+            number_type,
+            string_type,
+            boolean_type,
+            number_addition_supertype,
+            opt_chain_array_deque: VecDeque::new(),
+            inferred_unbound_vars: LookupSet::default(),
+            ensured_interface_props: LookupMap::default(),
+            loop_cache: LoopFlowCache::default(),
+            exits: Vec::new(),
+            breaks: Vec::new(),
+            continues: Vec::new(),
+        }
+    }
+}
+
+#[derive(Default)]
+struct LoopFlowCache {
+    /// Last output / branch-edge flow per `(NodeId, tag)`:
+    /// `0` = node `out`, `1` = `ON_TRUE` edge, `2` = `ON_FALSE` edge.
+    edges: LookupMap<(NodeId, u8), FS>,
+    /// Last normal exits of a nested loop (reused when re-entered with unchanged entry).
+    loop_exits: LookupMap<NodeId, Vec<FS>>,
+}
+
+impl LoopFlowCache {
+    #[inline]
+    fn clear(&mut self) {
+        self.edges.clear();
+        self.loop_exits.clear();
+    }
+
+    #[inline]
+    fn has(&self, node: NodeId, tag: u8) -> bool {
+        self.edges.contains_key(&(node, tag))
+    }
+
+    #[inline]
+    fn set(&mut self, node: NodeId, tag: u8, flow: &FS) {
+        self.edges.insert((node, tag), flow.clone());
+    }
+
+    #[inline]
+    fn get_or_bottom(&self, bottom: &FS, node: NodeId, tag: u8) -> FS {
+        self.edges
+            .get(&(node, tag))
+            .cloned()
+            .unwrap_or_else(|| bottom.clone())
+    }
+
+    #[inline]
+    fn update(
+        &mut self,
+        compiler: &mut AbstractCompiler,
+        bottom: &FS,
+        node: NodeId,
+        tag: u8,
+        new_flow: &FS,
+    ) -> bool {
+        match self.edges.get_mut(&(node, tag)) {
+            Some(prev) => {
+                let changed =
+                    !same_scope(prev, new_flow) && !prev.equals_linked(compiler, new_flow);
+                *prev = new_flow.clone();
+                changed
+            }
+            None => {
+                // `bottom` is the unique lattice-bottom scope in `InferenceTransfer`; a non-bottom
+                // `LinkedFlowScope` never equals it under `equals_linked`.
+                let changed = !same_scope(bottom, new_flow);
+                self.edges.insert((node, tag), new_flow.clone());
+                changed
+            }
+        }
+    }
 }
 
 pub struct TypeInference<'a> {
@@ -439,9 +969,15 @@ struct InferenceTransfer<'a> {
     /// interf_keys)` pairs already verified by `add_missing_interface_properties` so subclasses
     /// and `DeclaredGlobalExternsOnWindow` assignments skip re-checking inherited interfaces.
     ensured_interface_props: EnsuredInterfacePropsCache,
+    loop_cache: LoopFlowCache,
+    coding_convention: Arc<dyn CodingConvention + Send + Sync>,
 
     // For convenience
     unknown_type: TypeId,
+    checked_unknown_type: TypeId,
+    number_type: TypeId,
+    string_type: TypeId,
+    boolean_type: TypeId,
     number_addition_supertype: TypeId,
 }
 
@@ -470,6 +1006,7 @@ struct CachedExternRoot {
 }
 
 static PROTOTYPE_JS_STRING: LazyLock<JsString> = LazyLock::new(|| JsString::from("prototype"));
+static THIS_JS_STRING: LazyLock<JsString> = LazyLock::new(|| JsString::from("this"));
 
 const PROTO_DOT_UNITS: &[u16] = &[
     b'.' as u16,
@@ -539,6 +1076,43 @@ impl<'a> TypeInference<'a> {
         }
     }
 
+    /// Rust-only (performance divergence): CFG `TypeInference` constructor reusing
+    /// `AcyclicInferenceScratch` (`ModuleImportResolver`, `bottom_scope`, `coding_convention`,
+    /// native `TypeId`s, and scratch collections) for non-global fallback scopes.
+    pub(crate) fn new_with_scratch(
+        compiler: &mut AbstractCompiler,
+        cfg: ControlFlowGraph<NodeId>,
+        reverse_interpreter: Arc<dyn ReverseAbstractInterpreter>,
+        syntactic_scope: TypedScope,
+        scope_creator: &'a mut TypedScopeCreator,
+        assertion_function_lookup: &'a AssertionFunctionLookup,
+        scratch: &mut AcyclicInferenceScratch,
+    ) -> Self {
+        let entry_value = *cfg.get_entry().get_value(&cfg);
+        check_argument!(
+            Some(syntactic_scope.get_root_node(compiler)) == entry_value,
+            "Expected syntactic scope to be rooted at CFG root node of %s, but instead got syntactic scope root node of %s",
+            cfg.format_node_value(compiler, entry_value.as_ref()),
+            syntactic_scope.get_root_node(compiler).to_string(compiler)
+        );
+        Self {
+            state: DataFlowAnalysisState::new(cfg, true, true),
+            linear_scripts: None,
+            externs: None,
+            transfer: InferenceTransfer::from_scratch(
+                reverse_interpreter,
+                syntactic_scope,
+                scope_creator,
+                assertion_function_lookup,
+                scratch,
+            ),
+        }
+    }
+
+    pub(crate) fn return_to_scratch(self, scratch: &mut AcyclicInferenceScratch) {
+        self.transfer.return_to_scratch(scratch);
+    }
+
     pub fn get_big_int_presence(compiler: &mut AbstractCompiler, type_: TypeId) -> BigIntPresence {
         InferenceTransfer::get_big_int_presence(compiler, type_)
     }
@@ -588,15 +1162,18 @@ impl<'a> TypeInference<'a> {
             }
             return Some(AcyclicFunctionBody::ArrowExpr(body));
         }
-        if body.is_synthetic_block(ast) || classify_acyclic_stmt_list(ast, body, 0).is_none() {
+        if body.is_synthetic_block(ast)
+            || classify_acyclic_stmt_list(ast, body, 0, 0, 0, LoopTail::None).is_none()
+        {
             return None;
         }
         Some(AcyclicFunctionBody::Block(body))
     }
 
-    /// Rust-only (performance divergence): direct structured type inference for acyclic functions,
-    /// eliminating `ControlFlowGraph`, `DataFlowAnalysisState`, `UniqueQueue`, and fixpoint
-    /// lattice equality checks while keeping `Arc<LinkedFlowScope>` uniquely owned for COW updates.
+    /// Rust-only (performance divergence): direct structured type inference for acyclic and
+    /// structured-loop functions, eliminating `ControlFlowGraph`, `DataFlowAnalysisState`,
+    /// `UniqueQueue`, and per-statement fixpoint lattice equality checks while keeping
+    /// `Arc<LinkedFlowScope>` uniquely owned for COW updates.
     pub(crate) fn infer_acyclic_function(
         compiler: &mut AbstractCompiler,
         reverse_interpreter: Arc<dyn ReverseAbstractInterpreter>,
@@ -604,6 +1181,7 @@ impl<'a> TypeInference<'a> {
         scope_creator: &'a mut TypedScopeCreator,
         assertion_function_lookup: &'a AssertionFunctionLookup,
         body: AcyclicFunctionBody,
+        scratch: &mut AcyclicInferenceScratch,
     ) {
         let function = scope.get_root_node(compiler);
         if let AcyclicFunctionBody::Block(block) = body
@@ -625,12 +1203,12 @@ impl<'a> TypeInference<'a> {
                 return;
             }
         }
-        let mut transfer = InferenceTransfer::new(
-            compiler,
+        let mut transfer = InferenceTransfer::from_scratch(
             reverse_interpreter,
             scope,
             scope_creator,
             assertion_function_lookup,
+            scratch,
         );
         let entry = transfer.create_entry_lattice(compiler);
         let function_output = transfer.flow_through(compiler, function, entry);
@@ -639,10 +1217,20 @@ impl<'a> TypeInference<'a> {
                 let _ = transfer.flow_through(compiler, expr, function_output);
             }
             AcyclicFunctionBody::Block(block) => {
-                let mut exits = Vec::new();
-                transfer.exec_acyclic_block(compiler, block, function_output, &mut exits);
+                scratch.exits.clear();
+                scratch.breaks.clear();
+                scratch.continues.clear();
+                transfer.exec_acyclic_block(
+                    compiler,
+                    block,
+                    function_output,
+                    &mut scratch.exits,
+                    &mut scratch.breaks,
+                    &mut scratch.continues,
+                );
             }
         }
+        transfer.return_to_scratch(scratch);
     }
 
     pub(crate) fn infer_linear_function(
@@ -721,44 +1309,49 @@ impl<'a> TypeInference<'a> {
         }
     }
 
-    /// Rust-only (performance divergence): directly sets parameter AST `JSType`s on an unchanged
-    /// bundled extern plain function stub whose local `TypedScope` was omitted.
-    pub(crate) fn infer_extern_stub_parameter_nodes_only(
+    /// Rust-only (performance divergence): directly sets parameter AST `JSType`s on a batch of
+    /// unchanged bundled extern plain function stubs whose local `TypedScope` was omitted.
+    pub(crate) fn infer_extern_stub_parameter_nodes_batch(
         compiler: &mut AbstractCompiler,
-        function: NodeId,
+        functions: &[NodeId],
     ) {
-        let params = function.get_second_child(compiler).unwrap();
-        let mut node = params.get_first_child(compiler);
-        if node.is_none() {
+        if functions.is_empty() {
             return;
         }
-        let function_type = function.get_jstype(compiler);
-        let (signature, unknown) = {
-            let registry = compiler.get_type_registry();
-            (
-                closure_jstype::js_type::to_maybe_function_type(registry, function_type),
-                registry.get_native_object_type(JSTypeNative::UNKNOWN_TYPE),
-            )
-        };
-        if let Some(signature) = signature {
-            let mut param_idx = 0usize;
-            while let Some(param) = node {
-                let inferred = signature
-                    .get_parameters_ref(compiler.get_type_registry())
-                    .get(param_idx)
-                    .map(closure_jstype::function_type::Parameter::get_jstype)
-                    .or_else(|| param.get_jstype(compiler))
-                    .unwrap_or(unknown);
-                param.set_jstype(compiler, Some(inferred));
-                param_idx += 1;
-                node = param.get_next(compiler);
+        let (registry, ast) = compiler.get_type_registry_and_ast();
+        let unknown = registry.get_native_object_type(JSTypeNative::UNKNOWN_TYPE);
+        for &function in functions {
+            let params = function.get_second_child(ast).unwrap();
+            let mut node = params.get_first_child(ast);
+            if node.is_none() {
+                continue;
             }
-        } else {
-            while let Some(param) = node {
-                if param.get_jstype(compiler).is_none() {
-                    param.set_jstype(compiler, Some(unknown));
+            let function_type = function.get_jstype(ast);
+            if let Some(signature) =
+                closure_jstype::js_type::to_maybe_function_type(registry, function_type)
+            {
+                let sig_params = signature.get_parameters_ref(registry);
+                let mut param_idx = 0usize;
+                while let Some(param) = node {
+                    let existing = param.get_jstype(ast);
+                    let inferred = sig_params
+                        .get(param_idx)
+                        .map(closure_jstype::function_type::Parameter::get_jstype)
+                        .or(existing)
+                        .unwrap_or(unknown);
+                    if existing != Some(inferred) {
+                        param.set_jstype(ast, Some(inferred));
+                    }
+                    param_idx += 1;
+                    node = param.get_next(ast);
                 }
-                node = param.get_next(compiler);
+            } else {
+                while let Some(param) = node {
+                    if param.get_jstype(ast).is_none() {
+                        param.set_jstype(ast, Some(unknown));
+                    }
+                    node = param.get_next(ast);
+                }
             }
         }
     }
@@ -772,21 +1365,104 @@ impl<'a> InferenceTransfer<'a> {
         scope_creator: &'a mut TypedScopeCreator,
         assertion_function_lookup: &'a AssertionFunctionLookup,
     ) -> Self {
+        Self::new_with_bottom(
+            compiler,
+            reverse_interpreter,
+            syntactic_scope,
+            scope_creator,
+            assertion_function_lookup,
+            None,
+        )
+    }
+
+    fn from_scratch(
+        reverse_interpreter: Arc<dyn ReverseAbstractInterpreter>,
+        syntactic_scope: TypedScope,
+        scope_creator: &'a mut TypedScopeCreator,
+        assertion_function_lookup: &'a AssertionFunctionLookup,
+        scratch: &mut AcyclicInferenceScratch,
+    ) -> Self {
+        let module_import_resolver = std::mem::replace(
+            &mut scratch.module_import_resolver,
+            ModuleImportResolver::new(None),
+        );
+        let opt_chain_array_deque = std::mem::take(&mut scratch.opt_chain_array_deque);
+        let mut inferred_unbound_vars = std::mem::take(&mut scratch.inferred_unbound_vars);
+        inferred_unbound_vars.clear();
+        let ensured_interface_props = std::mem::take(&mut scratch.ensured_interface_props);
+        let loop_cache = std::mem::take(&mut scratch.loop_cache);
+        Self {
+            reverse_interpreter,
+            bottom_scope: scratch.bottom_scope.clone(),
+            container_scope: syntactic_scope,
+            scope_creator,
+            assertion_function_lookup,
+            module_import_resolver,
+            opt_chain_array_deque,
+            inferred_unbound_vars,
+            container_scope_is_global: false,
+            last_scope_root: None,
+            last_module_root: None,
+            last_inferred_unbound_scope: None,
+            module_imports: LookupMap::default(),
+            module_exports: LookupMap::default(),
+            global_var_count: 0,
+            proto_qvar_roots: LookupSet::default(),
+            ensured_interface_props,
+            loop_cache,
+            coding_convention: Arc::clone(&scratch.coding_convention),
+            unknown_type: scratch.unknown_type,
+            checked_unknown_type: scratch.checked_unknown_type,
+            number_type: scratch.number_type,
+            string_type: scratch.string_type,
+            boolean_type: scratch.boolean_type,
+            number_addition_supertype: scratch.number_addition_supertype,
+        }
+    }
+
+    fn return_to_scratch(self, scratch: &mut AcyclicInferenceScratch) {
+        scratch.module_import_resolver = self.module_import_resolver;
+        scratch.opt_chain_array_deque = self.opt_chain_array_deque;
+        scratch.opt_chain_array_deque.clear();
+        scratch.inferred_unbound_vars = self.inferred_unbound_vars;
+        scratch.ensured_interface_props = self.ensured_interface_props;
+        scratch.loop_cache = self.loop_cache;
+    }
+
+    fn new_with_bottom(
+        compiler: &mut AbstractCompiler,
+        reverse_interpreter: Arc<dyn ReverseAbstractInterpreter>,
+        syntactic_scope: TypedScope,
+        scope_creator: &'a mut TypedScopeCreator,
+        assertion_function_lookup: &'a AssertionFunctionLookup,
+        shared_bottom: Option<FS>,
+    ) -> Self {
         let module_import_resolver = ModuleImportResolver::new(compiler.get_module_map().cloned());
+        let coding_convention: Arc<dyn CodingConvention + Send + Sync> = compiler
+            .get_options()
+            .get_coding_convention()
+            .clone()
+            .unwrap_or_else(|| Arc::new(ClosureCodingConvention::new()));
         let (reg, _) = compiler.get_type_registry_and_ast();
         let unknown_type = reg.get_native_object_type(JSTypeNative::UNKNOWN_TYPE);
+        let checked_unknown_type = reg.get_native_type(JSTypeNative::CHECKED_UNKNOWN_TYPE);
+        let number_type = reg.get_native_type(JSTypeNative::NUMBER_TYPE);
+        let string_type = reg.get_native_type(JSTypeNative::STRING_TYPE);
+        let boolean_type = reg.get_native_type(JSTypeNative::BOOLEAN_TYPE);
         let number_addition_supertype =
             reg.get_native_type(JSTypeNative::NUMBER_ADDITION_SUPERTYPE);
 
-        let root = syntactic_scope.get_root_node(compiler);
         let container_scope_is_global = syntactic_scope.is_global(compiler);
         let (global_var_count, proto_qvar_roots) = if container_scope_is_global {
             collect_proto_qvar_roots(compiler, syntactic_scope)
         } else {
             (0, LookupSet::default())
         };
-        let bottom = TypedScope::create_lattice_bottom(compiler, root);
-        let bottom_scope: FS = LinkedFlowScope::create_entry_lattice(bottom);
+        let bottom_scope: FS = shared_bottom.unwrap_or_else(|| {
+            let root = syntactic_scope.get_root_node(compiler);
+            let bottom = TypedScope::create_lattice_bottom(compiler, root);
+            LinkedFlowScope::create_entry_lattice(bottom)
+        });
         Self {
             reverse_interpreter,
             bottom_scope,
@@ -805,7 +1481,13 @@ impl<'a> InferenceTransfer<'a> {
             global_var_count,
             proto_qvar_roots,
             ensured_interface_props: LookupMap::default(),
+            loop_cache: LoopFlowCache::default(),
+            coding_convention,
             unknown_type,
+            checked_unknown_type,
+            number_type,
+            string_type,
+            boolean_type,
             number_addition_supertype,
         }
     }
@@ -819,11 +1501,102 @@ impl<'a> InferenceTransfer<'a> {
         self.infer_parameters(compiler, entry_scope)
     }
 
-    /// Rust-only (performance divergence): executes an acyclic block in exact CFG topological
-    /// order. Straight-line statements flow directly with zero allocation; `if`/`else` and nested
-    /// blocks collect fall-through exits in exact postorder so multi-branch merges join in the
-    /// same order as `ControlFlowAnalysis` + `DataFlowAnalysis`. Dynamically-bottom flows still
-    /// enter nested `BLOCK`/`IF` statements so `IF` conditions run `branch_flow` identically to
+    #[inline]
+    fn join_flow_vec(&self, compiler: &mut AbstractCompiler, flows: &mut Vec<FS>) -> FS {
+        match flows.len() {
+            0 => self.bottom_scope.clone(),
+            1 => flows.pop().unwrap(),
+            _ => {
+                let mut joiner = FlowScopeJoinOp::new();
+                for f in flows.drain(..) {
+                    joiner.join_linked(compiler, f);
+                }
+                joiner
+                    .finish_linked()
+                    .unwrap_or_else(|| self.bottom_scope.clone())
+            }
+        }
+    }
+
+    #[inline]
+    fn join_two_flows(&self, compiler: &mut AbstractCompiler, a: &FS, b: FS) -> FS {
+        if same_scope(a, &self.bottom_scope) {
+            return b;
+        }
+        if same_scope(&b, &self.bottom_scope) || same_scope(a, &b) {
+            return a.clone();
+        }
+        let mut joiner = FlowScopeJoinOp::new();
+        joiner.join_linked(compiler, a.clone());
+        joiner.join_linked(compiler, b);
+        joiner
+            .finish_linked()
+            .unwrap_or_else(|| self.bottom_scope.clone())
+    }
+
+    fn eval_condition_flows(
+        &mut self,
+        compiler: &mut AbstractCompiler,
+        condition: NodeId,
+        base_flow: FS,
+        need_false: bool,
+    ) -> (FS, Option<FS>) {
+        if condition.is_and(compiler) || condition.is_or(compiler) {
+            let mut outcomes = if condition.is_and(compiler) {
+                self.traverse_and(compiler, condition, base_flow)
+            } else {
+                self.traverse_or(compiler, condition, base_flow)
+            };
+            let cond_tok = condition.get_token(compiler);
+            let true_raw = outcomes.get_outcome_flow_scope(self, compiler, cond_tok, true);
+            let true_flow = self.get_preciser_scope(compiler, condition, true_raw, Outcome::TRUE);
+            let false_flow = if need_false {
+                let false_raw = outcomes.get_outcome_flow_scope(self, compiler, cond_tok, false);
+                Some(self.get_preciser_scope(compiler, condition, false_raw, Outcome::FALSE))
+            } else {
+                None
+            };
+            (true_flow, false_flow)
+        } else {
+            let cond_flow = self.traverse(compiler, condition, base_flow);
+            if need_false {
+                let true_flow =
+                    self.get_preciser_scope(compiler, condition, cond_flow.clone(), Outcome::TRUE);
+                let false_flow =
+                    self.get_preciser_scope(compiler, condition, cond_flow, Outcome::FALSE);
+                (true_flow, Some(false_flow))
+            } else {
+                let true_flow =
+                    self.get_preciser_scope(compiler, condition, cond_flow, Outcome::TRUE);
+                (true_flow, None)
+            }
+        }
+    }
+
+    #[inline]
+    fn flow_through_in_block(
+        &mut self,
+        compiler: &mut AbstractCompiler,
+        stmt: NodeId,
+        input: FS,
+        fast_block_scope: Option<TypedScope>,
+    ) -> FS {
+        if let Some(block_scope) = fast_block_scope {
+            let output = if input.get_declaration_scope_linked() == block_scope {
+                input
+            } else {
+                input.with_syntactic_scope_owned(compiler, block_scope)
+            };
+            return self.traverse(compiler, stmt, output);
+        }
+        self.flow_through(compiler, stmt, input)
+    }
+
+    /// Rust-only (performance divergence): executes a structured block (straight-line statements,
+    /// `if`/`else`, nested blocks, and structured loops with unlabeled `break`/`continue`) in
+    /// exact CFG topological/fixed-point order. Straight-line statements flow directly with zero
+    /// allocation and COW `Arc<LinkedFlowScope>` updates. Dynamically-bottom flows still enter
+    /// nested `BLOCK`/`IF`/loop statements so branch conditions run `branch_flow` identically to
     /// `DataFlowAnalysis::flow`.
     fn exec_acyclic_block(
         &mut self,
@@ -831,11 +1604,24 @@ impl<'a> InferenceTransfer<'a> {
         block: NodeId,
         flow: FS,
         exits: &mut Vec<FS>,
+        breaks: &mut Vec<FS>,
+        continues: &mut Vec<FS>,
     ) {
+        let mut fast_block_scope: Option<TypedScope> = None;
         let mut cur = if same_scope(&flow, &self.bottom_scope) {
             flow
         } else {
-            self.flow_through(compiler, block, flow)
+            let out = self.flow_through(compiler, block, flow);
+            if let Some((r, s)) = self.last_scope_root
+                && r == block
+                && self
+                    .last_module_root
+                    .as_ref()
+                    .is_some_and(|(mr, m)| *mr == block && m.is_none())
+            {
+                fast_block_scope = Some(s);
+            }
+            out
         };
         let mut local_exits: Vec<FS> = Vec::new();
         let mut child = block.get_first_child(compiler);
@@ -854,16 +1640,42 @@ impl<'a> InferenceTransfer<'a> {
                 | Token::EMPTY
                 | Token::DEBUGGER => {
                     if !same_scope(&cur, &self.bottom_scope) {
-                        cur = self.flow_through(compiler, stmt, cur);
+                        cur = self.flow_through_in_block(compiler, stmt, cur, fast_block_scope);
                     }
                 }
                 Token::RETURN | Token::THROW => {
                     if !same_scope(&cur, &self.bottom_scope) {
-                        let _ = self.flow_through(compiler, stmt, cur);
+                        let _ = self.flow_through_in_block(compiler, stmt, cur, fast_block_scope);
                     }
                     return;
                 }
-                Token::BLOCK | Token::IF => {
+                Token::BREAK => {
+                    if !same_scope(&cur, &self.bottom_scope) {
+                        let out = self.flow_through_in_block(compiler, stmt, cur, fast_block_scope);
+                        if !same_scope(&out, &self.bottom_scope) {
+                            breaks.push(out);
+                        }
+                    }
+                    return;
+                }
+                Token::CONTINUE => {
+                    if !same_scope(&cur, &self.bottom_scope) {
+                        let out = self.flow_through_in_block(compiler, stmt, cur, fast_block_scope);
+                        if !same_scope(&out, &self.bottom_scope) {
+                            continues.push(out);
+                        }
+                    }
+                    return;
+                }
+                Token::BLOCK
+                | Token::IF
+                | Token::SWITCH
+                | Token::WHILE
+                | Token::DO
+                | Token::FOR
+                | Token::FOR_IN
+                | Token::FOR_OF
+                | Token::FOR_AWAIT_OF => {
                     let mut has_next_stmt = false;
                     let mut scan = next;
                     while let Some(s) = scan {
@@ -875,26 +1687,21 @@ impl<'a> InferenceTransfer<'a> {
                     }
                     if has_next_stmt {
                         local_exits.clear();
-                        self.exec_acyclic_stmt(compiler, stmt, cur, &mut local_exits);
-                        cur = match local_exits.len() {
-                            0 => self.bottom_scope.clone(),
-                            1 => local_exits.pop().unwrap(),
-                            _ => {
-                                let mut joiner = FlowScopeJoinOp::new();
-                                for f in local_exits.drain(..) {
-                                    joiner.join_linked(compiler, f);
-                                }
-                                joiner
-                                    .finish_linked()
-                                    .unwrap_or_else(|| self.bottom_scope.clone())
-                            }
-                        };
+                        self.exec_acyclic_stmt(
+                            compiler,
+                            stmt,
+                            cur,
+                            &mut local_exits,
+                            breaks,
+                            continues,
+                        );
+                        cur = self.join_flow_vec(compiler, &mut local_exits);
                     } else {
-                        self.exec_acyclic_stmt(compiler, stmt, cur, exits);
+                        self.exec_acyclic_stmt(compiler, stmt, cur, exits, breaks, continues);
                         return;
                     }
                 }
-                _ => unreachable!("non-acyclic statement token {token:?}"),
+                _ => unreachable!("non-structured statement token {token:?}"),
             }
             child = next;
         }
@@ -909,6 +1716,8 @@ impl<'a> InferenceTransfer<'a> {
         stmt: NodeId,
         flow: FS,
         exits: &mut Vec<FS>,
+        breaks: &mut Vec<FS>,
+        continues: &mut Vec<FS>,
     ) {
         match stmt.get_token(compiler) {
             Token::EXPR_RESULT
@@ -929,8 +1738,24 @@ impl<'a> InferenceTransfer<'a> {
                     let _ = self.flow_through(compiler, stmt, flow);
                 }
             }
+            Token::BREAK => {
+                if !same_scope(&flow, &self.bottom_scope) {
+                    let out = self.flow_through(compiler, stmt, flow);
+                    if !same_scope(&out, &self.bottom_scope) {
+                        breaks.push(out);
+                    }
+                }
+            }
+            Token::CONTINUE => {
+                if !same_scope(&flow, &self.bottom_scope) {
+                    let out = self.flow_through(compiler, stmt, flow);
+                    if !same_scope(&out, &self.bottom_scope) {
+                        continues.push(out);
+                    }
+                }
+            }
             Token::BLOCK => {
-                self.exec_acyclic_block(compiler, stmt, flow, exits);
+                self.exec_acyclic_block(compiler, stmt, flow, exits, breaks, continues);
             }
             Token::IF => {
                 let base_flow = if same_scope(&flow, &self.bottom_scope) {
@@ -941,44 +1766,1417 @@ impl<'a> InferenceTransfer<'a> {
                 let condition = stmt.get_first_child(compiler).unwrap();
                 let then_branch = condition.get_next(compiler).unwrap();
                 let else_branch = then_branch.get_next(compiler);
-                let (true_flow, false_flow) = if condition.is_and(compiler)
-                    || condition.is_or(compiler)
-                {
-                    let mut outcomes = if condition.is_and(compiler) {
-                        self.traverse_and(compiler, condition, base_flow)
-                    } else {
-                        self.traverse_or(compiler, condition, base_flow)
-                    };
-                    let cond_tok = condition.get_token(compiler);
-                    let true_raw = outcomes.get_outcome_flow_scope(self, compiler, cond_tok, true);
-                    let true_flow =
-                        self.get_preciser_scope(compiler, condition, true_raw, Outcome::TRUE);
-                    let false_raw =
-                        outcomes.get_outcome_flow_scope(self, compiler, cond_tok, false);
-                    let false_flow =
-                        self.get_preciser_scope(compiler, condition, false_raw, Outcome::FALSE);
-                    (true_flow, false_flow)
-                } else {
-                    let cond_flow = self.traverse(compiler, condition, base_flow);
-                    let true_flow = self.get_preciser_scope(
-                        compiler,
-                        condition,
-                        cond_flow.clone(),
-                        Outcome::TRUE,
-                    );
-                    let false_flow =
-                        self.get_preciser_scope(compiler, condition, cond_flow, Outcome::FALSE);
-                    (true_flow, false_flow)
-                };
-                self.exec_acyclic_stmt(compiler, then_branch, true_flow, exits);
+                let (true_flow, false_flow) =
+                    self.eval_condition_flows(compiler, condition, base_flow, true);
+                let false_flow = false_flow.unwrap();
+                self.exec_acyclic_stmt(compiler, then_branch, true_flow, exits, breaks, continues);
                 if let Some(else_branch) = else_branch {
-                    self.exec_acyclic_stmt(compiler, else_branch, false_flow, exits);
+                    self.exec_acyclic_stmt(
+                        compiler,
+                        else_branch,
+                        false_flow,
+                        exits,
+                        breaks,
+                        continues,
+                    );
                 } else if !same_scope(&false_flow, &self.bottom_scope) {
                     exits.push(false_flow);
                 }
             }
-            other => unreachable!("non-acyclic statement token {other:?}"),
+            Token::SWITCH => {
+                let sw_out = if same_scope(&flow, &self.bottom_scope) {
+                    flow
+                } else {
+                    self.flow_through(compiler, stmt, flow)
+                };
+                let body = stmt.get_last_child(compiler).unwrap();
+                let body_out = if same_scope(&sw_out, &self.bottom_scope) {
+                    sw_out
+                } else {
+                    self.flow_through(compiler, body, sw_out)
+                };
+                let mut false_flow = body_out;
+                let mut fallthrough = self.bottom_scope.clone();
+                let mut case_exits: Vec<FS> = Vec::new();
+                let mut switch_breaks: Vec<FS> = Vec::new();
+                let mut child = body.get_first_child(compiler);
+                while let Some(c) = child {
+                    let next = c.get_next(compiler);
+                    match c.get_token(compiler) {
+                        Token::CASE => {
+                            let case_out = if same_scope(&false_flow, &self.bottom_scope) {
+                                false_flow
+                            } else {
+                                self.flow_through(compiler, c, false_flow)
+                            };
+                            let case_expr = c.get_first_child(compiler).unwrap();
+                            let case_block = case_expr.get_next(compiler).unwrap();
+                            let cond_flow = self.traverse(compiler, case_expr, case_out);
+                            let true_flow = self.get_preciser_scope(
+                                compiler,
+                                c,
+                                cond_flow.clone(),
+                                Outcome::TRUE,
+                            );
+                            false_flow =
+                                self.get_preciser_scope(compiler, c, cond_flow, Outcome::FALSE);
+                            let body_in = if same_scope(&fallthrough, &self.bottom_scope) {
+                                true_flow
+                            } else if same_scope(&true_flow, &self.bottom_scope) {
+                                fallthrough
+                            } else {
+                                self.join_two_flows(compiler, &fallthrough, true_flow)
+                            };
+                            case_exits.clear();
+                            self.exec_acyclic_stmt(
+                                compiler,
+                                case_block,
+                                body_in,
+                                &mut case_exits,
+                                &mut switch_breaks,
+                                continues,
+                            );
+                            fallthrough = self.join_flow_vec(compiler, &mut case_exits);
+                        }
+                        Token::DEFAULT_CASE => {
+                            let def_out = if same_scope(&false_flow, &self.bottom_scope) {
+                                false_flow
+                            } else {
+                                self.flow_through(compiler, c, false_flow)
+                            };
+                            let def_block = c.get_first_child(compiler).unwrap();
+                            let body_in = if same_scope(&fallthrough, &self.bottom_scope) {
+                                def_out
+                            } else if same_scope(&def_out, &self.bottom_scope) {
+                                fallthrough
+                            } else {
+                                self.join_two_flows(compiler, &fallthrough, def_out)
+                            };
+                            case_exits.clear();
+                            self.exec_acyclic_stmt(
+                                compiler,
+                                def_block,
+                                body_in,
+                                &mut case_exits,
+                                &mut switch_breaks,
+                                continues,
+                            );
+                            fallthrough = self.join_flow_vec(compiler, &mut case_exits);
+                            false_flow = self.bottom_scope.clone();
+                        }
+                        other => unreachable!("unexpected SWITCH_BODY child {other:?}"),
+                    }
+                    child = next;
+                }
+                for f in switch_breaks {
+                    if !same_scope(&f, &self.bottom_scope) {
+                        exits.push(f);
+                    }
+                }
+                if !same_scope(&fallthrough, &self.bottom_scope) {
+                    exits.push(fallthrough);
+                }
+                if !same_scope(&false_flow, &self.bottom_scope) {
+                    exits.push(false_flow);
+                }
+            }
+            Token::WHILE
+            | Token::FOR
+            | Token::FOR_IN
+            | Token::FOR_OF
+            | Token::FOR_AWAIT_OF
+            | Token::DO => {
+                let mut cache = std::mem::take(&mut self.loop_cache);
+                cache.clear();
+                let mut tagged_exits: Vec<(FS, bool)> = Vec::new();
+                let mut tagged_breaks: Vec<(FS, bool)> = Vec::new();
+                let mut tagged_continues: Vec<(FS, bool)> = Vec::new();
+                self.exec_loop_stmt(
+                    compiler,
+                    stmt,
+                    flow,
+                    true,
+                    &mut tagged_exits,
+                    &mut tagged_breaks,
+                    &mut tagged_continues,
+                    &mut cache,
+                    None,
+                );
+                self.loop_cache = cache;
+                for (f, _) in tagged_exits {
+                    if !same_scope(&f, &self.bottom_scope) {
+                        exits.push(f);
+                    }
+                }
+            }
+            other => unreachable!("non-structured statement token {other:?}"),
         }
+    }
+
+    #[inline]
+    fn join_tagged_flow_vec(
+        &self,
+        compiler: &mut AbstractCompiler,
+        flows: &mut Vec<(FS, bool)>,
+    ) -> FS {
+        match flows.len() {
+            0 => self.bottom_scope.clone(),
+            1 => flows.pop().unwrap().0,
+            _ => {
+                let mut joiner = FlowScopeJoinOp::new();
+                for (f, _) in flows.drain(..) {
+                    joiner.join_linked(compiler, f);
+                }
+                joiner
+                    .finish_linked()
+                    .unwrap_or_else(|| self.bottom_scope.clone())
+            }
+        }
+    }
+
+    #[inline]
+    fn join_phase_back_edges(
+        &self,
+        compiler: &mut AbstractCompiler,
+        p1_exits: &[(FS, bool)],
+        p1_conts: &[(FS, bool)],
+        deferred: &[DeferredLoopTail],
+    ) -> FS {
+        let mut total = p1_exits.len() + p1_conts.len();
+        for t in deferred {
+            total += t.exits.len() + t.continues.len();
+        }
+        match total {
+            0 => self.bottom_scope.clone(),
+            1 => p1_exits
+                .iter()
+                .chain(p1_conts)
+                .chain(
+                    deferred
+                        .iter()
+                        .flat_map(|t| t.exits.iter().chain(t.continues.iter())),
+                )
+                .next()
+                .unwrap()
+                .0
+                .clone(),
+            _ => {
+                let mut joiner = FlowScopeJoinOp::new();
+                for (f, _) in p1_exits.iter().chain(p1_conts).chain(
+                    deferred
+                        .iter()
+                        .flat_map(|t| t.exits.iter().chain(t.continues.iter())),
+                ) {
+                    joiner.join_linked(compiler, f.clone());
+                }
+                joiner
+                    .finish_linked()
+                    .unwrap_or_else(|| self.bottom_scope.clone())
+            }
+        }
+    }
+
+    #[inline]
+    fn defer_loop_branch(
+        deferred: &mut Vec<DeferredLoopTail>,
+        insert_pos: &mut usize,
+        branch: NodeId,
+        input: FS,
+        ch: bool,
+    ) {
+        if let Some(tail) = deferred.iter_mut().find(|t| t.branch == branch) {
+            tail.input = input;
+            tail.dirty |= ch;
+        } else {
+            let pos = (*insert_pos).min(deferred.len());
+            deferred.insert(
+                pos,
+                DeferredLoopTail {
+                    branch,
+                    input,
+                    dirty: true,
+                    ran_once: false,
+                    exits: Vec::new(),
+                    breaks: Vec::new(),
+                    continues: Vec::new(),
+                },
+            );
+            *insert_pos = pos + 1;
+        }
+    }
+
+    /// Rust-only (performance divergence): executes a block inside a structured loop while
+    /// tracking per-statement `DATA_FLOW`-equality convergence (`LoopFlowCache`) so iteration 2+
+    /// stops propagating at the exact same statement as `DataFlowAnalysis::flow` (including when
+    /// `UNKNOWN_TYPE` `?` and `CHECKED_UNKNOWN_TYPE` `??` compare equal under `EqMethod::DATA_FLOW`).
+    #[allow(clippy::too_many_arguments)]
+    fn exec_loop_block(
+        &mut self,
+        compiler: &mut AbstractCompiler,
+        block: NodeId,
+        flow: FS,
+        changed_in: bool,
+        exits: &mut Vec<(FS, bool)>,
+        breaks: &mut Vec<(FS, bool)>,
+        continues: &mut Vec<(FS, bool)>,
+        cache: &mut LoopFlowCache,
+        deferred_tail: Option<(&mut Vec<DeferredLoopTail>, &mut usize)>,
+    ) {
+        let mut fast_block_scope: Option<TypedScope> = None;
+        let (mut cur, mut cur_changed) = if !changed_in && cache.has(block, 0) {
+            (cache.get_or_bottom(&self.bottom_scope, block, 0), false)
+        } else {
+            let out = if same_scope(&flow, &self.bottom_scope) {
+                flow
+            } else {
+                let out = self.flow_through(compiler, block, flow);
+                if let Some((r, s)) = self.last_scope_root
+                    && r == block
+                    && self
+                        .last_module_root
+                        .as_ref()
+                        .is_some_and(|(mr, m)| *mr == block && m.is_none())
+                {
+                    fast_block_scope = Some(s);
+                }
+                out
+            };
+            let ch = cache.update(compiler, &self.bottom_scope, block, 0, &out);
+            (out, ch)
+        };
+        let mut local_exits: Vec<(FS, bool)> = Vec::new();
+        let mut child = block.get_first_child(compiler);
+        while let Some(stmt) = child {
+            let next = stmt.get_next(compiler);
+            let token = stmt.get_token(compiler);
+            if token == Token::FUNCTION {
+                child = next;
+                continue;
+            }
+            match token {
+                Token::EXPR_RESULT
+                | Token::VAR
+                | Token::LET
+                | Token::CONST
+                | Token::EMPTY
+                | Token::DEBUGGER => {
+                    if !cur_changed && cache.has(stmt, 0) {
+                        cur = cache.get_or_bottom(&self.bottom_scope, stmt, 0);
+                    } else {
+                        let out = if same_scope(&cur, &self.bottom_scope) {
+                            cur
+                        } else {
+                            self.flow_through_in_block(compiler, stmt, cur, fast_block_scope)
+                        };
+                        cur_changed = cache.update(compiler, &self.bottom_scope, stmt, 0, &out);
+                        cur = out;
+                    }
+                }
+                Token::RETURN | Token::THROW => {
+                    if cur_changed || !cache.has(stmt, 0) {
+                        let out = if same_scope(&cur, &self.bottom_scope) {
+                            cur
+                        } else {
+                            self.flow_through_in_block(compiler, stmt, cur, fast_block_scope)
+                        };
+                        let _ = cache.update(compiler, &self.bottom_scope, stmt, 0, &out);
+                    }
+                    return;
+                }
+                Token::BREAK => {
+                    let (out, ch) = if !cur_changed && cache.has(stmt, 0) {
+                        (cache.get_or_bottom(&self.bottom_scope, stmt, 0), false)
+                    } else {
+                        let out = if same_scope(&cur, &self.bottom_scope) {
+                            cur
+                        } else {
+                            self.flow_through_in_block(compiler, stmt, cur, fast_block_scope)
+                        };
+                        let ch = cache.update(compiler, &self.bottom_scope, stmt, 0, &out);
+                        (out, ch)
+                    };
+                    if !same_scope(&out, &self.bottom_scope) {
+                        breaks.push((out, ch));
+                    }
+                    return;
+                }
+                Token::CONTINUE => {
+                    let (out, ch) = if !cur_changed && cache.has(stmt, 0) {
+                        (cache.get_or_bottom(&self.bottom_scope, stmt, 0), false)
+                    } else {
+                        let out = if same_scope(&cur, &self.bottom_scope) {
+                            cur
+                        } else {
+                            self.flow_through_in_block(compiler, stmt, cur, fast_block_scope)
+                        };
+                        let ch = cache.update(compiler, &self.bottom_scope, stmt, 0, &out);
+                        (out, ch)
+                    };
+                    if !same_scope(&out, &self.bottom_scope) {
+                        continues.push((out, ch));
+                    }
+                    return;
+                }
+                Token::BLOCK
+                | Token::IF
+                | Token::SWITCH
+                | Token::WHILE
+                | Token::DO
+                | Token::FOR
+                | Token::FOR_IN
+                | Token::FOR_OF
+                | Token::FOR_AWAIT_OF => {
+                    let mut has_next_stmt = false;
+                    let mut scan = next;
+                    while let Some(s) = scan {
+                        if !s.is_function(compiler) {
+                            has_next_stmt = true;
+                            break;
+                        }
+                        scan = s.get_next(compiler);
+                    }
+                    if has_next_stmt {
+                        local_exits.clear();
+                        self.exec_loop_stmt(
+                            compiler,
+                            stmt,
+                            cur,
+                            cur_changed,
+                            &mut local_exits,
+                            breaks,
+                            continues,
+                            cache,
+                            None,
+                        );
+                        cur_changed = local_exits.iter().any(|(_, c)| *c);
+                        cur = self.join_tagged_flow_vec(compiler, &mut local_exits);
+                    } else {
+                        self.exec_loop_stmt(
+                            compiler,
+                            stmt,
+                            cur,
+                            cur_changed,
+                            exits,
+                            breaks,
+                            continues,
+                            cache,
+                            deferred_tail,
+                        );
+                        return;
+                    }
+                }
+                _ => unreachable!("non-structured statement token {token:?}"),
+            }
+            child = next;
+        }
+        if !same_scope(&cur, &self.bottom_scope) {
+            exits.push((cur, cur_changed));
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn exec_loop_stmt(
+        &mut self,
+        compiler: &mut AbstractCompiler,
+        stmt: NodeId,
+        flow: FS,
+        changed_in: bool,
+        exits: &mut Vec<(FS, bool)>,
+        breaks: &mut Vec<(FS, bool)>,
+        continues: &mut Vec<(FS, bool)>,
+        cache: &mut LoopFlowCache,
+        deferred_tail: Option<(&mut Vec<DeferredLoopTail>, &mut usize)>,
+    ) {
+        match stmt.get_token(compiler) {
+            Token::EXPR_RESULT
+            | Token::VAR
+            | Token::LET
+            | Token::CONST
+            | Token::EMPTY
+            | Token::DEBUGGER => {
+                let (out, ch) = if !changed_in && cache.has(stmt, 0) {
+                    (cache.get_or_bottom(&self.bottom_scope, stmt, 0), false)
+                } else {
+                    let out = if same_scope(&flow, &self.bottom_scope) {
+                        flow
+                    } else {
+                        self.flow_through(compiler, stmt, flow)
+                    };
+                    let ch = cache.update(compiler, &self.bottom_scope, stmt, 0, &out);
+                    (out, ch)
+                };
+                if !same_scope(&out, &self.bottom_scope) {
+                    exits.push((out, ch));
+                }
+            }
+            Token::RETURN | Token::THROW => {
+                if changed_in || !cache.has(stmt, 0) {
+                    let out = if same_scope(&flow, &self.bottom_scope) {
+                        flow
+                    } else {
+                        self.flow_through(compiler, stmt, flow)
+                    };
+                    let _ = cache.update(compiler, &self.bottom_scope, stmt, 0, &out);
+                }
+            }
+            Token::BREAK => {
+                let (out, ch) = if !changed_in && cache.has(stmt, 0) {
+                    (cache.get_or_bottom(&self.bottom_scope, stmt, 0), false)
+                } else {
+                    let out = if same_scope(&flow, &self.bottom_scope) {
+                        flow
+                    } else {
+                        self.flow_through(compiler, stmt, flow)
+                    };
+                    let ch = cache.update(compiler, &self.bottom_scope, stmt, 0, &out);
+                    (out, ch)
+                };
+                if !same_scope(&out, &self.bottom_scope) {
+                    breaks.push((out, ch));
+                }
+            }
+            Token::CONTINUE => {
+                let (out, ch) = if !changed_in && cache.has(stmt, 0) {
+                    (cache.get_or_bottom(&self.bottom_scope, stmt, 0), false)
+                } else {
+                    let out = if same_scope(&flow, &self.bottom_scope) {
+                        flow
+                    } else {
+                        self.flow_through(compiler, stmt, flow)
+                    };
+                    let ch = cache.update(compiler, &self.bottom_scope, stmt, 0, &out);
+                    (out, ch)
+                };
+                if !same_scope(&out, &self.bottom_scope) {
+                    continues.push((out, ch));
+                }
+            }
+            Token::BLOCK => {
+                self.exec_loop_block(
+                    compiler,
+                    stmt,
+                    flow,
+                    changed_in,
+                    exits,
+                    breaks,
+                    continues,
+                    cache,
+                    deferred_tail,
+                );
+            }
+            Token::IF => {
+                let condition = stmt.get_first_child(compiler).unwrap();
+                let then_branch = condition.get_next(compiler).unwrap();
+                let else_branch = then_branch.get_next(compiler);
+                let (true_flow, false_flow, t_ch, f_ch, branch_changed) = if !changed_in
+                    && cache.has(stmt, 0)
+                {
+                    (
+                        cache.get_or_bottom(&self.bottom_scope, stmt, 1),
+                        cache.get_or_bottom(&self.bottom_scope, stmt, 2),
+                        false,
+                        false,
+                        false,
+                    )
+                } else {
+                    let base_flow = if same_scope(&flow, &self.bottom_scope) {
+                        flow
+                    } else {
+                        self.flow_through(compiler, stmt, flow)
+                    };
+                    let out_ch = cache.update(compiler, &self.bottom_scope, stmt, 0, &base_flow);
+                    let (tf, ff) = self.eval_condition_flows(compiler, condition, base_flow, true);
+                    let ff = ff.unwrap();
+                    let t_ch = cache.update(compiler, &self.bottom_scope, stmt, 1, &tf);
+                    let f_ch = cache.update(compiler, &self.bottom_scope, stmt, 2, &ff);
+                    (tf, ff, t_ch, f_ch, out_ch || t_ch || f_ch)
+                };
+                if let Some((deferred, insert_pos)) = deferred_tail {
+                    match else_branch {
+                        None if !is_expr_free_jump(compiler, then_branch) => {
+                            // Match CFG preorder priority: `ON_FALSE -> loop header` converges
+                            // before executing `then_branch`.
+                            if !same_scope(&true_flow, &self.bottom_scope) {
+                                Self::defer_loop_branch(
+                                    deferred,
+                                    insert_pos,
+                                    then_branch,
+                                    true_flow,
+                                    t_ch,
+                                );
+                            }
+                            if !same_scope(&false_flow, &self.bottom_scope) {
+                                exits.push((false_flow, branch_changed));
+                            }
+                            return;
+                        }
+                        Some(else_branch) => {
+                            let then_reaches_header = may_reach_loop_header(compiler, then_branch);
+                            self.exec_loop_stmt(
+                                compiler,
+                                then_branch,
+                                true_flow,
+                                branch_changed,
+                                exits,
+                                breaks,
+                                continues,
+                                cache,
+                                Some((deferred, insert_pos)),
+                            );
+                            if then_reaches_header {
+                                // Match CFG preorder priority: `then_branch -> loop header`
+                                // converges before executing `else_branch`.
+                                if !same_scope(&false_flow, &self.bottom_scope) {
+                                    Self::defer_loop_branch(
+                                        deferred,
+                                        insert_pos,
+                                        else_branch,
+                                        false_flow,
+                                        f_ch,
+                                    );
+                                }
+                            } else {
+                                self.exec_loop_stmt(
+                                    compiler,
+                                    else_branch,
+                                    false_flow,
+                                    branch_changed,
+                                    exits,
+                                    breaks,
+                                    continues,
+                                    cache,
+                                    Some((deferred, insert_pos)),
+                                );
+                            }
+                            return;
+                        }
+                        None => {}
+                    }
+                }
+                self.exec_loop_stmt(
+                    compiler,
+                    then_branch,
+                    true_flow,
+                    branch_changed,
+                    exits,
+                    breaks,
+                    continues,
+                    cache,
+                    None,
+                );
+                if let Some(else_branch) = else_branch {
+                    self.exec_loop_stmt(
+                        compiler,
+                        else_branch,
+                        false_flow,
+                        branch_changed,
+                        exits,
+                        breaks,
+                        continues,
+                        cache,
+                        None,
+                    );
+                } else if !same_scope(&false_flow, &self.bottom_scope) {
+                    exits.push((false_flow, branch_changed));
+                }
+            }
+            Token::SWITCH => {
+                let (sw_out, sw_ch) = if !changed_in && cache.has(stmt, 0) {
+                    (cache.get_or_bottom(&self.bottom_scope, stmt, 0), false)
+                } else {
+                    let out = if same_scope(&flow, &self.bottom_scope) {
+                        flow
+                    } else {
+                        self.flow_through(compiler, stmt, flow)
+                    };
+                    let ch = cache.update(compiler, &self.bottom_scope, stmt, 0, &out);
+                    (out, ch)
+                };
+                let body = stmt.get_last_child(compiler).unwrap();
+                let (body_out, body_ch) = if !sw_ch && cache.has(body, 0) {
+                    (cache.get_or_bottom(&self.bottom_scope, body, 0), false)
+                } else {
+                    let out = if same_scope(&sw_out, &self.bottom_scope) {
+                        sw_out
+                    } else {
+                        self.flow_through(compiler, body, sw_out)
+                    };
+                    let ch = cache.update(compiler, &self.bottom_scope, body, 0, &out);
+                    (out, ch)
+                };
+                let mut false_flow = body_out;
+                let mut false_ch = body_ch;
+                let mut fallthrough = self.bottom_scope.clone();
+                let mut fall_ch = false;
+                let mut case_exits: Vec<(FS, bool)> = Vec::new();
+                let mut switch_breaks: Vec<(FS, bool)> = Vec::new();
+                let mut child = body.get_first_child(compiler);
+                while let Some(c) = child {
+                    let next = c.get_next(compiler);
+                    match c.get_token(compiler) {
+                        Token::CASE => {
+                            let case_expr = c.get_first_child(compiler).unwrap();
+                            let case_block = case_expr.get_next(compiler).unwrap();
+                            let (true_flow, next_false, b_ch) = if !false_ch && cache.has(c, 0) {
+                                (
+                                    cache.get_or_bottom(&self.bottom_scope, c, 1),
+                                    cache.get_or_bottom(&self.bottom_scope, c, 2),
+                                    false,
+                                )
+                            } else {
+                                let case_out = if same_scope(&false_flow, &self.bottom_scope) {
+                                    false_flow
+                                } else {
+                                    self.flow_through(compiler, c, false_flow)
+                                };
+                                let out_ch =
+                                    cache.update(compiler, &self.bottom_scope, c, 0, &case_out);
+                                let cond_flow = self.traverse(compiler, case_expr, case_out);
+                                let tf = self.get_preciser_scope(
+                                    compiler,
+                                    c,
+                                    cond_flow.clone(),
+                                    Outcome::TRUE,
+                                );
+                                let ff =
+                                    self.get_preciser_scope(compiler, c, cond_flow, Outcome::FALSE);
+                                let t_ch = cache.update(compiler, &self.bottom_scope, c, 1, &tf);
+                                let f_ch = cache.update(compiler, &self.bottom_scope, c, 2, &ff);
+                                (tf, ff, out_ch || t_ch || f_ch)
+                            };
+                            false_flow = next_false;
+                            false_ch = b_ch;
+                            let body_in = if same_scope(&fallthrough, &self.bottom_scope) {
+                                true_flow
+                            } else if same_scope(&true_flow, &self.bottom_scope) {
+                                fallthrough
+                            } else {
+                                self.join_two_flows(compiler, &fallthrough, true_flow)
+                            };
+                            let body_in_ch = fall_ch || b_ch;
+                            case_exits.clear();
+                            self.exec_loop_stmt(
+                                compiler,
+                                case_block,
+                                body_in,
+                                body_in_ch,
+                                &mut case_exits,
+                                &mut switch_breaks,
+                                continues,
+                                cache,
+                                None,
+                            );
+                            fall_ch = case_exits.iter().any(|(_, c)| *c);
+                            fallthrough = self.join_tagged_flow_vec(compiler, &mut case_exits);
+                        }
+                        Token::DEFAULT_CASE => {
+                            let def_block = c.get_first_child(compiler).unwrap();
+                            let (def_out, def_ch) = if !false_ch && cache.has(c, 0) {
+                                (cache.get_or_bottom(&self.bottom_scope, c, 0), false)
+                            } else {
+                                let out = if same_scope(&false_flow, &self.bottom_scope) {
+                                    false_flow
+                                } else {
+                                    self.flow_through(compiler, c, false_flow)
+                                };
+                                let ch = cache.update(compiler, &self.bottom_scope, c, 0, &out);
+                                (out, ch)
+                            };
+                            let body_in = if same_scope(&fallthrough, &self.bottom_scope) {
+                                def_out
+                            } else if same_scope(&def_out, &self.bottom_scope) {
+                                fallthrough
+                            } else {
+                                self.join_two_flows(compiler, &fallthrough, def_out)
+                            };
+                            let body_in_ch = fall_ch || def_ch;
+                            case_exits.clear();
+                            self.exec_loop_stmt(
+                                compiler,
+                                def_block,
+                                body_in,
+                                body_in_ch,
+                                &mut case_exits,
+                                &mut switch_breaks,
+                                continues,
+                                cache,
+                                None,
+                            );
+                            fall_ch = case_exits.iter().any(|(_, c)| *c);
+                            fallthrough = self.join_tagged_flow_vec(compiler, &mut case_exits);
+                            false_flow = self.bottom_scope.clone();
+                            false_ch = false;
+                        }
+                        other => unreachable!("unexpected SWITCH_BODY child {other:?}"),
+                    }
+                    child = next;
+                }
+                for (f, ch) in switch_breaks {
+                    if !same_scope(&f, &self.bottom_scope) {
+                        exits.push((f, ch));
+                    }
+                }
+                if !same_scope(&fallthrough, &self.bottom_scope) {
+                    exits.push((fallthrough, fall_ch));
+                }
+                if !same_scope(&false_flow, &self.bottom_scope) {
+                    exits.push((false_flow, false_ch));
+                }
+            }
+            Token::WHILE => {
+                self.exec_while_loop(compiler, stmt, flow, changed_in, exits, cache);
+            }
+            Token::FOR => {
+                self.exec_for_loop(compiler, stmt, flow, changed_in, exits, cache);
+            }
+            Token::FOR_IN | Token::FOR_OF | Token::FOR_AWAIT_OF => {
+                self.exec_enhanced_for_loop(compiler, stmt, flow, changed_in, exits, cache);
+            }
+            Token::DO => {
+                self.exec_do_loop(compiler, stmt, flow, changed_in, exits, cache);
+            }
+            other => unreachable!("non-structured statement token {other:?}"),
+        }
+    }
+
+    #[inline(never)]
+    fn exec_while_loop(
+        &mut self,
+        compiler: &mut AbstractCompiler,
+        stmt: NodeId,
+        flow: FS,
+        changed_in: bool,
+        exits: &mut Vec<(FS, bool)>,
+        cache: &mut LoopFlowCache,
+    ) {
+        if !changed_in && let Some(saved) = cache.loop_exits.get(&stmt) {
+            for f in saved {
+                exits.push((f.clone(), false));
+            }
+            return;
+        }
+        let cond = stmt.get_first_child(compiler).unwrap();
+        let body = cond.get_next(compiler).unwrap();
+        let need_false = !cond.is_true(compiler);
+        let entry = flow;
+        let mut header_in = if cache.has(stmt, 3) {
+            let prev_back = cache.get_or_bottom(&self.bottom_scope, stmt, 3);
+            self.join_two_flows(compiler, &entry, prev_back)
+        } else {
+            entry.clone()
+        };
+        let mut phase1_exits: Vec<(FS, bool)> = Vec::new();
+        let mut phase1_breaks: Vec<(FS, bool)> = Vec::new();
+        let mut phase1_continues: Vec<(FS, bool)> = Vec::new();
+        let mut deferred: Vec<DeferredLoopTail> = Vec::new();
+        let mut any_exit_changed = false;
+        let mut final_false: Option<FS>;
+        let mut steps = 0usize;
+        'outer: loop {
+            steps += 1;
+            if steps > MAX_STRUCTURED_LOOP_ITERS {
+                panic!(
+                    "Dataflow analysis appears to diverge around: {}",
+                    stmt.to_string(compiler)
+                );
+            }
+            let prop_epoch = compiler.get_type_registry().property_mutation_epoch();
+            let header_out = if same_scope(&header_in, &self.bottom_scope) {
+                header_in
+            } else {
+                self.flow_through(compiler, stmt, header_in)
+            };
+            let out_ch = cache.update(compiler, &self.bottom_scope, stmt, 0, &header_out);
+            let (true_flow, false_flow) =
+                self.eval_condition_flows(compiler, cond, header_out, need_false);
+            let t_ch = cache.update(compiler, &self.bottom_scope, stmt, 1, &true_flow);
+            let f_ch = false_flow
+                .as_ref()
+                .is_some_and(|f| cache.update(compiler, &self.bottom_scope, stmt, 2, f));
+            let node_ch = out_ch || t_ch || f_ch;
+            any_exit_changed |= node_ch;
+            final_false = false_flow;
+            if steps == 1 || node_ch {
+                phase1_exits.clear();
+                phase1_breaks.clear();
+                phase1_continues.clear();
+                let mut insert_pos = 0usize;
+                self.exec_loop_stmt(
+                    compiler,
+                    body,
+                    true_flow,
+                    node_ch,
+                    &mut phase1_exits,
+                    &mut phase1_breaks,
+                    &mut phase1_continues,
+                    cache,
+                    Some((&mut deferred, &mut insert_pos)),
+                );
+                any_exit_changed |= phase1_breaks.iter().any(|(_, c)| *c);
+                let back_ch = phase1_exits.iter().any(|(_, c)| *c)
+                    || phase1_continues.iter().any(|(_, c)| *c);
+                if back_ch {
+                    let back = if !deferred.is_empty() {
+                        self.join_phase_back_edges(
+                            compiler,
+                            &phase1_exits,
+                            &phase1_continues,
+                            &deferred,
+                        )
+                    } else {
+                        phase1_exits.append(&mut phase1_continues);
+                        self.join_tagged_flow_vec(compiler, &mut phase1_exits)
+                    };
+                    cache.set(stmt, 3, &back);
+                    let next_in = self.join_two_flows(compiler, &entry, back);
+                    if !(same_scope(&next_in, &entry)
+                        && compiler.get_type_registry().property_mutation_epoch() == prop_epoch)
+                    {
+                        header_in = next_in;
+                        continue 'outer;
+                    }
+                }
+            }
+            while let Some(idx) = deferred.iter().position(|t| !t.ran_once || t.dirty) {
+                let branch = deferred[idx].branch;
+                let b_in = deferred[idx].input.clone();
+                let b_ch = deferred[idx].dirty || !deferred[idx].ran_once;
+                deferred[idx].dirty = false;
+                deferred[idx].ran_once = true;
+                let mut t_exits = std::mem::take(&mut deferred[idx].exits);
+                let mut t_breaks = std::mem::take(&mut deferred[idx].breaks);
+                let mut t_conts = std::mem::take(&mut deferred[idx].continues);
+                t_exits.clear();
+                t_breaks.clear();
+                t_conts.clear();
+                let mut insert_pos = idx + 1;
+                self.exec_loop_stmt(
+                    compiler,
+                    branch,
+                    b_in,
+                    b_ch,
+                    &mut t_exits,
+                    &mut t_breaks,
+                    &mut t_conts,
+                    cache,
+                    Some((&mut deferred, &mut insert_pos)),
+                );
+                any_exit_changed |= t_breaks.iter().any(|(_, c)| *c);
+                let p2_ch = t_exits.iter().any(|(_, c)| *c) || t_conts.iter().any(|(_, c)| *c);
+                deferred[idx].exits = t_exits;
+                deferred[idx].breaks = t_breaks;
+                deferred[idx].continues = t_conts;
+                if p2_ch {
+                    let back = self.join_phase_back_edges(
+                        compiler,
+                        &phase1_exits,
+                        &phase1_continues,
+                        &deferred,
+                    );
+                    cache.set(stmt, 3, &back);
+                    let next_in = self.join_two_flows(compiler, &entry, back);
+                    if !(same_scope(&next_in, &entry)
+                        && compiler.get_type_registry().property_mutation_epoch() == prop_epoch)
+                    {
+                        header_in = next_in;
+                        continue 'outer;
+                    }
+                }
+            }
+            break;
+        }
+        let mut saved_exits = Vec::with_capacity(phase1_breaks.len() + 1);
+        if let Some(f) = final_false
+            && !same_scope(&f, &self.bottom_scope)
+        {
+            saved_exits.push(f.clone());
+            exits.push((f, any_exit_changed));
+        }
+        for (b, _) in phase1_breaks
+            .into_iter()
+            .chain(deferred.into_iter().flat_map(|t| t.breaks))
+        {
+            if !same_scope(&b, &self.bottom_scope) {
+                saved_exits.push(b.clone());
+                exits.push((b, any_exit_changed));
+            }
+        }
+        cache.loop_exits.insert(stmt, saved_exits);
+    }
+
+    #[inline(never)]
+    fn exec_for_loop(
+        &mut self,
+        compiler: &mut AbstractCompiler,
+        stmt: NodeId,
+        flow: FS,
+        changed_in: bool,
+        exits: &mut Vec<(FS, bool)>,
+        cache: &mut LoopFlowCache,
+    ) {
+        if !changed_in && let Some(saved) = cache.loop_exits.get(&stmt) {
+            for f in saved {
+                exits.push((f.clone(), false));
+            }
+            return;
+        }
+        let init = stmt.get_first_child(compiler).unwrap();
+        let cond = init.get_next(compiler).unwrap();
+        let iter = cond.get_next(compiler).unwrap();
+        let body = iter.get_next(compiler).unwrap();
+        let entry = if same_scope(&flow, &self.bottom_scope) {
+            flow
+        } else {
+            self.flow_through(compiler, init, flow)
+        };
+        let init_ch = cache.update(compiler, &self.bottom_scope, init, 0, &entry);
+        if !init_ch && let Some(saved) = cache.loop_exits.get(&stmt) {
+            for f in saved {
+                exits.push((f.clone(), false));
+            }
+            return;
+        }
+        let has_cond = !cond.is_empty(compiler);
+        let need_false = has_cond && !cond.is_true(compiler);
+        let mut header_in = if cache.has(iter, 0) {
+            let prev_iter = cache.get_or_bottom(&self.bottom_scope, iter, 0);
+            self.join_two_flows(compiler, &entry, prev_iter)
+        } else {
+            entry.clone()
+        };
+        let mut phase1_exits: Vec<(FS, bool)> = Vec::new();
+        let mut phase1_breaks: Vec<(FS, bool)> = Vec::new();
+        let mut phase1_continues: Vec<(FS, bool)> = Vec::new();
+        let mut deferred: Vec<DeferredLoopTail> = Vec::new();
+        let mut any_exit_changed = false;
+        let mut final_false: Option<FS>;
+        let mut steps = 0usize;
+        'outer: loop {
+            steps += 1;
+            if steps > MAX_STRUCTURED_LOOP_ITERS {
+                panic!(
+                    "Dataflow analysis appears to diverge around: {}",
+                    stmt.to_string(compiler)
+                );
+            }
+            let prop_epoch = compiler.get_type_registry().property_mutation_epoch();
+            let header_out = if same_scope(&header_in, &self.bottom_scope) {
+                header_in
+            } else {
+                self.flow_through(compiler, stmt, header_in)
+            };
+            let out_ch = cache.update(compiler, &self.bottom_scope, stmt, 0, &header_out);
+            let (true_flow, false_flow) = if has_cond {
+                self.eval_condition_flows(compiler, cond, header_out, need_false)
+            } else {
+                (header_out, None)
+            };
+            let t_ch = cache.update(compiler, &self.bottom_scope, stmt, 1, &true_flow);
+            let f_ch = false_flow
+                .as_ref()
+                .is_some_and(|f| cache.update(compiler, &self.bottom_scope, stmt, 2, f));
+            let node_ch = out_ch || t_ch || f_ch;
+            any_exit_changed |= node_ch;
+            final_false = false_flow;
+            if steps == 1 || node_ch {
+                phase1_exits.clear();
+                phase1_breaks.clear();
+                phase1_continues.clear();
+                let mut insert_pos = 0usize;
+                self.exec_loop_stmt(
+                    compiler,
+                    body,
+                    true_flow,
+                    node_ch,
+                    &mut phase1_exits,
+                    &mut phase1_breaks,
+                    &mut phase1_continues,
+                    cache,
+                    Some((&mut deferred, &mut insert_pos)),
+                );
+                any_exit_changed |= phase1_breaks.iter().any(|(_, c)| *c);
+                let body_back_ch = phase1_exits.iter().any(|(_, c)| *c)
+                    || phase1_continues.iter().any(|(_, c)| *c);
+                if body_back_ch {
+                    let iter_in = if !deferred.is_empty() {
+                        self.join_phase_back_edges(
+                            compiler,
+                            &phase1_exits,
+                            &phase1_continues,
+                            &deferred,
+                        )
+                    } else {
+                        phase1_exits.append(&mut phase1_continues);
+                        self.join_tagged_flow_vec(compiler, &mut phase1_exits)
+                    };
+                    let iter_out = if same_scope(&iter_in, &self.bottom_scope) {
+                        iter_in
+                    } else {
+                        self.flow_through(compiler, iter, iter_in)
+                    };
+                    let iter_ch = cache.update(compiler, &self.bottom_scope, iter, 0, &iter_out);
+                    if iter_ch {
+                        let next_in = self.join_two_flows(compiler, &entry, iter_out);
+                        if !(same_scope(&next_in, &entry)
+                            && compiler.get_type_registry().property_mutation_epoch() == prop_epoch)
+                        {
+                            header_in = next_in;
+                            continue 'outer;
+                        }
+                    }
+                }
+            }
+            while let Some(idx) = deferred.iter().position(|t| !t.ran_once || t.dirty) {
+                let branch = deferred[idx].branch;
+                let b_in = deferred[idx].input.clone();
+                let b_ch = deferred[idx].dirty || !deferred[idx].ran_once;
+                deferred[idx].dirty = false;
+                deferred[idx].ran_once = true;
+                let mut t_exits = std::mem::take(&mut deferred[idx].exits);
+                let mut t_breaks = std::mem::take(&mut deferred[idx].breaks);
+                let mut t_conts = std::mem::take(&mut deferred[idx].continues);
+                t_exits.clear();
+                t_breaks.clear();
+                t_conts.clear();
+                let mut insert_pos = idx + 1;
+                self.exec_loop_stmt(
+                    compiler,
+                    branch,
+                    b_in,
+                    b_ch,
+                    &mut t_exits,
+                    &mut t_breaks,
+                    &mut t_conts,
+                    cache,
+                    Some((&mut deferred, &mut insert_pos)),
+                );
+                any_exit_changed |= t_breaks.iter().any(|(_, c)| *c);
+                let p2_ch = t_exits.iter().any(|(_, c)| *c) || t_conts.iter().any(|(_, c)| *c);
+                deferred[idx].exits = t_exits;
+                deferred[idx].breaks = t_breaks;
+                deferred[idx].continues = t_conts;
+                if p2_ch {
+                    let iter_in = self.join_phase_back_edges(
+                        compiler,
+                        &phase1_exits,
+                        &phase1_continues,
+                        &deferred,
+                    );
+                    let iter_out = if same_scope(&iter_in, &self.bottom_scope) {
+                        iter_in
+                    } else {
+                        self.flow_through(compiler, iter, iter_in)
+                    };
+                    let iter_ch = cache.update(compiler, &self.bottom_scope, iter, 0, &iter_out);
+                    if iter_ch {
+                        let next_in = self.join_two_flows(compiler, &entry, iter_out);
+                        if !(same_scope(&next_in, &entry)
+                            && compiler.get_type_registry().property_mutation_epoch() == prop_epoch)
+                        {
+                            header_in = next_in;
+                            continue 'outer;
+                        }
+                    }
+                }
+            }
+            break;
+        }
+        let mut saved_exits = Vec::with_capacity(phase1_breaks.len() + 1);
+        if let Some(f) = final_false
+            && !same_scope(&f, &self.bottom_scope)
+        {
+            saved_exits.push(f.clone());
+            exits.push((f, any_exit_changed));
+        }
+        for (b, _) in phase1_breaks
+            .into_iter()
+            .chain(deferred.into_iter().flat_map(|t| t.breaks))
+        {
+            if !same_scope(&b, &self.bottom_scope) {
+                saved_exits.push(b.clone());
+                exits.push((b, any_exit_changed));
+            }
+        }
+        cache.loop_exits.insert(stmt, saved_exits);
+    }
+
+    #[inline(never)]
+    fn exec_enhanced_for_loop(
+        &mut self,
+        compiler: &mut AbstractCompiler,
+        stmt: NodeId,
+        flow: FS,
+        changed_in: bool,
+        exits: &mut Vec<(FS, bool)>,
+        cache: &mut LoopFlowCache,
+    ) {
+        if !changed_in && let Some(saved) = cache.loop_exits.get(&stmt) {
+            for f in saved {
+                exits.push((f.clone(), false));
+            }
+            return;
+        }
+        let item = stmt.get_first_child(compiler).unwrap();
+        let collection = item.get_next(compiler).unwrap();
+        let body = collection.get_next(compiler).unwrap();
+        let entry = if same_scope(&flow, &self.bottom_scope) {
+            flow
+        } else {
+            self.flow_through(compiler, collection, flow)
+        };
+        let coll_ch = cache.update(compiler, &self.bottom_scope, collection, 0, &entry);
+        if !coll_ch && let Some(saved) = cache.loop_exits.get(&stmt) {
+            // `initialize_enhanced_for_scope` re-traverses `collection` under the
+            // post-collection narrowed `header_out`; restore those AST types before
+            // skipping the converged inner loop.
+            let prev_header = cache.get_or_bottom(&self.bottom_scope, stmt, 0);
+            let _ = self.initialize_enhanced_for_scope(compiler, stmt, prev_header);
+            for f in saved {
+                exits.push((f.clone(), false));
+            }
+            return;
+        }
+        let mut header_in = if cache.has(stmt, 3) {
+            let prev_back = cache.get_or_bottom(&self.bottom_scope, stmt, 3);
+            self.join_two_flows(compiler, &entry, prev_back)
+        } else {
+            entry.clone()
+        };
+        let mut phase1_exits: Vec<(FS, bool)> = Vec::new();
+        let mut phase1_breaks: Vec<(FS, bool)> = Vec::new();
+        let mut phase1_continues: Vec<(FS, bool)> = Vec::new();
+        let mut deferred: Vec<DeferredLoopTail> = Vec::new();
+        let mut any_exit_changed = false;
+        let mut final_false: FS;
+        let mut steps = 0usize;
+        'outer: loop {
+            steps += 1;
+            if steps > MAX_STRUCTURED_LOOP_ITERS {
+                panic!(
+                    "Dataflow analysis appears to diverge around: {}",
+                    stmt.to_string(compiler)
+                );
+            }
+            let prop_epoch = compiler.get_type_registry().property_mutation_epoch();
+            let header_out = if same_scope(&header_in, &self.bottom_scope) {
+                header_in
+            } else {
+                self.flow_through(compiler, stmt, header_in)
+            };
+            let out_ch = cache.update(compiler, &self.bottom_scope, stmt, 0, &header_out);
+            let false_flow = header_out.clone();
+            let true_flow = self.initialize_enhanced_for_scope(compiler, stmt, header_out);
+            let t_ch = cache.update(compiler, &self.bottom_scope, stmt, 1, &true_flow);
+            let f_ch = cache.update(compiler, &self.bottom_scope, stmt, 2, &false_flow);
+            let node_ch = out_ch || t_ch || f_ch;
+            any_exit_changed |= node_ch;
+            final_false = false_flow;
+            if steps == 1 || node_ch {
+                phase1_exits.clear();
+                phase1_breaks.clear();
+                phase1_continues.clear();
+                let mut insert_pos = 0usize;
+                self.exec_loop_stmt(
+                    compiler,
+                    body,
+                    true_flow,
+                    node_ch,
+                    &mut phase1_exits,
+                    &mut phase1_breaks,
+                    &mut phase1_continues,
+                    cache,
+                    Some((&mut deferred, &mut insert_pos)),
+                );
+                any_exit_changed |= phase1_breaks.iter().any(|(_, c)| *c);
+                let back_ch = phase1_exits.iter().any(|(_, c)| *c)
+                    || phase1_continues.iter().any(|(_, c)| *c);
+                if back_ch {
+                    let back = if !deferred.is_empty() {
+                        self.join_phase_back_edges(
+                            compiler,
+                            &phase1_exits,
+                            &phase1_continues,
+                            &deferred,
+                        )
+                    } else {
+                        phase1_exits.append(&mut phase1_continues);
+                        self.join_tagged_flow_vec(compiler, &mut phase1_exits)
+                    };
+                    cache.set(stmt, 3, &back);
+                    let next_in = self.join_two_flows(compiler, &entry, back);
+                    if !(same_scope(&next_in, &entry)
+                        && compiler.get_type_registry().property_mutation_epoch() == prop_epoch)
+                    {
+                        header_in = next_in;
+                        continue 'outer;
+                    }
+                }
+            }
+            while let Some(idx) = deferred.iter().position(|t| !t.ran_once || t.dirty) {
+                let branch = deferred[idx].branch;
+                let b_in = deferred[idx].input.clone();
+                let b_ch = deferred[idx].dirty || !deferred[idx].ran_once;
+                deferred[idx].dirty = false;
+                deferred[idx].ran_once = true;
+                let mut t_exits = std::mem::take(&mut deferred[idx].exits);
+                let mut t_breaks = std::mem::take(&mut deferred[idx].breaks);
+                let mut t_conts = std::mem::take(&mut deferred[idx].continues);
+                t_exits.clear();
+                t_breaks.clear();
+                t_conts.clear();
+                let mut insert_pos = idx + 1;
+                self.exec_loop_stmt(
+                    compiler,
+                    branch,
+                    b_in,
+                    b_ch,
+                    &mut t_exits,
+                    &mut t_breaks,
+                    &mut t_conts,
+                    cache,
+                    Some((&mut deferred, &mut insert_pos)),
+                );
+                any_exit_changed |= t_breaks.iter().any(|(_, c)| *c);
+                let p2_ch = t_exits.iter().any(|(_, c)| *c) || t_conts.iter().any(|(_, c)| *c);
+                deferred[idx].exits = t_exits;
+                deferred[idx].breaks = t_breaks;
+                deferred[idx].continues = t_conts;
+                if p2_ch {
+                    let back = self.join_phase_back_edges(
+                        compiler,
+                        &phase1_exits,
+                        &phase1_continues,
+                        &deferred,
+                    );
+                    cache.set(stmt, 3, &back);
+                    let next_in = self.join_two_flows(compiler, &entry, back);
+                    if !(same_scope(&next_in, &entry)
+                        && compiler.get_type_registry().property_mutation_epoch() == prop_epoch)
+                    {
+                        header_in = next_in;
+                        continue 'outer;
+                    }
+                }
+            }
+            break;
+        }
+        let mut saved_exits = Vec::with_capacity(phase1_breaks.len() + 1);
+        if !same_scope(&final_false, &self.bottom_scope) {
+            saved_exits.push(final_false.clone());
+            exits.push((final_false, any_exit_changed));
+        }
+        for (b, _) in phase1_breaks
+            .into_iter()
+            .chain(deferred.into_iter().flat_map(|t| t.breaks))
+        {
+            if !same_scope(&b, &self.bottom_scope) {
+                saved_exits.push(b.clone());
+                exits.push((b, any_exit_changed));
+            }
+        }
+        cache.loop_exits.insert(stmt, saved_exits);
+    }
+
+    #[inline(never)]
+    fn exec_do_loop(
+        &mut self,
+        compiler: &mut AbstractCompiler,
+        stmt: NodeId,
+        flow: FS,
+        changed_in: bool,
+        exits: &mut Vec<(FS, bool)>,
+        cache: &mut LoopFlowCache,
+    ) {
+        if !changed_in && let Some(saved) = cache.loop_exits.get(&stmt) {
+            for f in saved {
+                exits.push((f.clone(), false));
+            }
+            return;
+        }
+        let body = stmt.get_first_child(compiler).unwrap();
+        let cond = body.get_next(compiler).unwrap();
+        let need_false = !cond.is_true(compiler);
+        let entry = flow;
+        let mut body_in = if cache.has(stmt, 1) {
+            let prev_true = cache.get_or_bottom(&self.bottom_scope, stmt, 1);
+            self.join_two_flows(compiler, &entry, prev_true)
+        } else {
+            entry.clone()
+        };
+        let mut loop_exits: Vec<(FS, bool)> = Vec::new();
+        let mut loop_breaks: Vec<(FS, bool)> = Vec::new();
+        let mut loop_continues: Vec<(FS, bool)> = Vec::new();
+        let mut any_exit_changed = false;
+        let mut final_false: Option<FS> = cache
+            .has(stmt, 2)
+            .then(|| cache.get_or_bottom(&self.bottom_scope, stmt, 2));
+        let mut steps = 0usize;
+        loop {
+            steps += 1;
+            if steps > MAX_STRUCTURED_LOOP_ITERS {
+                panic!(
+                    "Dataflow analysis appears to diverge around: {}",
+                    stmt.to_string(compiler)
+                );
+            }
+            loop_exits.clear();
+            loop_breaks.clear();
+            loop_continues.clear();
+            self.exec_loop_stmt(
+                compiler,
+                body,
+                body_in,
+                true,
+                &mut loop_exits,
+                &mut loop_breaks,
+                &mut loop_continues,
+                cache,
+                None,
+            );
+            any_exit_changed |= loop_breaks.iter().any(|(_, c)| *c);
+            loop_exits.append(&mut loop_continues);
+            let do_in_ch = loop_exits.iter().any(|(_, c)| *c);
+            if steps > 1 && !do_in_ch {
+                break;
+            }
+            if steps == 1 && !do_in_ch && cache.has(stmt, 0) {
+                break;
+            }
+            let do_in = self.join_tagged_flow_vec(compiler, &mut loop_exits);
+            let do_out = if same_scope(&do_in, &self.bottom_scope) {
+                do_in
+            } else {
+                self.flow_through(compiler, stmt, do_in)
+            };
+            let out_ch = cache.update(compiler, &self.bottom_scope, stmt, 0, &do_out);
+            let (true_flow, false_flow) =
+                self.eval_condition_flows(compiler, cond, do_out, need_false);
+            let t_ch = cache.update(compiler, &self.bottom_scope, stmt, 1, &true_flow);
+            let f_ch = false_flow
+                .as_ref()
+                .is_some_and(|f| cache.update(compiler, &self.bottom_scope, stmt, 2, f));
+            let node_ch = out_ch || t_ch || f_ch;
+            any_exit_changed |= node_ch;
+            final_false = false_flow;
+            if !node_ch {
+                break;
+            }
+            body_in = self.join_two_flows(compiler, &entry, true_flow);
+        }
+        let mut saved_exits = Vec::with_capacity(loop_breaks.len() + 1);
+        if let Some(f) = final_false
+            && !same_scope(&f, &self.bottom_scope)
+        {
+            saved_exits.push(f.clone());
+            exits.push((f, any_exit_changed));
+        }
+        for (b, _) in loop_breaks {
+            if !same_scope(&b, &self.bottom_scope) {
+                saved_exits.push(b.clone());
+                exits.push((b, any_exit_changed));
+            }
+        }
+        cache.loop_exits.insert(stmt, saved_exits);
     }
 
     // port: TypeInference#flowThrough
@@ -3641,14 +5839,16 @@ impl InferenceTransfer<'_> {
                         && !target.has_children(compiler))
                 {
                     let old_type = var.get_type(compiler);
-                    let new_type = match old_type {
-                        None => result_type,
-                        Some(old_type) => {
-                            let (reg, ast) = compiler.get_type_registry_and_ast();
-                            old_type.get_least_supertype(reg, ast, result_type)
-                        }
-                    };
-                    var.set_type(compiler, Some(new_type));
+                    if old_type != Some(result_type) {
+                        let new_type = match old_type {
+                            None => result_type,
+                            Some(old_type) => {
+                                let (reg, ast) = compiler.get_type_registry_and_ast();
+                                old_type.get_least_supertype(reg, ast, result_type)
+                            }
+                        };
+                        var.set_type(compiler, Some(new_type));
+                    }
                 } else if is_typeless_const_decl {
                     // /** @const */ var x = y;
                     // should be redeclared, so that the type of y
@@ -4317,6 +6517,15 @@ impl InferenceTransfer<'_> {
         let last = n.get_last_child(compiler).unwrap();
         let first_type = self.get_js_type(compiler, first);
         let last_type = self.get_js_type(compiler, last);
+        // Rust-only (performance divergence): `number`, `?`, and `??` all have
+        // `BigIntPresence::NO_BIGINT`, yielding `NUMBER_TYPE` directly.
+        let is_non_bigint_fast = |t: TypeId| {
+            t == self.number_type || t == self.unknown_type || t == self.checked_unknown_type
+        };
+        if is_non_bigint_fast(first_type) && is_non_bigint_fast(last_type) {
+            n.set_jstype(compiler, Some(self.number_type));
+            return scope;
+        }
         let left_big_int_presence = Self::get_big_int_presence(compiler, first_type);
         let right_big_int_presence = Self::get_big_int_presence(compiler, last_type);
         let native = if left_big_int_presence != right_big_int_presence {
@@ -4566,26 +6775,33 @@ impl InferenceTransfer<'_> {
 
         let mut type_ = self.unknown_type;
         if let (Some(left_type), Some(right_type)) = (left_type, right_type) {
-            let (reg, ast) = compiler.get_type_registry_and_ast();
-            let left_is_unknown = left_type.is_unknown_type(reg, ast);
-            let right_is_unknown = right_type.is_unknown_type(reg, ast);
-            if (!left_is_unknown && left_type.is_string(reg, ast))
-                || (!right_is_unknown && right_type.is_string(reg, ast))
-            {
-                type_ = reg.get_native_type(JSTypeNative::STRING_TYPE);
-            } else if Self::get_big_int_presence_in(reg, ast, left_type)
-                != BigIntPresence::NO_BIGINT
-                || Self::get_big_int_presence_in(reg, ast, right_type) != BigIntPresence::NO_BIGINT
-            {
-                return self.traverse_big_int_compatible_binary_operator(compiler, n, scope);
-            } else if left_is_unknown || right_is_unknown {
-                type_ = self.unknown_type;
-            } else if self.is_added_as_number(reg, ast, left_type)
-                && self.is_added_as_number(reg, ast, right_type)
-            {
-                type_ = reg.get_native_type(JSTypeNative::NUMBER_TYPE);
+            if left_type == self.string_type || right_type == self.string_type {
+                type_ = self.string_type;
+            } else if left_type == self.number_type && right_type == self.number_type {
+                type_ = self.number_type;
             } else {
-                type_ = reg.get_native_type(JSTypeNative::NUMBER_STRING);
+                let (reg, ast) = compiler.get_type_registry_and_ast();
+                let left_is_unknown = left_type.is_unknown_type(reg, ast);
+                let right_is_unknown = right_type.is_unknown_type(reg, ast);
+                if (!left_is_unknown && left_type.is_string(reg, ast))
+                    || (!right_is_unknown && right_type.is_string(reg, ast))
+                {
+                    type_ = self.string_type;
+                } else if Self::get_big_int_presence_in(reg, ast, left_type)
+                    != BigIntPresence::NO_BIGINT
+                    || Self::get_big_int_presence_in(reg, ast, right_type)
+                        != BigIntPresence::NO_BIGINT
+                {
+                    return self.traverse_big_int_compatible_binary_operator(compiler, n, scope);
+                } else if left_is_unknown || right_is_unknown {
+                    type_ = self.unknown_type;
+                } else if self.is_added_as_number(reg, ast, left_type)
+                    && self.is_added_as_number(reg, ast, right_type)
+                {
+                    type_ = self.number_type;
+                } else {
+                    type_ = reg.get_native_type(JSTypeNative::NUMBER_STRING);
+                }
             }
         }
         n.set_jstype(compiler, Some(type_));
@@ -4696,13 +6912,21 @@ impl InferenceTransfer<'_> {
         n: NodeId,
         scope_after_children: FS,
     ) -> FS {
+        let left = n.get_first_child(compiler).unwrap();
         // Resolve goog.{require,requireType,requireDynamic,forwardDeclare,module.get} calls
         // separately, as they are not normal functions.
+        // Rust-only (performance divergence): `is_goog_module_dependency_call` only matches
+        // 1-string-arg GETPROP calls, so reject other shapes before walking parents in
+        // `is_expression_result_used`.
         if n.is_call(compiler)
+            && left.is_get_prop(compiler)
+            && left
+                .get_next(compiler)
+                .is_some_and(|arg| arg.is_string_lit(compiler) && arg.get_next(compiler).is_none())
             && NodeUtil::is_expression_result_used(compiler, n) // Don't bother typing calls if the result is unused.
             && ModuleImportResolver::is_goog_module_dependency_call(compiler, Some(n))
         {
-            let callee_node = n.get_first_child(compiler).unwrap();
+            let callee_node = left;
             if callee_node.matches_qualified_name(compiler, GOOG_REQUIREDYNAMIC_NAME) {
                 // Result of `goog.requireDynamic('module.name')` is `IThenable<MODULE_TYPE>`
                 // IThenable is a supertype of Promise.
@@ -4717,13 +6941,32 @@ impl InferenceTransfer<'_> {
             return scope_after_children;
         }
 
-        let left = n.get_first_child(compiler).unwrap();
-        let left_type = self.get_js_type(compiler, left);
+        let left_opt = left.get_jstype(compiler);
+        let left_type = left_opt.unwrap_or(self.unknown_type);
+        if !left.is_super(compiler) {
+            if left_type == self.unknown_type {
+                if left_opt.is_some() {
+                    n.set_jstype(compiler, Some(self.unknown_type));
+                }
+                return scope_after_children;
+            }
+            if left_type == self.checked_unknown_type {
+                n.set_jstype(compiler, Some(self.checked_unknown_type));
+                return scope_after_children;
+            }
+        }
         let function_type = {
             let (reg, ast) = compiler.get_type_registry_and_ast();
-            left_type.restrict_by_not_null_or_undefined(reg, ast)
+            if matches!(
+                left_type.get_type_class(reg),
+                JSTypeClass::UNION | JSTypeClass::NULL | JSTypeClass::VOID
+            ) {
+                left_type.restrict_by_not_null_or_undefined(reg, ast)
+            } else {
+                left_type
+            }
         };
-        let checked_unknown = self.get_native_type(compiler, JSTypeNative::CHECKED_UNKNOWN_TYPE);
+        let checked_unknown = self.checked_unknown_type;
         if left.is_super(compiler) {
             // TODO(sdh): This will probably return the super type; might want to return 'this'
             // instead?
@@ -4734,11 +6977,13 @@ impl InferenceTransfer<'_> {
             let return_type = fn_type.get_return_type(reg);
             n.set_jstype(compiler, Some(return_type));
             self.backwards_inference_from_call_site(compiler, n, fn_type, &scope_after_children);
-        } else if with_reg(compiler, |reg, ast| {
-            function_type.equals(reg, ast, checked_unknown)
-        }) {
+        } else if function_type == checked_unknown
+            || with_reg(compiler, |reg, ast| {
+                function_type.equals(reg, ast, checked_unknown)
+            })
+        {
             n.set_jstype(compiler, Some(checked_unknown));
-        } else if left.get_jstype(compiler).is_some_and(|t| {
+        } else if left_opt.is_some_and(|t| {
             let (reg, ast) = compiler.get_type_registry_and_ast();
             t.is_unknown_type(reg, ast)
         }) {
@@ -4946,16 +7191,10 @@ impl InferenceTransfer<'_> {
     /// looking at the number of parameters in the call site. We also infer the "this" type of the
     /// target, if it's a function expression.
     fn update_bind(&mut self, compiler: &mut AbstractCompiler, n: NodeId) {
-        // Java: compiler.getCodingConvention(), the options' convention or else the compiler's
-        // default ClosureCodingConvention (stateless, so a fresh instance is the same convention).
-        let convention: Arc<dyn CodingConvention + Send + Sync> = compiler
-            .get_options()
-            .get_coding_convention()
-            .clone()
-            .unwrap_or_else(|| Arc::new(ClosureCodingConvention::new()));
         let bind = {
             let (reg, ast) = compiler.get_type_registry_and_ast();
-            convention.describe_function_bind(ast, Some(reg), n, true)
+            self.coding_convention
+                .describe_function_bind(ast, Some(reg), n, true)
         };
         let Some(bind) = bind else {
             return;
@@ -5041,74 +7280,95 @@ impl InferenceTransfer<'_> {
             "%s",
             n.to_string(compiler)
         );
-        let parameters = fn_type.get_parameters(compiler.get_type_registry());
-        let mut parameters = parameters.into_iter().peekable();
-        if n.is_tagged_template_lit(compiler) {
-            // Skip the first parameter because it corresponds to a constructed array of the
-            // template lit subs, not an actual AST node, so there's nothing to update.
-            if parameters.peek().is_none() {
-                // TypeCheck will warn if there is no first parameter. Just bail out here.
+        // Rust-only (performance divergence): index `fn_type.get_parameters_ref` directly and walk
+        // call/new argument siblings without allocating `Vec<Parameter>` or `Vec<NodeId>`, and
+        // check `i_argument.is_function` before scanning union parameters for a function alternate.
+        let mut param_idx = if n.is_tagged_template_lit(compiler) {
+            if fn_type
+                .get_parameters_ref(compiler.get_type_registry())
+                .is_empty()
+            {
                 return;
             }
-            parameters.next();
-        }
-        let arguments = NodeUtil::get_invocation_args_as_iterable(compiler, n);
-        let mut arguments = arguments.into_iter().peekable();
-
-        // Note: if there are too many or too few arguments, TypeCheck will warn.
-        while parameters.peek().is_some() && arguments.peek().is_some() {
-            let i_argument = arguments.next().unwrap();
-            let i_argument_type = self.get_js_type(compiler, i_argument);
-
-            let i_parameter = parameters.next().unwrap();
-            let i_parameter_type = i_parameter.get_jstype();
-
-            Self::infer_property_types_to_match_constraint(
-                compiler,
-                Some(i_argument_type),
-                Some(i_parameter_type),
-            );
-
-            // If the parameter to the call is a function expression, propagate the
-            // function signature from the call site to the function node.
-
-            // Filter out non-function types (such as null and undefined) as
-            // we only care about FUNCTION subtypes here.
-            let mut restricted_parameter: Option<TypeId> = None;
-            let (reg, ast) = compiler.get_type_registry_and_ast();
-            if i_parameter_type.is_union_type(reg) {
-                let union = i_parameter_type.to_maybe_union_type(reg).unwrap();
-                for &alternative in
-                    closure_jstype::union_type::get_alternates_inline(union, reg, ast).iter()
-                {
-                    if alternative.is_function_type(reg) {
-                        // There is only one function type per union.
-                        restricted_parameter = alternative.to_maybe_function_type(reg);
-                        break;
-                    }
-                }
-            } else {
-                restricted_parameter = i_parameter_type.to_maybe_function_type(reg);
+            1usize
+        } else {
+            0usize
+        };
+        let handle_arg = |this: &mut Self,
+                          compiler: &mut AbstractCompiler,
+                          i_argument: NodeId,
+                          i_parameter_type: TypeId| {
+            let i_argument_type = this.get_js_type(compiler, i_argument);
+            if i_argument_type != this.number_type
+                && i_argument_type != this.string_type
+                && i_argument_type != this.boolean_type
+                && i_argument_type != this.unknown_type
+                && i_argument_type != this.checked_unknown_type
+            {
+                Self::infer_property_types_to_match_constraint(
+                    compiler,
+                    Some(i_argument_type),
+                    Some(i_parameter_type),
+                );
             }
-
-            if let Some(restricted_parameter) = restricted_parameter
-                && i_argument.is_function(compiler)
+            if i_argument.is_function(compiler)
                 && i_argument_type.is_function_type(compiler.get_type_registry())
             {
-                let arg_fn_type = i_argument_type
-                    .to_maybe_function_type(compiler.get_type_registry())
-                    .unwrap();
-                let arg_jsdoc = i_argument.get_jsdoc_info(compiler);
-                // Treat the parameter & return types of the function as 'declared' if the function
-                // has JSDoc with type annotations, or a parameter has inline JSDoc.
-                // Note that this does not distinguish between cases where all parameters have JSDoc
-                // vs only one parameter has JSDoc.
-                let declared = arg_jsdoc.is_some_and(|info| info.contains_declaration())
-                    || NodeUtil::function_has_inline_jsdocs(compiler, i_argument);
-                let matched =
-                    self.match_function(compiler, restricted_parameter, arg_fn_type, declared);
-                i_argument.set_jstype(compiler, Some(matched));
+                let mut restricted_parameter: Option<TypeId> = None;
+                let (reg, ast) = compiler.get_type_registry_and_ast();
+                if i_parameter_type.is_union_type(reg) {
+                    let union = i_parameter_type.to_maybe_union_type(reg).unwrap();
+                    for &alternative in
+                        closure_jstype::union_type::get_alternates_inline(union, reg, ast).iter()
+                    {
+                        if alternative.is_function_type(reg) {
+                            restricted_parameter = alternative.to_maybe_function_type(reg);
+                            break;
+                        }
+                    }
+                } else {
+                    restricted_parameter = i_parameter_type.to_maybe_function_type(reg);
+                }
+                if let Some(restricted_parameter) = restricted_parameter {
+                    let arg_fn_type = i_argument_type
+                        .to_maybe_function_type(compiler.get_type_registry())
+                        .unwrap();
+                    let arg_jsdoc = i_argument.get_jsdoc_info(compiler);
+                    let declared = arg_jsdoc.is_some_and(|info| info.contains_declaration())
+                        || NodeUtil::function_has_inline_jsdocs(compiler, i_argument);
+                    let matched =
+                        this.match_function(compiler, restricted_parameter, arg_fn_type, declared);
+                    i_argument.set_jstype(compiler, Some(matched));
+                }
             }
+        };
+        if n.is_tagged_template_lit(compiler) {
+            let arguments = NodeUtil::get_invocation_args_as_iterable(compiler, n);
+            for i_argument in arguments {
+                let Some(param) = fn_type
+                    .get_parameters_ref(compiler.get_type_registry())
+                    .get(param_idx)
+                    .copied()
+                else {
+                    break;
+                };
+                param_idx += 1;
+                handle_arg(self, compiler, i_argument, param.get_jstype());
+            }
+            return;
+        }
+        let mut arg_cur = n.get_second_child(compiler);
+        while let Some(i_argument) = arg_cur {
+            let Some(param) = fn_type
+                .get_parameters_ref(compiler.get_type_registry())
+                .get(param_idx)
+                .copied()
+            else {
+                break;
+            };
+            param_idx += 1;
+            handle_arg(self, compiler, i_argument, param.get_jstype());
+            arg_cur = i_argument.get_next(compiler);
         }
     }
 
@@ -5226,13 +7486,18 @@ impl InferenceTransfer<'_> {
         fn_type: TypeId,
         scope: &FS,
     ) -> bool {
+        // Rust-only (performance divergence): check empty template keys by reference before
+        // cloning `Arc<TemplateTypeMap>` and allocating `Vec<TypeId>`.
+        if closure_jstype::js_type::template_type_map_ref(fn_type, compiler.get_type_registry())
+            .get_template_keys()
+            .is_empty()
+        {
+            return false;
+        }
         let keys: Vec<TypeId> = fn_type
             .get_template_type_map(compiler.get_type_registry())
             .get_template_keys()
             .to_vec();
-        if keys.is_empty() {
-            return false;
-        }
 
         // Try to infer the template types
         let type_of_this = scope.get_type_of_this_linked(compiler);
@@ -5763,12 +8028,21 @@ impl InferenceTransfer<'_> {
         mut scope: FS,
     ) -> FS {
         // Rust-only (performance divergence): `narrow_scope` on a non-NAME in global scope calls
-        // `LinkedFlowScope::infer_qualified_slot`, which is a no-op.
+        // `LinkedFlowScope::infer_qualified_slot`, which is a no-op; and
+        // `restrict_by_not_null_or_undefined` is an identity unless the type is `UNION`/`NULL`/`VOID`.
         if self.container_scope_is_global && !n.is_name(compiler) {
             return scope;
         }
+        let Some(type_) = n.get_jstype(compiler) else {
+            return scope;
+        };
+        if !matches!(
+            type_.get_type_class(compiler.get_type_registry()),
+            JSTypeClass::UNION | JSTypeClass::NULL | JSTypeClass::VOID
+        ) {
+            return scope;
+        }
         if n.is_qualified_name(compiler) {
-            let type_ = self.get_js_type(compiler, n);
             let (reg, ast) = compiler.get_type_registry_and_ast();
             let narrowed = type_.restrict_by_not_null_or_undefined(reg, ast);
             if narrowed != type_ && !type_.equals(reg, ast, narrowed) {
@@ -5965,7 +8239,7 @@ impl InferenceTransfer<'_> {
                         // (scope creation defines such a class twice).
                         let this_type = scope
                             .get_declaration_scope_linked()
-                            .get_var(compiler, "this")
+                            .get_var(compiler, &*THIS_JS_STRING)
                             .and_then(|var| var.get_type(compiler));
                         this_type.is_some_and(|t| {
                             let (reg, ast) = compiler.get_type_registry_and_ast();

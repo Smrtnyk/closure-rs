@@ -26,6 +26,7 @@ use crate::{
     node_util::NodeUtil,
     parallel_parse::{ParallelAnalysisMode, parallel_thread_count_for_chars, root_source_chars},
     source_file::bundled_script::BundledScript,
+    syntactic_scope_cache::{DeepFunctionStamp, SyntacticScopeCache},
 };
 use closure_rhino::fast_hash::{IndexMap, IndexSet, LookupMap, LookupSet};
 use closure_rhino::{
@@ -147,6 +148,68 @@ fn extern_bloom_may_contain(bloom: &[u64; 512], name: &JsString) -> bool {
 #[inline]
 fn name_bloom_bit(name: &JsString) -> u16 {
     (name.hash_code() as usize & 4095) as u16
+}
+
+/// Rust-only (performance divergence): exact dense bitset indexed by `JsString::interned_pool_id`
+/// for O(1) candidate-method filtering in `InlineTrivialAccessors::visit_call`.
+#[derive(Default)]
+struct IsmPoolBitSet {
+    bits: Vec<u64>,
+    has_non_interned: bool,
+}
+
+impl IsmPoolBitSet {
+    #[inline]
+    fn insert(&mut self, s: &JsString) {
+        if let Some(pid) = s.interned_pool_id() {
+            let word = (pid >> 6) as usize;
+            if word >= self.bits.len() {
+                self.bits.resize(word + 1, 0);
+            }
+            self.bits[word] |= 1u64 << (pid & 63);
+        } else {
+            self.has_non_interned = true;
+        }
+    }
+
+    #[inline]
+    fn may_contain(&self, s: &JsString) -> bool {
+        if let Some(pid) = s.interned_pool_id() {
+            let word = (pid >> 6) as usize;
+            if let Some(&w) = self.bits.get(word)
+                && (w & (1u64 << (pid & 63))) != 0
+            {
+                return true;
+            }
+            return self.has_non_interned;
+        }
+        true
+    }
+}
+
+/// Rust-only (performance divergence): checks whether `fn_node` (params or body) contains any
+/// `CALL` whose callee is a nested `CALL` or a `GETPROP` matching an entry in `method_definitions`.
+/// Any method failing this check cannot be altered by `InlineTrivialAccessors` during the current
+/// pass run.
+fn fn_contains_candidate_call(
+    ast: &Ast,
+    fn_node: NodeId,
+    method_definitions: &LookupMap<JsString, (Vec<NodeId>, u32)>,
+) -> bool {
+    static CALLS: TokenSet = TokenSet::of(&[Token::CALL]);
+    let mut found = false;
+    fn_node.skim_subtree(ast, &CALLS, |n, _| {
+        if let Some(callee) = n.get_first_child(ast)
+            && (callee.is_call(ast)
+                || (callee.is_get_prop(ast)
+                    && method_definitions.contains_key(callee.get_string_ref(ast))))
+        {
+            found = true;
+            return false;
+        }
+        true
+    });
+    found
 }
 
 /// Rust-only (performance divergence): compact 4096-bit Bloom summary of `GETPROP` callee names
@@ -393,19 +456,28 @@ impl UnitSignatures {
 }
 
 /// Rust-only (performance divergence): the `UnitSignatures` of the units of the last run, by unit
-/// node, plus a persistent L1 Bloom filter for `extern_properties`.
+/// node, plus a persistent L1 Bloom filter for `extern_properties`, verified bundled-extern script
+/// stamps, and per-script cached `SignatureUnit` lists.
 #[derive(Default)]
 pub(crate) struct InlineSimpleMethodsCache {
     /// The extern property set the units were walked with.
     extern_properties: Option<Arc<IndexSet<JsString>>>,
     extern_filter: Option<Arc<ExternPropFilter>>,
     units: LookupMap<NodeId, Arc<UnitSignatures>>,
+    /// Bundled extern scripts already verified to have `!may_have_calls` and all properties in
+    /// `extern_properties`, keyed by `(script, DeepFunctionStamp)` so Runs 2+ skip re-probing
+    /// ~15K extern property names.
+    verified_extern_scripts: LookupMap<NodeId, (DeepFunctionStamp, Option<NodeId>)>,
+    /// Per-script cached chunked/split `SignatureUnit` lists keyed by structural
+    /// `DeepFunctionStamp` so unchanged scripts skip re-chunking and IIFE analysis.
+    cached_script_units: LookupMap<NodeId, (DeepFunctionStamp, Arc<[SignatureUnit]>)>,
 }
 
 /// Rust-only: one unit emitted by `signature_units` in exact AST post-order.
+#[derive(Clone)]
 enum SignatureUnit {
     Subtree {
-        nodes: Vec<NodeId>,
+        nodes: Arc<[NodeId]>,
         parent: Option<NodeId>,
         extra_stamp: Option<NodeId>,
         script: Option<NodeId>,
@@ -712,6 +784,7 @@ impl CompilerPass for InlineSimpleMethods {
             let mut inliner = InlineTrivialAccessors {
                 outer: self,
                 name_bloom: bloom,
+                cand_pool: None,
                 current_script: None,
                 current_node: None,
             };
@@ -1380,7 +1453,7 @@ impl InlineSimpleMethods {
             |out: &mut Vec<SignatureUnit>, chunk: &mut Vec<NodeId>, chunk_chars: &mut usize| {
                 if !chunk.is_empty() {
                     out.push(SignatureUnit::Subtree {
-                        nodes: std::mem::take(chunk),
+                        nodes: Arc::from(std::mem::take(chunk)),
                         parent,
                         extra_stamp: None,
                         script,
@@ -1418,7 +1491,7 @@ impl InlineSimpleMethods {
                     {
                         let assign = lhs.get_parent(ast);
                         out.push(SignatureUnit::Subtree {
-                            nodes: vec![lhs],
+                            nodes: Arc::from([lhs]),
                             parent: assign,
                             extra_stamp: assign,
                             script,
@@ -1430,7 +1503,7 @@ impl InlineSimpleMethods {
                             && params.has_children(ast)
                         {
                             out.push(SignatureUnit::Subtree {
-                                nodes: vec![params],
+                                nodes: Arc::from([params]),
                                 parent: Some(f),
                                 extra_stamp: None,
                                 script,
@@ -1448,7 +1521,7 @@ impl InlineSimpleMethods {
                         );
                     } else {
                         out.push(SignatureUnit::Subtree {
-                            nodes: vec![callee],
+                            nodes: Arc::from([callee]),
                             parent: Some(call),
                             extra_stamp: None,
                             script,
@@ -1464,7 +1537,7 @@ impl InlineSimpleMethods {
                                 && params.has_children(ast)
                             {
                                 out.push(SignatureUnit::Subtree {
-                                    nodes: vec![params],
+                                    nodes: Arc::from([params]),
                                     parent: Some(a),
                                     extra_stamp: None,
                                     script,
@@ -1482,7 +1555,7 @@ impl InlineSimpleMethods {
                             );
                         } else {
                             out.push(SignatureUnit::Subtree {
-                                nodes: vec![a],
+                                nodes: Arc::from([a]),
                                 parent: Some(call),
                                 extra_stamp: None,
                                 script,
@@ -1512,97 +1585,127 @@ impl InlineSimpleMethods {
     }
 
     /// Rust-only (performance divergence): the top-level (and split-IIFE) units of `externs` and
-    /// `root` in walk order, with each unit's enclosing script for error reporting.
+    /// `root` in walk order, with each unit's enclosing script for error reporting. Reuses
+    /// per-script verified bundled-extern skips and cached split unit lists across runs.
     fn signature_units(
         &self,
-        compiler: &mut AbstractCompiler,
+        compiler: &AbstractCompiler,
         externs: NodeId,
         root: NodeId,
+        extern_filter: &ExternPropFilter,
+        cache: &mut InlineSimpleMethodsCache,
     ) -> (Vec<SignatureUnit>, usize) {
-        let user_chars = root_source_chars(&compiler.ast, root);
+        let ast = &compiler.ast;
+        let scope_cache = &compiler.syntactic_scope_cache;
+        let user_chars = root_source_chars(ast, root);
         let allow_split = user_chars >= IIFE_SPLIT_TOTAL_MIN_CHARS;
         let mut units: Vec<SignatureUnit> = Vec::new();
         let mut extern_units = 0;
         let mut last_script = None;
         for (is_externs, tree) in [(true, externs), (false, root)] {
-            if tree.is_root(compiler) {
-                let mut child = tree.get_first_child(compiler);
+            if tree.is_root(ast) {
+                let mut child = tree.get_first_child(ast);
                 while let Some(c) = child {
                     // As in `gather_signatures_direct`: the statements of an unchanged bundled
-                    // extern script past its record's prefix.
-                    if is_externs
-                        && c.is_script(compiler)
-                        && let Some((facts, suffix)) = compiler
+                    // extern script past its record's prefix. Memoize verified scripts by
+                    // `DeepFunctionStamp` so Runs 2+ skip re-checking ~15K property names.
+                    if is_externs && c.is_script(ast) {
+                        let script_stamp = scope_cache.recorded_deep_stamp(c);
+                        let verified_suffix = if let Some(&(saved_stamp, saved_suffix)) =
+                            cache.verified_extern_scripts.get(&c)
+                            && saved_stamp.structural_eq(script_stamp)
+                        {
+                            Some(saved_suffix)
+                        } else if let Some((facts, suffix)) = ast
                             .parsed_script_record::<BundledScript>(
                                 c,
                                 SnapshotUse::SyntaxAndNonParamNames,
                             )
-                        && !facts.may_have_calls
-                        && facts
-                            .property_names()
-                            .all(|p| self.extern_properties.contains(&p))
-                    {
-                        last_script = Some(c);
-                        let mut suffix_nodes = Vec::new();
-                        let mut st = suffix;
-                        while let Some(s) = st {
-                            suffix_nodes.push(s);
-                            st = s.get_next(compiler);
+                            && !facts.may_have_calls
+                            && facts
+                                .property_names()
+                                .all(|p| extern_filter.contains(&self.extern_properties, &p))
+                        {
+                            cache
+                                .verified_extern_scripts
+                                .insert(c, (script_stamp, suffix));
+                            Some(suffix)
+                        } else {
+                            None
+                        };
+                        if let Some(suffix) = verified_suffix {
+                            last_script = Some(c);
+                            let mut suffix_nodes = Vec::new();
+                            let mut st = suffix;
+                            while let Some(s) = st {
+                                suffix_nodes.push(s);
+                                st = s.get_next(ast);
+                            }
+                            if !suffix_nodes.is_empty() {
+                                units.push(SignatureUnit::Subtree {
+                                    nodes: Arc::from(suffix_nodes),
+                                    parent: Some(c),
+                                    extra_stamp: None,
+                                    script: Some(c),
+                                    is_extern: true,
+                                });
+                            }
+                            child = c.get_next(ast);
+                            continue;
                         }
-                        if !suffix_nodes.is_empty() {
-                            units.push(SignatureUnit::Subtree {
-                                nodes: suffix_nodes,
-                                parent: Some(c),
-                                extra_stamp: None,
-                                script: Some(c),
-                                is_extern: true,
-                            });
-                        }
-                        child = c.get_next(compiler);
-                        continue;
                     }
                     if !is_externs
-                        && c.is_script(compiler)
-                        && let Some(first) = c.get_first_child(compiler)
-                        && !first.is_module_body(compiler)
+                        && c.is_script(ast)
+                        && let Some(first) = c.get_first_child(ast)
+                        && !first.is_module_body(ast)
                     {
                         last_script = Some(c);
-                        let ast = &compiler.ast;
-                        Self::push_chunked_split_siblings(
-                            ast,
-                            Some(first),
-                            Some(c),
-                            Some(c),
-                            allow_split,
-                            0,
-                            &mut units,
-                        );
+                        let script_stamp = scope_cache.recorded_deep_stamp(c);
+                        if let Some((saved_stamp, cached)) = cache.cached_script_units.get(&c)
+                            && saved_stamp.structural_eq(script_stamp)
+                        {
+                            units.extend(cached.iter().cloned());
+                        } else {
+                            let start = units.len();
+                            Self::push_chunked_split_siblings(
+                                ast,
+                                Some(first),
+                                Some(c),
+                                Some(c),
+                                allow_split,
+                                0,
+                                &mut units,
+                            );
+                            cache
+                                .cached_script_units
+                                .insert(c, (script_stamp, Arc::from(&units[start..])));
+                        }
                     } else {
-                        let script = if c.is_script(compiler) {
+                        let script = if c.is_script(ast) {
                             last_script = Some(c);
                             Some(c)
                         } else {
                             last_script
                         };
                         units.push(SignatureUnit::Subtree {
-                            nodes: vec![c],
+                            nodes: Arc::from([c]),
                             parent: Some(tree),
                             extra_stamp: None,
                             script,
                             is_extern: is_externs,
                         });
                     }
-                    child = c.get_next(compiler);
+                    child = c.get_next(ast);
                 }
             } else {
-                let script = if tree.is_script(compiler) {
+                let script = if tree.is_script(ast) {
                     Some(tree)
                 } else {
                     None
                 };
                 units.push(SignatureUnit::Subtree {
-                    nodes: vec![tree],
-                    parent: tree.get_parent(compiler),
+                    nodes: Arc::from([tree]),
+                    parent: tree.get_parent(ast),
                     extra_stamp: None,
                     script,
                     is_extern: is_externs,
@@ -1625,8 +1728,6 @@ impl InlineSimpleMethods {
         externs: NodeId,
         root: NodeId,
     ) {
-        use crate::syntactic_scope_cache::SyntacticScopeCache;
-        let (units, extern_units) = self.signature_units(compiler, externs, root);
         // Brings the change stamps (including `nested_stamps`) up to date.
         SyntacticScopeCache::drain_changes(compiler);
         let mut cache = std::mem::take(&mut compiler.inline_simple_methods_cache);
@@ -1636,12 +1737,15 @@ impl InlineSimpleMethods {
             .is_some_and(|e| Arc::ptr_eq(e, &self.extern_properties));
         if !same_externs {
             cache.units.clear();
+            cache.verified_extern_scripts.clear();
             cache.extern_filter = None;
         }
         let extern_filter: Arc<ExternPropFilter> = cache
             .extern_filter
             .take()
             .unwrap_or_else(|| Arc::new(ExternPropFilter::build(&self.extern_properties)));
+        let (units, extern_units) =
+            self.signature_units(compiler, externs, root, &extern_filter, &mut cache);
         let verify = *UNIT_CACHE_MODE == UnitCacheMode::Verify;
         let mut entries: Vec<Option<Arc<UnitSignatures>>> = Vec::with_capacity(units.len());
         let mut stale: Vec<usize> = Vec::new();
@@ -1694,7 +1798,7 @@ impl InlineSimpleMethods {
                 !*is_extern,
             );
             match catch_unwind(AssertUnwindSafe(|| {
-                for &node in nodes {
+                for &node in nodes.iter() {
                     debug_assert_eq!(node.get_parent(ast), *parent);
                     walker.walk_unit(node);
                 }
@@ -1801,7 +1905,7 @@ impl InlineSimpleMethods {
                         let scope_cache = &compiler.syntactic_scope_cache;
                         let mut stamps =
                             Vec::with_capacity(nodes.len() + usize::from(extra_stamp.is_some()));
-                        for &n in nodes {
+                        for &n in nodes.iter() {
                             stamps.push((n, scope_cache.recorded_deep_stamp(n)));
                         }
                         if let Some(extra) = *extra_stamp {
@@ -1899,17 +2003,25 @@ impl InlineSimpleMethods {
             }
         }
 
-        // Rebuild the compact unit cache map using `LookupMap`.
-        let mut next_units = LookupMap::with_capacity(entries.len());
-        for (unit, entry) in units.iter().zip(&entries) {
-            if let (SignatureUnit::Subtree { nodes, .. }, Some(entry)) = (unit, entry) {
-                next_units.insert(nodes[0], Arc::clone(entry));
+        // Keep `cache.units` in place on full-hit runs; otherwise rebuild compact map.
+        let subtree_count = entries.iter().filter(|e| e.is_some()).count();
+        let next_units = if stale.is_empty() && cache.units.len() == subtree_count {
+            cache.units
+        } else {
+            let mut m = LookupMap::with_capacity(subtree_count);
+            for (unit, entry) in units.iter().zip(&entries) {
+                if let (SignatureUnit::Subtree { nodes, .. }, Some(entry)) = (unit, entry) {
+                    m.insert(nodes[0], Arc::clone(entry));
+                }
             }
-        }
+            m
+        };
         compiler.inline_simple_methods_cache = InlineSimpleMethodsCache {
             extern_properties: Some(Arc::clone(&self.extern_properties)),
             extern_filter: Some(extern_filter),
             units: next_units,
+            verified_extern_scripts: cache.verified_extern_scripts,
+            cached_script_units: cache.cached_script_units,
         };
 
         if verify {
@@ -1927,9 +2039,76 @@ impl InlineSimpleMethods {
         if self.method_definitions.is_empty() {
             return;
         }
+
+        // Rust-only (performance divergence): pre-filter `method_definitions` before scanning
+        // calls in `InlineTrivialAccessors`. Any method whose definitions contain no nested
+        // candidate `CALL` (params or body) cannot change during this pass; evict it immediately
+        // if it fails equivalence, `any_definitions_not_inlineable`, or trivial-body shape. If
+        // zero methods are currently inlineable, no call anywhere can be rewritten, so return
+        // early (huge win on no-change runs).
+        let mut currently_inlineable_count = 0usize;
+        let mut evict: Vec<(JsString, bool)> = Vec::new();
+        let mut verified_names: Vec<JsString> = Vec::new();
+        for (name, _) in &cand_keys {
+            let Some((defs, _)) = self.method_definitions.get(name) else {
+                continue;
+            };
+            if defs.is_empty() {
+                continue;
+            }
+            let has_cand_call = defs
+                .iter()
+                .any(|&f| fn_contains_candidate_call(&compiler.ast, f, &self.method_definitions));
+            let not_equiv = defs.len() > 1 && !self.all_definitions_equivalent(compiler, defs);
+            let not_inl = not_equiv || self.any_definitions_not_inlineable(compiler, defs);
+            let first = defs[0];
+            let is_trivial = if not_inl {
+                false
+            } else {
+                let returned = Self::returned_expression(&compiler.ast, first);
+                returned.is_some_and(|r| {
+                    (Self::is_property_tree(&compiler.ast, r)
+                        && !first.is_arrow_function(&compiler.ast))
+                        || NodeUtil::is_literal_value(&compiler.ast, r, false)
+                }) || (returned.is_none() && Self::is_empty_method(&compiler.ast, first))
+            };
+            if !not_inl && is_trivial {
+                currently_inlineable_count += 1;
+                verified_names.push(name.clone());
+            } else if !has_cand_call {
+                evict.push((name.clone(), not_inl));
+            }
+        }
+        if currently_inlineable_count == 0 {
+            return;
+        }
+        for name in verified_names {
+            if let Some(entry) = self.method_definitions.get_mut(&name) {
+                entry.1 = self.mutation_epoch;
+            }
+        }
+        for (name, mark_non_inlineable) in evict {
+            self.method_definitions.remove(&name);
+            if mark_non_inlineable {
+                self.non_inlineable_properties.insert(name);
+            }
+        }
+        if self.method_definitions.is_empty() {
+            return;
+        }
+        let mut bloom = [0u64; 64];
+        let mut cand_pool = IsmPoolBitSet::default();
+        for (name, bit) in &cand_keys {
+            if self.method_definitions.contains_key(name) {
+                bloom[(*bit >> 6) as usize] |= 1u64 << (*bit & 63);
+                cand_pool.insert(name);
+            }
+        }
+
         let mut inliner = InlineTrivialAccessors {
             outer: self,
             name_bloom: bloom,
+            cand_pool: Some(cand_pool),
             current_script: None,
             current_node: None,
         };
@@ -2148,6 +2327,7 @@ impl InlineSimpleMethods {
 struct InlineTrivialAccessors<'a> {
     outer: &'a mut InlineSimpleMethods,
     name_bloom: [u64; 64],
+    cand_pool: Option<IsmPoolBitSet>,
     current_script: Option<NodeId>,
     current_node: Option<NodeId>,
 }
@@ -2235,6 +2415,11 @@ impl InlineTrivialAccessors<'_> {
             return;
         }
         let call_name_ref = callee.get_string_ref(compiler);
+        if let Some(pool) = &self.cand_pool
+            && !pool.may_contain(call_name_ref)
+        {
+            return;
+        }
         let bit = name_bloom_bit(call_name_ref);
         if (self.name_bloom[(bit >> 6) as usize] & (1u64 << (bit & 63))) == 0 {
             return;

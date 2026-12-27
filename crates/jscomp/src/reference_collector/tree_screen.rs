@@ -177,10 +177,31 @@ impl Items {
         (i, seen)
     }
 
+    pub(super) fn with_capacity(cap: usize) -> Self {
+        Self {
+            items: Vec::with_capacity(cap),
+            index: Some(LookupMap::with_capacity(cap)),
+        }
+    }
+
     pub(super) fn len(&self) -> usize {
         self.items.len()
     }
+
+    /// Rust-only (performance divergence): total source character length of top-level items
+    /// (`parent == NONE`), avoiding double-counting nested functions, to gate parallel spawn
+    /// thresholds on actual work volume.
+    pub(super) fn top_level_chars(&self, ast: &Ast) -> usize {
+        self.items
+            .iter()
+            .filter(|item| item.parent == NONE)
+            .map(|item| item.fn_node.get_length(ast).max(0) as usize)
+            .sum()
+    }
 }
+
+/// Freshly collected `FunctionBodySites` for a large body pre-scheduled before DAG leaves.
+type PrecollectedSites = (NodeId, u32, Option<Arc<FunctionBodySites>>);
 
 /// What screening one item gave.
 #[derive(Default)]
@@ -226,23 +247,117 @@ impl<'a> TreeScreener<'a> {
     /// below them, then each function as soon as those are done, on the thread that did the last.
     pub(super) fn run(&self, list: &Items, threads: usize) -> Outcome {
         let items = &list.items;
+        if items.is_empty() {
+            return Outcome::default();
+        }
+        if threads < 2 {
+            // Rust-only (performance divergence): fast serial path with zero atomics and zero
+            // `OnceLock` overhead. Walk from leaves upward using a plain `u32` waiting array.
+            let mut waiting: Vec<u32> = items.iter().map(|item| item.kids).collect();
+            let mut done: Vec<Option<Done>> = (0..items.len()).map(|_| None).collect();
+            for leaf in 0..items.len() as u32 {
+                if items[leaf as usize].kids != 0 {
+                    continue;
+                }
+                let mut i = leaf;
+                loop {
+                    let result = self.screen_item_serial(list, &done, i);
+                    done[i as usize] = Some(result);
+                    i = items[i as usize].parent;
+                    if i == NONE {
+                        break;
+                    }
+                    waiting[i as usize] -= 1;
+                    if waiting[i as usize] != 0 {
+                        break;
+                    }
+                }
+            }
+            let done: Vec<Done> = done
+                .into_iter()
+                .map(|d| d.expect("every item is screened"))
+                .collect();
+            let clean: Vec<bool> = done.iter().map(|d| d.screened.is_some()).collect();
+            let mut outcome = Outcome::default();
+            for (item, done) in items.iter().zip(done) {
+                outcome.sites.extend(done.sites);
+                if item.parent == NONE || !clean[item.parent as usize] {
+                    outcome.screened.push((item.fn_node, done.screened));
+                    outcome.screened.extend(done.nested);
+                }
+            }
+            return outcome;
+        }
         let leaves: Vec<u32> = (0..items.len() as u32)
             .filter(|&i| items[i as usize].kids == 0)
             .collect();
         let waiting: Vec<AtomicU32> = items.iter().map(|item| AtomicU32::new(item.kids)).collect();
         let done: Vec<OnceLock<Done>> = items.iter().map(|_| OnceLock::new()).collect();
-        let work = |_: usize, &leaf: &u32| -> Option<()> {
-            let mut i = leaf;
-            loop {
-                let result = self.screen_item(list, &done, i);
-                let _ = done[i as usize].set(result);
-                i = items[i as usize].parent;
-                if i == NONE || waiting[i as usize].fetch_sub(1, Ordering::AcqRel) != 1 {
-                    return None;
+        // Rust-only (performance divergence): pre-collect missing `FunctionBodySites` for large
+        // non-leaf bodies (e.g. giant top-level IIFEs) in the same parallel wave as the leaves,
+        // queued LPT-first so they never form a serial tail after the DAG converges on the root.
+        let mut large_bodies: Vec<(u32, NodeId, u32, usize)> = Vec::new();
+        for (i, item) in items.iter().enumerate() {
+            if item.kids > 0
+                && let Some(body) = item.fn_node.get_last_child(self.ast)
+                && body.is_block(self.ast)
+                && body.has_children(self.ast)
+            {
+                let len = body.get_length(self.ast).max(0) as usize;
+                if len >= 32_000 {
+                    let (stamp, kept) = self.kept_sites(body);
+                    if kept.is_none() {
+                        large_bodies.push((i as u32, body, stamp, len));
+                    }
                 }
             }
+        }
+        large_bodies.sort_unstable_by_key(|a| std::cmp::Reverse(a.3));
+        let precollected: Vec<OnceLock<PrecollectedSites>> = if large_bodies.is_empty() {
+            Vec::new()
+        } else {
+            items.iter().map(|_| OnceLock::new()).collect()
         };
-        crate::parallel_parse::run_scoped_indexed("closure-leafscreen", threads, &leaves, work);
+        // Rust-only (performance divergence): chunk consecutive leaves so sibling functions stay
+        // on the same core, avoiding atomic `next.fetch_add(1)` contention and `waiting`/`done`
+        // cache-line bouncing across workers.
+        enum WorkUnit<'w> {
+            LargeBody(u32, NodeId, u32),
+            LeafChunk(&'w [u32]),
+        }
+        let chunk_size = (leaves.len() / (threads * 8)).clamp(16, 64);
+        let mut units: Vec<WorkUnit<'_>> =
+            Vec::with_capacity(large_bodies.len() + leaves.len().div_ceil(chunk_size));
+        for &(item_idx, body, stamp, _) in &large_bodies {
+            units.push(WorkUnit::LargeBody(item_idx, body, stamp));
+        }
+        for slice in leaves.chunks(chunk_size) {
+            units.push(WorkUnit::LeafChunk(slice));
+        }
+        let work = |_: usize, unit: &WorkUnit<'_>| -> Option<()> {
+            match *unit {
+                WorkUnit::LargeBody(item_idx, body, stamp) => {
+                    let fresh = self.collect_sites(body);
+                    let _ = precollected[item_idx as usize].set((body, stamp, fresh));
+                }
+                WorkUnit::LeafChunk(slice) => {
+                    for &leaf in slice {
+                        let mut i = leaf;
+                        loop {
+                            let result = self.screen_item(list, &done, &precollected, i);
+                            let _ = done[i as usize].set(result);
+                            i = items[i as usize].parent;
+                            if i == NONE || waiting[i as usize].fetch_sub(1, Ordering::AcqRel) != 1
+                            {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            None
+        };
+        crate::parallel_parse::run_scoped_indexed("closure-leafscreen", threads, &units, work);
 
         let done: Vec<Done> = done
             .into_iter()
@@ -261,7 +376,28 @@ impl<'a> TreeScreener<'a> {
         outcome
     }
 
-    fn screen_item(&self, list: &Items, done: &[OnceLock<Done>], i: u32) -> Done {
+    fn screen_item_serial(&self, list: &Items, done: &[Option<Done>], i: u32) -> Done {
+        self.screen_item_with(list, i, None, |idx| done[idx].as_ref())
+    }
+
+    fn screen_item(
+        &self,
+        list: &Items,
+        done: &[OnceLock<Done>],
+        precollected: &[OnceLock<PrecollectedSites>],
+        i: u32,
+    ) -> Done {
+        let pre = precollected.get(i as usize).and_then(OnceLock::get);
+        self.screen_item_with(list, i, pre, |idx| done[idx].get())
+    }
+
+    fn screen_item_with<'b>(
+        &self,
+        list: &Items,
+        i: u32,
+        precollected: Option<&PrecollectedSites>,
+        get_done: impl Fn(usize) -> Option<&'b Done>,
+    ) -> Done {
         let item = &list.items[i as usize];
         let ast = self.ast;
         let mut result = Done::default();
@@ -273,12 +409,17 @@ impl<'a> TreeScreener<'a> {
         }
         let mut sites = None;
         if body.has_children(ast) {
-            let (stamp, kept) = self.kept_sites(body);
-            sites = kept.unwrap_or_else(|| {
-                let fresh = self.collect_sites(body);
-                result.sites = Some((body, stamp, fresh.clone()));
-                fresh
-            });
+            if let Some((pre_body, stamp, fresh)) = precollected {
+                result.sites = Some((*pre_body, *stamp, fresh.clone()));
+                sites = fresh.clone();
+            } else {
+                let (stamp, kept) = self.kept_sites(body);
+                sites = kept.unwrap_or_else(|| {
+                    let fresh = self.collect_sites(body);
+                    result.sites = Some((body, stamp, fresh.clone()));
+                    fresh
+                });
+            }
         }
         if !item.screen {
             return result;
@@ -306,7 +447,7 @@ impl<'a> TreeScreener<'a> {
                     }
                 }
             };
-            match index.and_then(|index| done[index].get()) {
+            match index.and_then(&get_done) {
                 Some(done) => done
                     .screened
                     .as_ref()
@@ -406,43 +547,48 @@ impl<'a> TreeScreener<'a> {
                 jump_free: true,
             });
         }
-        if !*TREES
-            || (sites.declares_in_nested_scopes
-                && (sites.nested_names_escape || !self.env.normalized))
-        {
+        if !*TREES {
             return None;
         }
+        let mut any_not_clean =
+            sites.declares_in_nested_scopes && (sites.nested_names_escape || !self.env.normalized);
         enum Found<'k> {
             Kid(Kid<'k>),
             /// The index in the list of the functions screened here.
             Nested(usize),
         }
-        // First what costs nothing: most functions that are not clean hold one that is not.
+        // First what costs nothing: check every direct child delegate. Even when one child is
+        // already `NotClean`, keep collecting any `Unknown` sibling functions (previously hidden
+        // inside a clean parent) so the worker screens them into `nested` in parallel instead of
+        // leaving them for serial `screen_and_keep` on the compiler thread.
         let mut functions: Vec<(NodeId, Option<Found<'_>>)> = Vec::new();
         for site in &sites.sites {
             if let SiteKind::Delegate(n) = site.decode() {
                 if !n.is_function(ast) {
-                    return None;
+                    any_not_clean = true;
+                    continue;
                 }
                 let found = match state(n) {
                     KidState::Clean(kid) => Some(Found::Kid(kid)),
-                    KidState::NotClean => return None,
+                    KidState::NotClean => {
+                        any_not_clean = true;
+                        continue;
+                    }
                     KidState::Unknown => None,
                 };
                 functions.push((n, found));
             }
         }
         let mut own: Vec<(NodeId, Option<Screened>)> = Vec::new();
-        let mut all_clean = true;
+        let mut all_clean = !any_not_clean;
         for (n, found) in &mut functions {
             if found.is_none() {
                 let screened = self.screen_nested(*n, nested);
-                all_clean = screened.is_some();
+                if screened.is_none() {
+                    all_clean = false;
+                }
                 *found = Some(Found::Nested(own.len()));
                 own.push((*n, screened));
-                if !all_clean {
-                    break;
-                }
             }
         }
         let screened = all_clean
@@ -578,22 +724,9 @@ impl<'a> Walk<'a> {
         let mut decls: Vec<(NodeId, bool)> = Vec::new();
         let mut flag_sensitive = false;
         if !matches!(env.kind, LeafScreen::FreeReferencesOnly | LeafScreen::None) {
-            let is_local = |name: NodeId| {
-                walk.by_spelling
-                    .get(name.get_string_ref(ast))
-                    .map(|&slot| walk.slots[slot as usize])
-                    .is_some_and(|slot| slot.binding != Binding::Free && slot.scope.is_none())
-            };
             for (&declaration, refs) in declared.iter().zip(&walk.refs) {
                 let is_constant = is_decl_constant(ast, declaration);
-                if !leaf_screen::is_refused_in(
-                    ast,
-                    env,
-                    is_constant,
-                    refs,
-                    &is_local,
-                    &mut flag_sensitive,
-                ) {
+                if !leaf_screen::is_refused_in(ast, env, is_constant, refs, &mut flag_sensitive) {
                     return None;
                 }
                 decls.push((declaration, is_constant));
@@ -1063,18 +1196,22 @@ mod tests {
         ));
         let (_, screened) = screen("function f() { var x = a.b; g(() => {}); return x; }", true);
         assert!(screened.unwrap().flag_sensitive);
-        // An alias of a variable of the function.
+        // An alias assigned twice is refused without looking up the aliased variable, even when
+        // it names a variable declared outside the function.
         assert!(clean(
             "function f(p) { var x = p; x = a(x, p); return () => { return x; }; }"
         ));
         assert!(!clean(
             "function f(p) { var x = p; a(x, p); return () => { return x; }; }"
         ));
-        assert!(!clean(
+        assert!(clean(
             "function f(p) { var x = q; x = a(x, p); return () => { return x; }; }"
         ));
-        // The analysis looks the alias up in the scope of `x`, which does not have `y`.
         assert!(!clean(
+            "function f(p) { var x = q; a(x, p); return () => { return x; }; }"
+        ));
+        // Assigned twice (`x = y` and `x = a(...)`): refused immediately without looking up `y`.
+        assert!(clean(
             "function f() { var x; if (a) { let y = b(); x = y; y.c = 1; } else { x = a(() => {}); } return x; }"
         ));
     }

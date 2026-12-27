@@ -49,19 +49,25 @@ use super::{
     typed_externs::{Data, Mode, log_outcome},
 };
 use crate::abstract_compiler::AbstractCompiler;
+use crate::serialization::js_type_color_id_hasher::JSTypeColorIdHasher;
 use closure_jstype::{
     TypeId,
+    function_type::FunctionType,
+    js_type::{JSType, WithSourceRef},
+    js_type_class::JSTypeClass,
     js_type_registry::{
         extern_changes::ExternTypes, extern_checks::Docs, extern_inference::InferenceBefore,
         snapshot::Writer,
     },
-    property::{Property, PropertyId},
+    object_type::ObjectType,
+    property::{Property, PropertyAccessAnnotations, PropertyId},
 };
 use closure_rhino::{
-    fast_hash::LookupMap,
+    fast_hash::{LookupMap, LookupSet},
     js_string::JsString,
     jsdoc_info::JSDocInfo,
     node::{Ast, NodeId},
+    token::Token,
 };
 use std::sync::{Arc, OnceLock};
 
@@ -299,11 +305,31 @@ pub(crate) fn infer_jsdoc(compiler: &mut AbstractCompiler) {
         let doc = node(&mut r);
         registry.set_extern_type_doc(t, doc);
     }
-    let mut number = 0;
+    let mut number = 0u32;
+    let mut place = 0usize;
     for _ in 0..r.u() {
         number += r.u() as u32;
-        let doc = node(&mut r);
-        registry.set_extern_property_doc(ids.property_at(number), doc);
+        let code = r.u() as usize;
+        if code != 0 {
+            place = code - 1;
+        }
+        let offset = r.u() as u32;
+        let doc = checks
+            .segment
+            .layout
+            .node_at(place, offset)
+            .get_jsdoc_info(ast)
+            .unwrap();
+        registry.set_extern_property_doc_plain(ids.property_at(number), doc);
+    }
+    let mut ann_number = 0u32;
+    for _ in 0..r.u() {
+        ann_number += r.u() as u32;
+        let bits = r.u() as u8;
+        registry.note_extern_property_access_annotations(
+            ids.property_at(ann_number),
+            PropertyAccessAnnotations::from_bits(bits),
+        );
     }
     assert!(r.at_end(), "extern checks: trailing data");
     for &(property, node) in &checks.stubs {
@@ -525,14 +551,32 @@ impl Watched {
             w.u(u64::from(offset));
         }
         w.u(added.properties.len() as u64);
-        let mut last = 0;
+        let mut last = 0u32;
+        let mut last_place = usize::MAX;
+        let mut ann_entries: Vec<(u32, u8)> = Vec::new();
         for (p, doc) in &added.properties {
             let number = ids.property_number(*p).unwrap();
             w.u(u64::from(number - last));
             last = number;
             let (place, offset) = node_of(doc);
-            w.u(place as u64);
+            if place == last_place {
+                w.u(0);
+            } else {
+                w.u(place as u64 + 1);
+                last_place = place;
+            }
             w.u(u64::from(offset));
+            let flags = PropertyAccessAnnotations::from_info(doc);
+            if flags != PropertyAccessAnnotations::default() {
+                ann_entries.push((number, flags.to_bits()));
+            }
+        }
+        w.u(ann_entries.len() as u64);
+        let mut last_ann = 0u32;
+        for (number, bits) in ann_entries {
+            w.u(u64::from(number - last_ann));
+            last_ann = number;
+            w.u(u64::from(bits));
         }
         let docs = w.finish();
         let mut w = self.writer(compiler);
@@ -587,7 +631,14 @@ impl Watched {
             self.fail("a constant of a type of the program");
         }
         let section = w.finish();
-        self.finish(compiler, "access controls", &section, |data| data.constants);
+        let capture = self.capture;
+        let checks = self.finish(compiler, "access controls", &section, |data| data.constants);
+        if capture {
+            let colors = encode_extern_colors_section(compiler, &checks.segment);
+            if let Some(Some(data)) = &mut compiler.typed_externs.capture {
+                Data::add_section(data, &colors);
+            }
+        }
     }
 
     /// Adds the section to the data or compares it.
@@ -646,4 +697,144 @@ pub(crate) struct Checked {
     pub(crate) types: usize,
     pub(crate) properties: usize,
     pub(crate) state: Vec<String>,
+}
+
+/// Rust-only (performance divergence): builds Section 11 (`colors`) of `typed_externs.bin`,
+/// containing:
+/// 1. Precomputed `ColorId`s for all named non-module bundled extern object types (so cold CLI
+///    runs skip ~5,150 FarmHash64 hashes in `JSTypeReconserializer::record_object_type`).
+/// 2. The unique first-occurrence property node offsets in the 128 unchanged bundled extern
+///    scripts (so `ConvertTypesToColors::gather_and_convert` skips collecting & deduplicating
+///    ~26,500 extern property tokens on every compile).
+fn encode_extern_colors_section(compiler: &mut AbstractCompiler, segment: &Segment) -> Vec<u8> {
+    let (reg, ast) = compiler.get_type_registry_and_ast();
+    let ids = reg.extern_ids().expect("extern_ids").clone();
+    let total_extern_types = (ids.types + ids.resolved_types.len() as u32) as usize;
+    let hasher = JSTypeColorIdHasher::new(reg);
+    let mut index_table: Vec<u16> = vec![0; total_extern_types];
+    let mut unique_map: LookupMap<i64, u16> = LookupMap::with_capacity(6144);
+    let mut unique_ids: Vec<i64> = Vec::with_capacity(6144);
+    for (norm_idx, slot_out) in index_table.iter_mut().enumerate() {
+        let t = if (norm_idx as u32) < ids.types {
+            TypeId(norm_idx as u32)
+        } else {
+            TypeId(ids.resolved_types.start + norm_idx as u32 - ids.types)
+        };
+        let cacheable = match t.get_type_class(reg) {
+            JSTypeClass::FUNCTION => {
+                !t.is_unknown_type(reg, ast)
+                    && t.get_canonical_representation(reg).is_none()
+                    && (t.has_instance_type(reg) || t.get_closure_primitive(reg).is_some())
+                    && t.get_reference_name(reg).is_some()
+                    && WithSourceRef::get_goog_module_id(t, reg).is_none()
+            }
+            JSTypeClass::INSTANCE_OBJECT => {
+                !t.is_unknown_type(reg, ast)
+                    && t.get_constructor(reg).is_some_and(|c| {
+                        c.get_reference_name(reg).is_some()
+                            && WithSourceRef::get_goog_module_id(c, reg).is_none()
+                    })
+            }
+            JSTypeClass::PROTOTYPE_OBJECT => {
+                !t.is_unknown_type(reg, ast)
+                    && t.get_reference_name(reg).is_some()
+                    && t.get_owner_function(reg)
+                        .is_none_or(|o| WithSourceRef::get_goog_module_id(o, reg).is_none())
+            }
+            JSTypeClass::ENUM => {
+                !t.is_unknown_type(reg, ast)
+                    && t.get_reference_name(reg).is_some()
+                    && WithSourceRef::get_goog_module_id(t, reg).is_none()
+            }
+            _ => false,
+        };
+        if !cacheable {
+            continue;
+        }
+        let raw_id = hasher.hash_object_type(reg, ast, t).right_aligned();
+        let slot = if let Some(&existing) = unique_map.get(&raw_id) {
+            existing
+        } else {
+            assert!(
+                unique_ids.len() < u16::MAX as usize,
+                "too many unique extern ColorIds"
+            );
+            unique_ids.push(raw_id);
+            let slot = unique_ids.len() as u16;
+            unique_map.insert(raw_id, slot);
+            slot
+        };
+        *slot_out = slot;
+    }
+
+    let mut part1 = Vec::with_capacity(8 + index_table.len() * 2 + unique_ids.len() * 8);
+    part1.extend_from_slice(&(total_extern_types as u32).to_le_bytes());
+    part1.extend_from_slice(&(unique_ids.len() as u32).to_le_bytes());
+    for slot in index_table {
+        part1.extend_from_slice(&slot.to_le_bytes());
+    }
+    for raw_id in unique_ids {
+        part1.extend_from_slice(&raw_id.to_le_bytes());
+    }
+
+    // Part 2: unique first-occurrence property node offsets in each loaded bundled extern script.
+    let ast: &Ast = compiler;
+    let mut seen_props: LookupSet<JsString> = LookupSet::with_capacity(9000);
+    let mut w = Writer::new();
+    let scripts = &segment.layout.scripts;
+    let ranges = segment.layout.ranges();
+    w.u(scripts.len() as u64);
+    let mut stack = Vec::new();
+    for (i, &script) in scripts.iter().enumerate() {
+        let (start, len) = ranges[i];
+        let end = start + len;
+        let mut offsets: Vec<u32> = Vec::new();
+        let mut stmt = script.get_first_child(ast);
+        while let Some(st) = stmt {
+            let idx = st.arena_index() as u32;
+            if idx >= start && idx < end {
+                stack.push(st);
+                while let Some(n) = stack.pop() {
+                    let is_prop = match n.get_token(ast) {
+                        Token::GETPROP | Token::OPTCHAIN_GETPROP => true,
+                        Token::STRING_KEY
+                        | Token::MEMBER_FUNCTION_DEF
+                        | Token::MEMBER_FIELD_DEF
+                        | Token::GETTER_DEF
+                        | Token::SETTER_DEF => !n.is_quoted_string_key(ast),
+                        _ => false,
+                    };
+                    if is_prop {
+                        let s = n.get_string_ref(ast);
+                        if !seen_props.contains(s) {
+                            seen_props.insert(s.clone());
+                            let n_idx = n.arena_index() as u32;
+                            debug_assert!(n_idx >= start && n_idx < end);
+                            offsets.push(n_idx - start);
+                        }
+                    }
+                    let mut child = n.get_last_child(ast);
+                    while let Some(c) = child {
+                        stack.push(c);
+                        child = c.get_previous(ast);
+                    }
+                }
+            }
+            stmt = st.get_next(ast);
+        }
+        offsets.sort_unstable();
+        w.u(offsets.len() as u64);
+        let mut last = 0u32;
+        for off in offsets {
+            w.u(u64::from(off - last));
+            last = off;
+        }
+    }
+    let part2 = w.finish();
+
+    let mut section = Vec::with_capacity(4 + part1.len() + part2.len());
+    section.extend_from_slice(&(part1.len() as u32).to_le_bytes());
+    section.extend_from_slice(&part1);
+    section.extend_from_slice(&part2);
+    section
 }

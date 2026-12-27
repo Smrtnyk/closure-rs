@@ -223,9 +223,21 @@ struct CleanSubtree {
     screened_kind: u8,
 }
 
+/// Rust-only (performance divergence): shared singleton `Arc<FreeSites>` for clean functions
+/// with zero free names and zero absent names, eliminating ~15K+ heap allocations on large bundles.
+static EMPTY_FREE_SITES: LazyLock<Arc<FreeSites>> =
+    LazyLock::new(|| Arc::new(FreeSites::default()));
+
+#[inline]
+pub(super) fn empty_free_sites() -> Arc<FreeSites> {
+    Arc::clone(&EMPTY_FREE_SITES)
+}
+
 /// Rust-only (performance divergence): outcome of probing `CleanSubtreeCache` for a function.
 pub(super) enum CacheLookup {
     Clean(Arc<FreeSites>, u8),
+    /// Clean entry with zero `first_names` and zero `absent_names`, avoiding `Arc::clone`/`drop`.
+    CleanEmpty(u8, bool),
     ScreenedNegative,
     Miss,
 }
@@ -239,6 +251,9 @@ pub(super) enum Peek<'a> {
 
 /// How a behavior's kept clean functions are found in the compiler.
 pub type CacheOf = fn(&mut AbstractCompiler) -> &mut CleanSubtreeCache;
+
+/// Tracked `(declaration_node, is_constant)` pairs for flag-only cache survival.
+pub(crate) type CheckedDecls = Box<[(NodeId, bool)]>;
 
 /// The kept clean functions of one behavior.
 #[derive(Default)]
@@ -258,6 +273,15 @@ pub struct CleanSubtreeCache {
     /// pass on this cache so subsequent runs query `SyntacticScopeCache::nodes_changed_since` directly
     /// without losing changed functions to intervening `SitesOnly` passes (e.g. `collapseObjectLiterals`).
     last_screen_mark: Option<ChangeMark>,
+    /// Rust-only (performance divergence): `ast.node_count()` recorded alongside `last_screen_mark`
+    /// so incremental `PrecomputePlan::LeafScreen` scans only newly-allocated arena slots
+    /// (`prev..now`) for cloned/inserted functions instead of walking entire changed `SCRIPT` ASTs.
+    last_screen_node_count: usize,
+    /// Rust-only (performance divergence): `screened_kind == 0` functions evicted by
+    /// `evict_flag_sensitive` since `last_screen_mark`, so the next `PrecomputePlan::LeafScreen`
+    /// re-screens only those evicted functions (plus structurally changed nodes) instead of all
+    /// 50K+ functions in the program.
+    evicted_since_mark: Vec<NodeId>,
 }
 
 #[inline]
@@ -301,8 +325,19 @@ impl CleanSubtreeCache {
     }
 
     #[inline]
-    pub(super) fn set_last_screen_mark(&mut self, mark: ChangeMark) {
+    pub(super) fn last_screen_node_count(&self) -> usize {
+        self.last_screen_node_count
+    }
+
+    #[inline]
+    pub(super) fn set_last_screen_mark(&mut self, mark: ChangeMark, node_count: usize) {
         self.last_screen_mark = Some(mark);
+        self.last_screen_node_count = node_count;
+    }
+
+    #[inline]
+    pub(super) fn take_evicted_since_mark(&mut self) -> Vec<NodeId> {
+        std::mem::take(&mut self.evicted_since_mark)
     }
 
     pub(crate) fn clear(&mut self) {
@@ -310,30 +345,34 @@ impl CleanSubtreeCache {
         self.present.clear();
         self.screened_decls.clear();
         self.last_screen_mark = None;
+        self.last_screen_node_count = 0;
+        self.evicted_since_mark.clear();
     }
 
     /// Rust-only (performance divergence): drops only flag-/side-effect-sensitive entries
     /// (`screened_kind == 0`) while retaining flag-insensitive clean entries (`1`, `2`) and
     /// negative screen markers (`3`, `4`) when only side-effect analyzer settings changed (e.g.
-    /// `accessor_summary` or `has_reg_exp_global_references`).
+    /// `accessor_summary` or `has_reg_exp_global_references`). Records evicted nodes into
+    /// `evicted_since_mark` instead of clearing `last_screen_mark` so the next incremental
+    /// `PrecomputePlan::LeafScreen` does not re-screen the entire AST.
     pub(crate) fn evict_flag_sensitive(&mut self) {
         let present = &mut self.present;
-        let mut evicted_any = false;
+        let track_evicted = self.last_screen_mark.is_some();
+        let evicted = &mut self.evicted_since_mark;
         self.entries.retain(|&fn_node, entry| {
             if entry.screened_kind == 0 {
                 let idx = fn_node.arena_index();
                 if let Some(w) = present.get_mut(idx >> 6) {
                     *w &= !(1u64 << (idx & 63));
                 }
-                evicted_any = true;
+                if track_evicted {
+                    evicted.push(fn_node);
+                }
                 false
             } else {
                 true
             }
         });
-        if evicted_any {
-            self.last_screen_mark = None;
-        }
     }
 
     #[inline]
@@ -360,8 +399,227 @@ impl CleanSubtreeCache {
     ) -> Option<(Arc<FreeSites>, u8)> {
         match Self::lookup_if(compiler, cache, fn_node, true) {
             CacheLookup::Clean(free, kind) => Some((free, kind)),
+            CacheLookup::CleanEmpty(kind, _) => Some((Arc::clone(&EMPTY_FREE_SITES), kind)),
             CacheLookup::ScreenedNegative | CacheLookup::Miss => None,
         }
+    }
+
+    /// Rust-only (performance divergence): borrows `(first_names, absent_names)` of a cached
+    /// clean function whose AST structure and kind still match `stamps` (ignoring flag-only
+    /// changes such as `SIDE_EFFECT_FLAGS` or `CONSTANT_VAR_FLAGS`). Used by
+    /// `InlineObjectLiterals` to skip non-candidate nested functions and accelerate global-hoisted
+    /// reachability scans across arbitrary nesting depth in O(free_names).
+    #[inline]
+    pub(crate) fn free_names_if_structurally_current(
+        &self,
+        ast: &Ast,
+        stamps: &SyntacticScopeCache,
+        fn_node: NodeId,
+    ) -> Option<(&[NodeId], &[NodeId])> {
+        if !self.has_entry(fn_node) {
+            return None;
+        }
+        let entry = self.entries.get(&fn_node)?;
+        let free = entry.free.as_deref()?;
+        let now = stamps.recorded_deep_stamp(fn_node);
+        if !now.structural_eq(entry.stamp)
+            || (entry.is_declaration, entry.is_expression, entry.is_arrow)
+                != fn_kind_fast(ast, fn_node)
+        {
+            return None;
+        }
+        Some((&free.first_names, &free.absent_names))
+    }
+
+    /// Rust-only (performance divergence): whether `fn_node` currently has a valid `Clean` entry
+    /// in this cache (without cloning `Arc<FreeSites>` or mutating the cache; caller has drained
+    /// pending AST changes).
+    #[inline]
+    pub(crate) fn is_clean_peek(
+        &self,
+        ast: &Ast,
+        stamps: &SyntacticScopeCache,
+        fn_node: NodeId,
+    ) -> bool {
+        matches!(self.peek(ast, stamps, fn_node), Peek::Clean(_))
+    }
+
+    /// Rust-only (performance divergence): returns `(flag_sensitive, checked_decls)` for a cached
+    /// clean function without draining stamps, used by `InlineVariables::after_visit_node` when a
+    /// top-level function in `Mode::LOCALS_ONLY` was skipped via `try_skip_clean_subtree`.
+    #[inline]
+    pub(crate) fn peek_flag_meta(&self, fn_node: NodeId) -> Option<(bool, CheckedDecls)> {
+        let entry = self.entries.get(&fn_node)?;
+        if entry.screened_kind >= 3 {
+            return None;
+        }
+        match entry.screened_kind {
+            0 => Some((true, Box::new([]))),
+            1 => Some((false, Box::new([]))),
+            2 => self
+                .screened_decls
+                .get(&fn_node)
+                .map(|d| (false, d.clone())),
+            _ => None,
+        }
+    }
+
+    /// Rust-only (performance divergence): O(1) lookup of a currently valid `Clean` entry for a
+    /// global-scope function in `Mode::LOCALS_ONLY` (`order_free_global_functions`), verifying any
+    /// `absent_names` (usually empty) without cloning `Arc<FreeSites>` or resolving
+    /// `free.first_names`.
+    pub(super) fn lookup_clean_for_locals_only(
+        compiler: &mut AbstractCompiler,
+        cache: CacheOf,
+        fn_node: NodeId,
+        enclosing_scope: crate::scope::ScopeId,
+    ) -> Option<(u8, CheckedDecls)> {
+        if !cache(compiler).has_entry(fn_node) {
+            return None;
+        }
+        let now_stamp = SyntacticScopeCache::deep_function_stamp(compiler, fn_node);
+        let now_kind = fn_kind_fast(&compiler.ast, fn_node);
+        let (screened_kind, need_decl_check, free_for_absent) = {
+            let entry = cache(compiler).entries.get(&fn_node)?;
+            if entry.screened_kind >= 3 {
+                return None;
+            }
+            if (entry.is_declaration, entry.is_expression, entry.is_arrow) != now_kind
+                || !now_stamp.structural_eq(entry.stamp)
+            {
+                return None;
+            }
+            let exact = entry.stamp == now_stamp || entry.screened_kind == 1;
+            if !exact && entry.screened_kind != 2 {
+                return None;
+            }
+            let free = entry.free.as_ref().expect("clean entry has free sites");
+            let absent_arc = (!free.absent_names.is_empty()).then(|| Arc::clone(free));
+            (entry.screened_kind, !exact, absent_arc)
+        };
+        if let Some(free) = free_for_absent {
+            for &name in &free.absent_names {
+                if enclosing_scope.get_var_of_node(compiler, name).is_some() {
+                    return None;
+                }
+            }
+        }
+        let decls: Box<[(NodeId, bool)]> = if screened_kind == 2 {
+            let decls = cache(compiler).screened_decls.get(&fn_node)?.clone();
+            if need_decl_check {
+                if !decls.iter().all(|&(decl, was_const)| {
+                    super::leaf_screen::is_decl_constant(&compiler.ast, decl) == was_const
+                }) {
+                    return None;
+                }
+                if let Some(entry) = cache(compiler).entries.get_mut(&fn_node) {
+                    entry.stamp = now_stamp;
+                }
+            }
+            decls
+        } else {
+            Box::new([])
+        };
+        Some((screened_kind, decls))
+    }
+
+    #[inline]
+    pub(super) fn reserve_entries(&mut self, additional: usize) {
+        self.entries.reserve(additional);
+    }
+
+    /// Rust-only (performance divergence): fast-path lookup when `PrecomputePlan::LeafScreen`
+    /// already validated and evicted every changed entry since `last_screen_mark` for this pass
+    /// (and `scope_exits_change_only_their_scopes` guarantees no unvisited function was mutated
+    /// during this pass). Checks only `has_entry`, `entries`, and O(1) `fn_kind_fast` with zero
+    /// `drain_changes`, `deep_function_stamp`, or `screened_decls` work.
+    #[inline]
+    pub(super) fn lookup_validated(
+        compiler: &mut AbstractCompiler,
+        cache: CacheOf,
+        fn_node: NodeId,
+        jump_free: bool,
+    ) -> CacheLookup {
+        let c = cache(compiler);
+        if !c.has_entry(fn_node) {
+            return CacheLookup::Miss;
+        }
+        let Some(entry) = c.entries.get(&fn_node) else {
+            return CacheLookup::Miss;
+        };
+        let entry_kind = (entry.is_declaration, entry.is_expression, entry.is_arrow);
+        let screened_kind = entry.screened_kind;
+        let entry_jump_free = entry.jump_free;
+        if fn_kind_fast(&compiler.ast, fn_node) != entry_kind {
+            return CacheLookup::Miss;
+        }
+        if screened_kind >= 3 {
+            return CacheLookup::ScreenedNegative;
+        }
+        if jump_free && !entry_jump_free {
+            return CacheLookup::Miss;
+        }
+        let free = cache(compiler)
+            .entries
+            .get(&fn_node)
+            .and_then(|e| e.free.as_ref())
+            .expect("clean entry has free sites");
+        if free.first_names.is_empty() && free.absent_names.is_empty() {
+            return CacheLookup::CleanEmpty(screened_kind, entry_jump_free);
+        }
+        CacheLookup::Clean(Arc::clone(free), screened_kind)
+    }
+
+    /// Rust-only (performance divergence): checks whether `fn_node` is missing or stale at the
+    /// already-drained stamps in `stamps`, refreshing `entry.stamp` in place on flag-only hits
+    /// (`screened_kind == 1 | 2 | 4`) and evicting stale entries immediately (clearing `present`
+    /// with zero `drain_changes` and zero `Arc::clone`). Returns `(is_miss, was_clean_entry)`.
+    pub(super) fn is_miss_or_evict_with_clean(
+        &mut self,
+        ast: &Ast,
+        stamps: &SyntacticScopeCache,
+        fn_node: NodeId,
+    ) -> (bool, bool) {
+        if !self.has_entry(fn_node) {
+            return (true, false);
+        }
+        let now = stamps.recorded_deep_stamp(fn_node);
+        let now_kind = fn_kind_fast(ast, fn_node);
+        let Some(entry) = self.entries.get_mut(&fn_node) else {
+            return (true, false);
+        };
+        let kind_ok = (entry.is_declaration, entry.is_expression, entry.is_arrow) == now_kind;
+        if kind_ok && entry.stamp == now {
+            return (false, false);
+        }
+        if kind_ok && now.structural_eq(entry.stamp) {
+            match entry.screened_kind {
+                1 | 4 => {
+                    entry.stamp = now;
+                    return (false, false);
+                }
+                2 => {
+                    let decls_ok = self.screened_decls.get(&fn_node).is_some_and(|decls| {
+                        decls
+                            .iter()
+                            .all(|&(d, was)| super::leaf_screen::is_decl_constant(ast, d) == was)
+                    });
+                    if decls_ok {
+                        entry.stamp = now;
+                        return (false, false);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let kind = entry.screened_kind;
+        let was_clean = kind < 3;
+        self.entries.remove(&fn_node);
+        self.clear_present(fn_node);
+        if kind == 2 {
+            self.screened_decls.remove(&fn_node);
+        }
+        (true, was_clean)
     }
 
     /// `lookup` without dropping a stale entry, from the change stamps as of the last
@@ -611,7 +869,11 @@ impl CleanSubtreeCache {
         screened_kind: u8,
         jump_free: bool,
     ) -> Arc<FreeSites> {
-        let free = Arc::new(free);
+        let free = if free.first_names.is_empty() && free.absent_names.is_empty() {
+            Arc::clone(&EMPTY_FREE_SITES)
+        } else {
+            Arc::new(free)
+        };
         let (is_declaration, is_expression, is_arrow) = fn_kind_fast(&compiler.ast, fn_node);
         let entry = CleanSubtree {
             stamp,

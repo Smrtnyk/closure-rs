@@ -308,23 +308,83 @@ impl ShardView {
 /// Rust-only: ids (`ColorId::right_aligned`) in ascending order, with their positions in the shard.
 type PreparedColorIds = &'static [(i64, u32)];
 
+/// Rust-only (performance divergence): 4096-bit (512-byte, L1-resident) Bloom filter over the
+/// pre-validated `runtime_libs.typedast` `ColorId` table, rejecting ~95% of direct colors in
+/// O(1) without binary-searching `PreparedColorIds`.
+struct PreparedColorBloom {
+    ptr: usize,
+    bits: [u64; 64],
+}
+
+static PREPARED_BLOOM: OnceLock<PreparedColorBloom> = OnceLock::new();
+
+#[inline]
+fn prepared_bloom_for(sorted: PreparedColorIds) -> Option<&'static [u64; 64]> {
+    let ptr = sorted.as_ptr() as usize;
+    let bloom = PREPARED_BLOOM.get_or_init(|| {
+        let mut bits = [0u64; 64];
+        for &(raw, _) in sorted {
+            let h = (raw as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            let b1 = (h >> 52) as usize;
+            let b2 = ((h >> 40) & 0xfff) as usize;
+            bits[b1 >> 6] |= 1u64 << (b1 & 63);
+            bits[b2 >> 6] |= 1u64 << (b2 & 63);
+        }
+        PreparedColorBloom { ptr, bits }
+    });
+    (bloom.ptr == ptr).then_some(&bloom.bits)
+}
+
+static REQUIRED_IDS_BLOOM: LazyLock<u64> = LazyLock::new(|| {
+    let mut mask = 0u64;
+    for id in color_registry::REQUIRED_IDS.iter() {
+        let h = (id.right_aligned() as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        mask |= 1u64 << (h >> 58);
+    }
+    mask
+});
+
+#[inline]
+fn is_required_id_fast(id: ColorId) -> bool {
+    let h = (id.right_aligned() as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    (*REQUIRED_IDS_BLOOM & (1u64 << (h >> 58))) != 0 && color_registry::REQUIRED_IDS.contains(&id)
+}
+
 /// Rust-only (performance divergence): finds the definition of a color in a shard.
 enum ColorIdIndex {
-    Prepared(PreparedColorIds),
+    Prepared(PreparedColorIds, Option<&'static [u64; 64]>),
     Computed(LookupMap<ColorId, u32>),
 }
 
 impl ColorIdIndex {
     fn of(shard: &ShardView) -> Self {
         let ids = shard.trimmed_offset_to_id.iter().copied();
-        shard
-            .prepared_index
-            .map_or_else(|| Self::Computed(ids.zip(0..).collect()), Self::Prepared)
+        shard.prepared_index.map_or_else(
+            || Self::Computed(ids.zip(0..).collect()),
+            |sorted| {
+                let bloom = (!sorted.is_empty())
+                    .then(|| prepared_bloom_for(sorted))
+                    .flatten();
+                Self::Prepared(sorted, bloom)
+            },
+        )
     }
+    #[inline]
     fn get(&self, id: ColorId) -> Option<u32> {
         match self {
-            Self::Prepared(sorted) => {
-                let found = sorted.binary_search_by_key(&id.right_aligned(), |&(id, _)| id);
+            Self::Prepared(sorted, bloom) => {
+                let raw = id.right_aligned();
+                if let Some(bits) = bloom {
+                    let h = (raw as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                    let b1 = (h >> 52) as usize;
+                    let b2 = ((h >> 40) & 0xfff) as usize;
+                    if (bits[b1 >> 6] & (1u64 << (b1 & 63))) == 0
+                        || (bits[b2 >> 6] & (1u64 << (b2 & 63))) == 0
+                    {
+                        return None;
+                    }
+                }
+                let found = sorted.binary_search_by_key(&raw, |&(id, _)| id);
                 found.ok().map(|i| sorted[i].1)
             }
             Self::Computed(map) => map.get(&id).copied(),
@@ -765,9 +825,11 @@ impl Builder {
         // definitions by color id.
         check_state!(shards.len() <= 1, "at most one shard with a direct one");
         let rt_len = shards.first().map_or(0, |s| s.types.get_type_list().len());
-        let rt_index = shards.first().map_or(ColorIdIndex::Prepared(&[]), |shard| {
-            ColorIdIndex::of(&shard.view)
-        });
+        let rt_index = shards
+            .first()
+            .map_or(ColorIdIndex::Prepared(&[], None), |shard| {
+                ColorIdIndex::of(&shard.view)
+            });
         if rt_len > 0 || !direct.color_ids.is_empty() {
             self.has_proto_rows = true;
         }
@@ -799,7 +861,7 @@ impl Builder {
                 rt_direct_ptr[rt_idx as usize] = ptr as u32;
                 direct_state[ptr] = 3;
             }
-            if color_registry::REQUIRED_IDS.contains(&id) {
+            if is_required_id_fast(id) {
                 required_to_direct.insert(id, ptr);
             }
         }
@@ -886,7 +948,11 @@ impl Builder {
             }
 
             fn resolve_direct_set(&mut self, pointers: &SmallPointerSet) -> IndexSet<Color> {
-                let mut set = IndexSet::default();
+                let len = pointers.len();
+                if len == 0 {
+                    return IndexSet::default();
+                }
+                let mut set = IndexSet::with_capacity_and_hasher(len, Default::default());
                 for ptr in pointers.iter() {
                     set.insert(self.resolve_direct(ptr as usize));
                 }

@@ -75,12 +75,13 @@ impl ModuleResolverBase {
     /// Rust-only (performance divergence): `locate` when the caller already computed
     /// `canonicalize_path(script_address, name)`.
     pub(crate) fn locate_canonicalized(&self, canonicalized_path: String) -> Option<String> {
-        let normalized_path = if ModuleLoader::is_ambiguous_identifier(&canonicalized_path) {
-            format!("/{canonicalized_path}")
-        } else {
-            canonicalized_path.clone()
-        };
-        if self.module_paths.contains(&normalized_path) {
+        let normalized_path: std::borrow::Cow<'_, str> =
+            if ModuleLoader::is_ambiguous_identifier(&canonicalized_path) {
+                std::borrow::Cow::Owned(format!("/{canonicalized_path}"))
+            } else {
+                std::borrow::Cow::Borrowed(&canonicalized_path)
+            };
+        if self.module_paths.contains(normalized_path.as_ref()) {
             return Some(canonicalized_path);
         }
         for root_path in &self.module_root_paths {

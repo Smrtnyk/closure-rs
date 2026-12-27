@@ -50,16 +50,73 @@ use crate::{
     template_type::TemplateType,
     templatized_type::TemplatizedType,
 };
-use closure_rhino::{check_state, node::Ast};
+use closure_rhino::{check_state, fast_hash::LookupMap, node::Ast};
 
 const POTENTIALLY_CYCLIC_RECURSION_DEPTH: usize = 20;
 const BIVARIANT_TYPES: [&str; 3] = ["Object", "IArrayLike", "Array"];
+
+/// Rust-only (performance divergence): inline linear cache for small cyclic subtype checks
+/// (`<= 16` entries) with an on-demand hash-code bucket index (`LookupMap<i32, Vec<usize>>`)
+/// so large structural/cyclic subtype checks avoid O(N²) linear scans.
+struct SubtypeCache {
+    entries: Vec<(CacheKey, MatchStatus)>,
+    buckets: Option<LookupMap<i32, Vec<usize>>>,
+}
+
+impl SubtypeCache {
+    fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+            buckets: None,
+        }
+    }
+
+    fn find(&self, reg: &mut JSTypeRegistry, ast: &Ast, key: &CacheKey) -> Option<usize> {
+        if let Some(buckets) = &self.buckets {
+            let indices = buckets.get(&key.hash_code())?;
+            for &i in indices {
+                let old = &self.entries[i].0;
+                if (old.left == key.left && old.right == key.right) || old.equals(reg, ast, key) {
+                    return Some(i);
+                }
+            }
+            None
+        } else {
+            for (i, (old, _)) in self.entries.iter().enumerate() {
+                if (old.left == key.left && old.right == key.right)
+                    || (old.hash_code() == key.hash_code() && old.equals(reg, ast, key))
+                {
+                    return Some(i);
+                }
+            }
+            None
+        }
+    }
+
+    fn push(&mut self, key: CacheKey, status: MatchStatus) -> usize {
+        let pos = self.entries.len();
+        let hash = key.hash_code();
+        self.entries.push((key, status));
+        if let Some(buckets) = &mut self.buckets {
+            buckets.entry(hash).or_default().push(pos);
+        } else if self.entries.len() > 16 {
+            let mut buckets: LookupMap<i32, Vec<usize>> =
+                LookupMap::with_capacity(self.entries.len());
+            for (i, (k, _)) in self.entries.iter().enumerate() {
+                buckets.entry(k.hash_code()).or_default().push(i);
+            }
+            self.buckets = Some(buckets);
+        }
+        pos
+    }
+}
+
 pub struct SubtypeChecker {
     initial_supertype: Option<TypeId>,
     initial_subtype: Option<TypeId>,
     is_using_structural_typing: Option<bool>,
     subtyping_mode: Option<SubtypingMode>,
-    subtype_cache: Option<Vec<(CacheKey, MatchStatus)>>,
+    subtype_cache: Option<Box<SubtypeCache>>,
     has_run: bool,
     recursion_depth: usize,
 }
@@ -144,7 +201,7 @@ impl SubtypeChecker {
         }
         if self.recursion_depth > POTENTIALLY_CYCLIC_RECURSION_DEPTH && self.subtype_cache.is_none()
         {
-            self.subtype_cache = Some(Vec::new());
+            self.subtype_cache = Some(Box::new(SubtypeCache::new()));
         }
         if self.subtype_cache.is_none() {
             self.recursion_depth += 1;
@@ -153,30 +210,22 @@ impl SubtypeChecker {
             return result;
         }
         let key = CacheKey::new(reg, subtype, supertype);
-        let mut position = None;
-        for (i, (old, _)) in self.subtype_cache.as_ref().unwrap().iter().enumerate() {
-            if (old.left == key.left && old.right == key.right)
-                || (old.hash_code() == key.hash_code() && old.equals(reg, ast, &key))
-            {
-                position = Some(i);
-                break;
-            }
-        }
+        let position = self.subtype_cache.as_ref().unwrap().find(reg, ast, &key);
         if let Some(position) = position {
-            let cached = self.subtype_cache.as_ref().unwrap()[position].1;
+            let cached = self.subtype_cache.as_ref().unwrap().entries[position].1;
             if cached == MatchStatus::PROCESSING {
-                self.subtype_cache.as_mut().unwrap()[position].1 = MatchStatus::MATCH;
+                self.subtype_cache.as_mut().unwrap().entries[position].1 = MatchStatus::MATCH;
                 return true;
             }
             return cached.subtype_value();
         }
-        let position = self.subtype_cache.as_ref().unwrap().len();
-        self.subtype_cache
+        let position = self
+            .subtype_cache
             .as_mut()
             .unwrap()
-            .push((key, MatchStatus::PROCESSING));
+            .push(key, MatchStatus::PROCESSING);
         let result = self.is_subtype_dispatching(reg, ast, subtype, supertype);
-        self.subtype_cache.as_mut().unwrap()[position].1 = MatchStatus::value_of(result);
+        self.subtype_cache.as_mut().unwrap().entries[position].1 = MatchStatus::value_of(result);
         result
     }
     // port: SubtypeChecker#isSubtypeDispatching

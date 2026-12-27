@@ -189,4 +189,41 @@ impl Base64VLQ {
         *pos = i;
         Self::from_vlq_signed(result)
     }
+
+    /// Rust-only (performance divergence): `decode` reading UTF-8/ASCII bytes directly from
+    /// `*pos`. Returns `Err(())` on out-of-bounds or invalid Base64 bytes so the caller falls
+    /// back to the exact Java UTF-16 path (preserving any Java exceptions).
+    #[inline(always)]
+    pub(crate) fn decode_bytes(bytes: &[u8], pos: &mut usize) -> Result<i32, ()> {
+        let mut i = *pos;
+        let &b0 = bytes.get(i).ok_or(())?;
+        let d0 = Base64::from_base64_byte(b0);
+        if d0 < 0 {
+            return Err(());
+        }
+        i += 1;
+        if (d0 & Self::VLQ_CONTINUATION_BIT) == 0 {
+            *pos = i;
+            return Ok(Self::from_vlq_signed(d0));
+        }
+        let mut result = d0 & Self::VLQ_BASE_MASK;
+        let mut shift = Self::VLQ_BASE_SHIFT;
+        loop {
+            let &b = bytes.get(i).ok_or(())?;
+            let mut digit = Base64::from_base64_byte(b);
+            if digit < 0 || shift >= 35 {
+                return Err(());
+            }
+            i += 1;
+            let continuation = (digit & Self::VLQ_CONTINUATION_BIT) != 0;
+            digit &= Self::VLQ_BASE_MASK;
+            result = result.wrapping_add(digit.wrapping_shl(shift));
+            shift = shift.wrapping_add(Self::VLQ_BASE_SHIFT);
+            if !continuation {
+                break;
+            }
+        }
+        *pos = i;
+        Ok(Self::from_vlq_signed(result))
+    }
 }

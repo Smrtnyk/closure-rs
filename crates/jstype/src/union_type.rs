@@ -58,10 +58,10 @@ use std::sync::Arc;
 
 const MAX_UNION_SIZE: usize = 30;
 pub(crate) struct UnionTypeData {
-    /// Rust-only (performance divergence): `Arc<UnionAlternates>` stores up to 4 alternates inline
-    /// inside the single `Arc` allocation (same 24-byte inner size as `Vec<TypeId>`, eliminating
-    /// the second heap allocation for 99%+ of JS unions) and spills larger unions to `Arc<[TypeId]>`.
-    pub(crate) alternates: Arc<UnionAlternates>,
+    /// Rust-only (performance divergence): `UnionAlternates` stores up to 4 alternates inline
+    /// directly inside `UnionTypeData` (zero heap allocation for 99%+ of JS unions) and spills
+    /// larger unions to `Arc<[TypeId]>`.
+    pub(crate) alternates: UnionAlternates,
     pub(crate) alternates_resolved_before_build: bool,
     pub(crate) resolved_alternates_at_last_build: i32,
 }
@@ -469,13 +469,13 @@ impl UnionTypeBuilder {
         // Rust-only (performance divergence): when the result collapses to a single type (and is
         // not rebuilding an existing union in place), return that `TypeId` directly with zero heap
         // allocation instead of allocating an `Arc` and immediately discarding it.
-        let single_or_multi: Result<TypeId, Arc<UnionAlternates>> =
+        let single_or_multi: Result<TypeId, UnionAlternates> =
             if let Some(wildcard) = self.get_native_wildcard_type(reg) {
                 if self.contains_void_type {
-                    Err(Arc::new(UnionAlternates::from_slice(&[
+                    Err(UnionAlternates::from_slice(&[
                         wildcard,
                         reg.get_native_type(JSTypeNative::VOID_TYPE),
-                    ])))
+                    ]))
                 } else {
                     Ok(wildcard)
                 }
@@ -486,9 +486,7 @@ impl UnionTypeBuilder {
             } else if self.alternates.len() == 1 {
                 Ok(self.alternates.as_slice()[0])
             } else {
-                Err(Arc::new(UnionAlternates::from_slice(
-                    self.alternates.as_slice(),
-                )))
+                Err(UnionAlternates::from_slice(self.alternates.as_slice()))
             };
         match single_or_multi {
             Ok(single) => {
@@ -496,7 +494,7 @@ impl UnionTypeBuilder {
                     fill_from_alternates(
                         target,
                         reg,
-                        Arc::new(UnionAlternates::from_slice(&[single])),
+                        UnionAlternates::from_slice(&[single]),
                         self.alternates_resolved_before_build,
                     );
                 }
@@ -538,7 +536,7 @@ impl UnionTypeBuilder {
 fn new(
     reg: &mut JSTypeRegistry,
     ast: &Ast,
-    alternates: Arc<UnionAlternates>,
+    alternates: UnionAlternates,
     alternates_resolved_before_build: bool,
 ) -> TypeId {
     check_state!(!alternates.is_empty());
@@ -569,7 +567,7 @@ fn data_mut(t: TypeId, reg: &mut JSTypeRegistry) -> &mut UnionTypeData {
 fn fill_from_alternates(
     t: TypeId,
     reg: &mut JSTypeRegistry,
-    final_alternates: Arc<UnionAlternates>,
+    final_alternates: UnionAlternates,
     alternates_resolved_before_build: bool,
 ) {
     check_state!(!data(t, reg).alternates_resolved_before_build);
@@ -606,6 +604,17 @@ impl UnionAlternates {
             Self::Heap(Arc::from(slice))
         }
     }
+
+    #[inline]
+    pub fn same_storage(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Inline(a, al), Self::Inline(b, bl)) => {
+                al == bl && a[..usize::from(*al)] == b[..usize::from(*bl)]
+            }
+            (Self::Heap(a), Self::Heap(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
 }
 impl std::ops::Deref for UnionAlternates {
     type Target = [TypeId];
@@ -617,9 +626,9 @@ impl std::ops::Deref for UnionAlternates {
         }
     }
 }
-impl AsRef<[TypeId]> for UnionAlternates {
+impl AsRef<UnionAlternates> for UnionAlternates {
     #[inline]
-    fn as_ref(&self) -> &[TypeId] {
+    fn as_ref(&self) -> &UnionAlternates {
         self
     }
 }
@@ -641,10 +650,10 @@ impl PartialEq for UnionAlternates {
 impl Eq for UnionAlternates {}
 
 /// Rust-only (performance divergence): inline snapshot of `data(t, reg).alternates` without
-/// triggering `rebuild_alternates_if_needed`, matching `data(t, reg).alternates.clone()`.
+/// triggering `rebuild_alternates_if_needed`.
 #[inline]
 fn alternates_snapshot(t: TypeId, reg: &JSTypeRegistry) -> UnionAlternates {
-    (*data(t, reg).alternates).clone()
+    data(t, reg).alternates.clone()
 }
 
 #[cold]
@@ -673,29 +682,38 @@ fn rebuild_alternates_if_needed(t: TypeId, reg: &mut JSTypeRegistry, ast: &Ast) 
     }
 }
 // port: UnionType#getAlternates
-pub fn get_alternates(t: TypeId, reg: &mut JSTypeRegistry, ast: &Ast) -> Arc<UnionAlternates> {
-    if !t.is_resolved(reg) && !data(t, reg).alternates_resolved_before_build {
-        rebuild_alternates_if_needed(t, reg, ast);
-    }
-    Arc::clone(&data(t, reg).alternates)
-}
-/// Rust-only (performance divergence): inline variant of `get_alternates` for hot read-only
-/// loops that do not observe `Arc` identity.
 #[inline]
-pub fn get_alternates_inline(t: TypeId, reg: &mut JSTypeRegistry, ast: &Ast) -> UnionAlternates {
+pub fn get_alternates(t: TypeId, reg: &mut JSTypeRegistry, ast: &Ast) -> UnionAlternates {
     if !t.is_resolved(reg) && !data(t, reg).alternates_resolved_before_build {
         rebuild_alternates_if_needed(t, reg, ast);
     }
     alternates_snapshot(t, reg)
 }
+/// Rust-only (performance divergence): alias of `get_alternates` for hot read-only loops.
+#[inline]
+pub fn get_alternates_inline(t: TypeId, reg: &mut JSTypeRegistry, ast: &Ast) -> UnionAlternates {
+    get_alternates(t, reg, ast)
+}
+/// Rust-only (performance divergence): borrows resolved union alternates without mutable
+/// registry access. Returns `None` if lazy alternate rebuilding is still required.
+#[inline]
+pub fn get_alternates_if_resolved(t: TypeId, reg: &JSTypeRegistry) -> Option<&[TypeId]> {
+    let d = data(t, reg);
+    if t.is_resolved(reg) || d.alternates_resolved_before_build {
+        Some(&d.alternates)
+    } else {
+        None
+    }
+}
 pub trait UnionType {
-    fn get_alternates(self, reg: &mut JSTypeRegistry, ast: &Ast) -> Arc<UnionAlternates>;
+    fn get_alternates(self, reg: &mut JSTypeRegistry, ast: &Ast) -> UnionAlternates;
     fn contains(self, reg: &mut JSTypeRegistry, ast: &Ast, type_: TypeId) -> bool;
     fn get_restricted_union(self, reg: &mut JSTypeRegistry, ast: &Ast, type_: TypeId) -> TypeId;
 }
 impl UnionType for TypeId {
     // port: UnionType#getAlternates
-    fn get_alternates(self, reg: &mut JSTypeRegistry, ast: &Ast) -> Arc<UnionAlternates> {
+    #[inline]
+    fn get_alternates(self, reg: &mut JSTypeRegistry, ast: &Ast) -> UnionAlternates {
         get_alternates(self, reg, ast)
     }
     // port: UnionType#contains

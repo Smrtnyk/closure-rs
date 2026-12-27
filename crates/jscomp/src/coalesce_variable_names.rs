@@ -163,16 +163,42 @@ impl Coloring {
     }
 }
 
+enum DirectVarLookup {
+    Small {
+        entries: [(u32, u8, u8); 12],
+        len: u8,
+    },
+    Map(LookupMap<JsString, (u8, u8)>),
+}
+
+impl DirectVarLookup {
+    #[inline]
+    fn get(&self, name: &JsString) -> Option<(u8, u8)> {
+        match self {
+            Self::Small { entries, len } => {
+                let pid = name.interned_pool_id()?;
+                for &(k, var_idx, color) in &entries[..usize::from(*len)] {
+                    if k == pid {
+                        return Some((var_idx, color));
+                    }
+                }
+                None
+            }
+            Self::Map(map) => map.get(name).copied(),
+        }
+    }
+}
+
 /// Rust-only (performance divergence): scope-free coloring metadata for a normalized function
 /// with unique variable names when `!use_pseudo_names`. Stores only variables belonging to
 /// multi-variable color groups so renames apply directly without `SyntacticScope`/`VarId`
 /// allocations.
 struct DirectColoring {
-    /// Bloom mask over `JsString::hash_code() & 63` of merged variable names so non-matching
-    /// `NAME` nodes skip `LookupMap::get` in two instructions.
+    /// Bloom mask over `JsString::hash_bits_u32() & 63` of merged variable names so non-matching
+    /// `NAME` nodes skip lookup in two instructions.
     name_bits: u64,
     /// Maps variable name -> `(compact_var_idx, compact_color)` for multi-var colors only.
-    vars_by_name: LookupMap<JsString, (u8, u8)>,
+    vars_by_name: DirectVarLookup,
     /// Variable spelling, indexed by `compact_var_idx`.
     var_names: Box<[JsString]>,
     /// Declaration `NAME` node, indexed by `compact_var_idx`.
@@ -214,7 +240,7 @@ enum DirectApply {
 impl DirectColoring {
     #[inline]
     fn name_bit(name: &JsString) -> u64 {
-        1u64 << (name.hash_code() as u32 & 63)
+        1u64 << (name.hash_bits_u32() & 63)
     }
 
     fn from_screen(vars: FunctionVars, out: &CompactColoringOutput) -> Self {
@@ -236,11 +262,13 @@ impl DirectColoring {
             }
         }
         let mut name_bits = 0u64;
-        let mut vars_by_name = LookupMap::with_capacity(merged_var_count);
-        let mut var_names = Vec::with_capacity(merged_var_count);
+        let mut var_names: Vec<JsString> = Vec::with_capacity(merged_var_count);
         let mut decl_nodes = Vec::with_capacity(merged_var_count);
         let mut is_let_or_const = 0u128;
         let mut live_uninit_mask = 0u128;
+        let mut small_entries = [(0u32, 0u8, 0u8); 12];
+        let mut use_small = merged_var_count <= small_entries.len();
+        let mut map_opt = (!use_small).then(|| LookupMap::with_capacity(merged_var_count));
         for (orig_idx, var) in vars.ordered.into_iter().enumerate() {
             let orig_color = out.color_by_var[orig_idx];
             if orig_color == u8::MAX {
@@ -258,10 +286,36 @@ impl DirectColoring {
                 live_uninit_mask |= 1u128 << compact_idx;
             }
             name_bits |= Self::name_bit(&var.name);
-            vars_by_name.insert(var.name.clone(), (compact_idx, compact_color));
+            if use_small {
+                if let Some(pid) = var.name.interned_pool_id() {
+                    small_entries[usize::from(compact_idx)] = (pid, compact_idx, compact_color);
+                } else {
+                    use_small = false;
+                    let mut map = LookupMap::with_capacity(merged_var_count);
+                    for i in 0..usize::from(compact_idx) {
+                        let (_, vi, ci) = small_entries[i];
+                        map.insert(var_names[i].clone(), (vi, ci));
+                    }
+                    map.insert(var.name.clone(), (compact_idx, compact_color));
+                    map_opt = Some(map);
+                }
+            } else {
+                map_opt
+                    .as_mut()
+                    .unwrap()
+                    .insert(var.name.clone(), (compact_idx, compact_color));
+            }
             var_names.push(var.name);
             decl_nodes.push(var.name_node);
         }
+        let vars_by_name = if use_small {
+            DirectVarLookup::Small {
+                entries: small_entries,
+                len: var_names.len() as u8,
+            }
+        } else {
+            DirectVarLookup::Map(map_opt.unwrap())
+        };
         Self {
             name_bits,
             vars_by_name,
@@ -287,11 +341,98 @@ impl DirectColoring {
             coloring: &mut DirectColoring,
             edits: &mut Vec<DirectEdit>,
         ) -> bool {
-            if !is_leaf && n.is_function(ast) {
-                // Only fall back to serial `DirectColoring` if a nested function could be skipped
-                // by `MAX_VARIABLES_TO_ANALYZE` (in which case `NodeTraversal` reuses the outer
-                // coloring inside it).
-                return !FunctionVars::might_be_too_many_for_coalesce(ast, n);
+            match n.get_token(ast) {
+                Token::NUMBER
+                | Token::STRINGLIT
+                | Token::THIS
+                | Token::TRUE
+                | Token::FALSE
+                | Token::NULL
+                | Token::EMPTY
+                | Token::REGEXP
+                | Token::TEMPLATELIT_STRING
+                | Token::BIGINT
+                | Token::BREAK
+                | Token::CONTINUE
+                | Token::DEBUGGER => return true,
+                Token::GETPROP | Token::OPTCHAIN_GETPROP => {
+                    return match n.get_first_child(ast) {
+                        Some(c) => walk(ast, c, n, is_leaf, coloring, edits),
+                        None => true,
+                    };
+                }
+                Token::FUNCTION => {
+                    if !is_leaf {
+                        // Only fall back to serial `DirectColoring` if a nested function could be
+                        // skipped by `MAX_VARIABLES_TO_ANALYZE` (in which case `NodeTraversal`
+                        // reuses the outer coloring inside it).
+                        return !FunctionVars::might_be_too_many_for_coalesce(ast, n);
+                    }
+                    return true;
+                }
+                Token::NAME => {
+                    if let Some(mut c) = n.get_first_child(ast) {
+                        loop {
+                            let next = c.get_next(ast);
+                            if !walk(ast, c, n, is_leaf, coloring, edits) {
+                                return false;
+                            }
+                            let Some(nx) = next else {
+                                break;
+                            };
+                            c = nx;
+                        }
+                    }
+                    if parent.is_function(ast) {
+                        return true;
+                    }
+                    let name_ref = n.get_string_ref(ast);
+                    if coloring.name_bits & DirectColoring::name_bit(name_ref) == 0 {
+                        return true;
+                    }
+                    let Some((var_idx, color)) = coloring.vars_by_name.get(name_ref) else {
+                        return true;
+                    };
+                    let rep_slot = &mut coloring.representatives[usize::from(color)];
+                    if *rep_slot == u8::MAX {
+                        *rep_slot = var_idx;
+                        return true;
+                    }
+                    let coalesced_idx = *rep_slot;
+                    if var_idx == coalesced_idx {
+                        return true;
+                    }
+                    let update_decl = NodeUtil::is_name_declaration(ast, Some(parent))
+                        || (NodeUtil::is_lhs_by_destructuring(ast, n)
+                            && NodeUtil::get_enclosing_type(ast, n, Token::DESTRUCTURING_LHS)
+                                .is_some()
+                            && !is_in_destructuring_assign(ast, n));
+                    let decl_update = if update_decl {
+                        let bit = 1u128 << coalesced_idx;
+                        let make_decl_var_node = if coloring.is_let_or_const & bit != 0 {
+                            coloring.is_let_or_const &= !bit;
+                            Some(coloring.decl_nodes[usize::from(coalesced_idx)])
+                        } else {
+                            None
+                        };
+                        let orig_live_uninit =
+                            CoalesceVariableNames::is_uninitialized_let_name_in_loop_body(ast, n)
+                                && (coloring.live_uninit_mask & (1u128 << var_idx)) != 0;
+                        Some(DirectDeclUpdate {
+                            make_decl_var_node,
+                            orig_live_uninit,
+                        })
+                    } else {
+                        None
+                    };
+                    edits.push(DirectEdit {
+                        node: n,
+                        new_name_idx: coalesced_idx,
+                        decl_update,
+                    });
+                    return true;
+                }
+                _ => {}
             }
             let mut child = n.get_first_child(ast);
             while let Some(c) = child {
@@ -301,52 +442,6 @@ impl DirectColoring {
                 }
                 child = next;
             }
-            if !n.is_name(ast) || parent.is_function(ast) {
-                return true;
-            }
-            let name_ref = n.get_string_ref(ast);
-            if coloring.name_bits & DirectColoring::name_bit(name_ref) == 0 {
-                return true;
-            }
-            let Some(&(var_idx, color)) = coloring.vars_by_name.get(name_ref) else {
-                return true;
-            };
-            let rep_slot = &mut coloring.representatives[usize::from(color)];
-            if *rep_slot == u8::MAX {
-                *rep_slot = var_idx;
-                return true;
-            }
-            let coalesced_idx = *rep_slot;
-            if var_idx == coalesced_idx {
-                return true;
-            }
-            let update_decl = NodeUtil::is_name_declaration(ast, Some(parent))
-                || (NodeUtil::get_enclosing_type(ast, n, Token::DESTRUCTURING_LHS).is_some()
-                    && NodeUtil::is_lhs_by_destructuring(ast, n)
-                    && !is_in_destructuring_assign(ast, n));
-            let decl_update = if update_decl {
-                let bit = 1u128 << coalesced_idx;
-                let make_decl_var_node = if coloring.is_let_or_const & bit != 0 {
-                    coloring.is_let_or_const &= !bit;
-                    Some(coloring.decl_nodes[usize::from(coalesced_idx)])
-                } else {
-                    None
-                };
-                let orig_live_uninit =
-                    CoalesceVariableNames::is_uninitialized_let_name_in_loop_body(ast, n)
-                        && (coloring.live_uninit_mask & (1u128 << var_idx)) != 0;
-                Some(DirectDeclUpdate {
-                    make_decl_var_node,
-                    orig_live_uninit,
-                })
-            } else {
-                None
-            };
-            edits.push(DirectEdit {
-                node: n,
-                new_name_idx: coalesced_idx,
-                decl_update,
-            });
             true
         }
         let orig_is_let_or_const = self.is_let_or_const;
@@ -583,6 +678,7 @@ struct ConflictNode {
     root: NodeId,
     r#gen: u128,
     kill: u128,
+    has_write: bool,
 }
 
 impl NodeReader for ConflictReader<'_> {
@@ -590,8 +686,13 @@ impl NodeReader for ConflictReader<'_> {
     const NESTED_FUNCTIONS: bool = true;
 
     fn read(&mut self, ast: &Ast, root: NodeId, _in_loop_head: bool) -> Option<ConflictNode> {
-        let (r#gen, kill) = self.gen_kill.of(ast, root)?;
-        Some(ConflictNode { root, r#gen, kill })
+        let (r#gen, kill, has_write) = self.gen_kill.of_with_has_write(ast, root)?;
+        Some(ConflictNode {
+            root,
+            r#gen,
+            kill,
+            has_write,
+        })
     }
 
     #[inline]
@@ -600,18 +701,23 @@ impl NodeReader for ConflictReader<'_> {
     }
 
     fn visit(&mut self, ast: &Ast, node: ConflictNode, before: u128, after: u128) {
-        mark_conflicts_of_node(
-            ast,
-            self.neighbors,
-            node.root,
-            before,
-            after,
-            self.var_lookup,
-            self.name_bits,
-        );
-        for &(var_ord_idx, let_node, var_index) in self.uninit_loop_lets {
-            if let_node == node.root && var_index >= 0 && after & (1u128 << var_index) != 0 {
-                self.live_uninit_mask |= 1u128 << var_ord_idx;
+        mark_conflicts(self.neighbors, before, before);
+        mark_conflicts(self.neighbors, after, after);
+        if node.has_write {
+            let mut live_range_checker = LiveRangeChecker {
+                vars: self.var_lookup,
+                name_bits: self.name_bits,
+                writes: 0,
+                reads: 0,
+            };
+            live_range_checker.check(ast, node.root, node.root.get_parent(ast));
+            live_range_checker.set_crossing_variables(self.neighbors, after);
+        }
+        if !self.uninit_loop_lets.is_empty() {
+            for &(var_ord_idx, let_node, var_index) in self.uninit_loop_lets {
+                if let_node == node.root && var_index >= 0 && after & (1u128 << var_index) != 0 {
+                    self.live_uninit_mask |= 1u128 << var_ord_idx;
+                }
             }
         }
     }
@@ -972,8 +1078,8 @@ impl CoalesceVariableNames {
             "trying to update the declaration of a non-name node"
         );
         if NodeUtil::is_name_declaration(compiler, Some(parent))
-            || (NodeUtil::get_enclosing_type(compiler, n, Token::DESTRUCTURING_LHS).is_some()
-                && NodeUtil::is_lhs_by_destructuring(compiler, n)
+            || (NodeUtil::is_lhs_by_destructuring(compiler, n)
+                && NodeUtil::get_enclosing_type(compiler, n, Token::DESTRUCTURING_LHS).is_some()
                 // Consider this to be a destructuring LHS declaration only if we don't hit an
                 // assignment like `[a,b] = [3,4]` first.
                 && !self.is_name_inside_destructuring_assignment(compiler, n))
@@ -1038,7 +1144,7 @@ impl CoalesceVariableNames {
         for (index, &v) in variables.iter().enumerate() {
             let bit = 1u128 << index;
             let name = v.get_name(compiler);
-            name_bits |= 1u64 << (name.hash_code() as u32 & 63);
+            name_bits |= 1u64 << (name.hash_bits_u32() & 63);
             var_indices.push(liveness.get_var_index(&name));
             // LiveRangeChecker matches by spelling, including declarations in different scopes.
             *variables_by_name.entry(name).or_default() |= bit;
@@ -1199,10 +1305,15 @@ impl CoalesceVariableNames {
         name: NodeId,
         orig_live_uninit: bool,
     ) {
-        let var = NodeUtil::get_enclosing_node(compiler, name, &|ast, n| {
-            NodeUtil::is_name_declaration(ast, Some(n))
-        })
-        .unwrap();
+        let direct_parent = name.get_parent(compiler).unwrap();
+        let var = if NodeUtil::is_name_declaration(compiler, Some(direct_parent)) {
+            direct_parent
+        } else {
+            NodeUtil::get_enclosing_node(compiler, name, &|ast, n| {
+                NodeUtil::is_name_declaration(ast, Some(n))
+            })
+            .unwrap()
+        };
         let parent = var.get_parent(compiler).unwrap();
 
         if var
@@ -1412,7 +1523,7 @@ impl CoalesceVariableNames {
             (!unique_names).then(|| LookupMap::with_capacity(vars.ordered.len()));
         for (index, v) in vars.ordered.iter().enumerate() {
             let bit = 1u128 << index;
-            name_bits |= 1u64 << (v.name.hash_code() as u32 & 63);
+            name_bits |= 1u64 << (v.name.hash_bits_u32() & 63);
             let var_index = if unique_names {
                 index as i32
             } else {
@@ -1447,9 +1558,29 @@ impl CoalesceVariableNames {
         }
         let es3_escape_2_params =
             is_es3 && NodeUtil::get_function_parameters(ast, fn_node).has_two_children(ast);
+        let mut small_pool = [(0u32, 0u8); 16];
+        let small_pool_len = if dup_variables_by_name.is_none() && vars.all.len() <= 16 {
+            let mut ok = true;
+            for (slot, (name, &idx)) in vars.all.iter().enumerate() {
+                if let Some(pid) = name.interned_pool_id()
+                    && idx <= u8::MAX as usize
+                {
+                    small_pool[slot] = (pid, idx as u8);
+                } else {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok { Some(vars.all.len()) } else { None }
+        } else {
+            None
+        };
         let var_lookup = match &dup_variables_by_name {
             Some(map) => VarBitLookup::MaskMap(map),
-            None => VarBitLookup::UniqueVars(&vars.all),
+            None => match small_pool_len {
+                Some(len) => VarBitLookup::SmallUnique(&small_pool[..len], &vars.all),
+                None => VarBitLookup::UniqueVars(&vars.all),
+            },
         };
         let structured = if *STRUCTURED_MODE == StructuredMode::Off {
             None
@@ -1630,7 +1761,7 @@ impl CoalesceVariableNames {
         if coloring.name_bits & DirectColoring::name_bit(name_ref) == 0 {
             return;
         }
-        let Some(&(var_idx, color)) = coloring.vars_by_name.get(name_ref) else {
+        let Some((var_idx, color)) = coloring.vars_by_name.get(name_ref) else {
             return;
         };
         let rep_slot = &mut coloring.representatives[usize::from(color)];
@@ -1669,8 +1800,8 @@ impl CoalesceVariableNames {
             "trying to update the declaration of a non-name node"
         );
         if NodeUtil::is_name_declaration(compiler, Some(parent))
-            || (NodeUtil::get_enclosing_type(compiler, n, Token::DESTRUCTURING_LHS).is_some()
-                && NodeUtil::is_lhs_by_destructuring(compiler, n)
+            || (NodeUtil::is_lhs_by_destructuring(compiler, n)
+                && NodeUtil::get_enclosing_type(compiler, n, Token::DESTRUCTURING_LHS).is_some()
                 && !self.is_name_inside_destructuring_assignment(compiler, n))
         {
             let bit = 1u128 << coalesced_idx;
@@ -1764,7 +1895,7 @@ impl CoalesceVariableNames {
             if !n.is_name(ast) || parent.is_function(ast) {
                 return;
             }
-            let Some(&(var_idx, color)) = coloring.vars_by_name.get(n.get_string_ref(ast)) else {
+            let Some((var_idx, color)) = coloring.vars_by_name.get(n.get_string_ref(ast)) else {
                 return;
             };
             let rep_slot = &mut coloring.representatives[usize::from(color)];
@@ -1778,8 +1909,8 @@ impl CoalesceVariableNames {
             }
             let new_name = coloring.var_names[usize::from(coalesced_idx)].clone();
             let update_decl = NodeUtil::is_name_declaration(ast, Some(parent))
-                || (NodeUtil::get_enclosing_type(ast, n, Token::DESTRUCTURING_LHS).is_some()
-                    && NodeUtil::is_lhs_by_destructuring(ast, n)
+                || (NodeUtil::is_lhs_by_destructuring(ast, n)
+                    && NodeUtil::get_enclosing_type(ast, n, Token::DESTRUCTURING_LHS).is_some()
                     && !is_in_destructuring_assign(ast, n));
             let bit = 1u128 << coalesced_idx;
             let make_decl_var_node = if update_decl && (coloring.is_let_or_const & bit != 0) {
@@ -2060,9 +2191,9 @@ impl CompilerPass for CoalesceVariableNames {
             let root_chars = crate::parallel_parse::root_source_chars(&compiler.ast, root);
             let screen_threads = crate::parallel_parse::parallel_thread_count_for_chars(
                 functions.len(),
-                64,
+                128,
                 root_chars,
-                100_000,
+                250_000,
                 8,
             );
             // Rust-only (performance divergence): without worker threads this path runs too, on
@@ -2174,9 +2305,7 @@ impl CompilerPass for CoalesceVariableNames {
                                     too_many_vars.insert(fn_node);
                                     continue;
                                 }
-                                Some(Screened::NoMerge) => {
-                                    continue;
-                                }
+                                Some(Screened::NoMerge) => continue,
                                 Some(Screened::DirectMerge(direct)) => {
                                     direct_merges.push((fn_node, direct));
                                     continue;
@@ -2335,7 +2464,7 @@ impl CompilerPass for CoalesceVariableNames {
                         for (index, &v) in ordered.iter().enumerate() {
                             let bit = 1u128 << index;
                             let name = v.get_name(compiler);
-                            name_bits |= 1u64 << (name.hash_code() as u32 & 63);
+                            name_bits |= 1u64 << (name.hash_bits_u32() & 63);
                             let var_index = *name_to_index.get(&name).unwrap();
                             var_indices.push(var_index);
                             *variables_by_name.entry(name).or_default() |= bit;
@@ -2589,9 +2718,9 @@ impl Callback for CoalesceVariableNames {
             {
                 let compiler = t.get_compiler();
                 let update_decl = NodeUtil::is_name_declaration(compiler, Some(parent))
-                    || (NodeUtil::get_enclosing_type(compiler, n, Token::DESTRUCTURING_LHS)
-                        .is_some()
-                        && NodeUtil::is_lhs_by_destructuring(compiler, n)
+                    || (NodeUtil::is_lhs_by_destructuring(compiler, n)
+                        && NodeUtil::get_enclosing_type(compiler, n, Token::DESTRUCTURING_LHS)
+                            .is_some()
                         && !self.is_name_inside_destructuring_assignment(compiler, n));
                 let make_decl_var_node = if update_decl
                     && (coalesced_var.is_const(compiler) || coalesced_var.is_let(compiler))
@@ -2729,6 +2858,7 @@ fn mark_conflicts(rows: &mut [u128], mut variables: u128, conflicts: u128) {
 
 #[derive(Clone, Copy)]
 enum VarBitLookup<'a> {
+    SmallUnique(&'a [(u32, u8)], &'a IndexMap<JsString, usize>),
     UniqueVars(&'a IndexMap<JsString, usize>),
     MaskMap(&'a LookupMap<JsString, u128>),
 }
@@ -2737,6 +2867,18 @@ impl VarBitLookup<'_> {
     #[inline]
     fn get(self, name: &JsString) -> u128 {
         match self {
+            Self::SmallUnique(entries, fallback) => {
+                if let Some(pid) = name.interned_pool_id() {
+                    for &(k, idx) in entries {
+                        if k == pid {
+                            return 1u128 << idx;
+                        }
+                    }
+                    0
+                } else {
+                    fallback.get(name).map_or(0, |&idx| 1u128 << idx)
+                }
+            }
             Self::UniqueVars(all) => all.get(name).map_or(0, |&idx| 1u128 << idx),
             Self::MaskMap(map) => map.get(name).copied().unwrap_or(0),
         }
@@ -2798,7 +2940,7 @@ impl LiveRangeChecker<'_> {
                         || NodeUtil::is_lhs_by_destructuring(compiler, n);
                     if is_write || self.writes != 0 {
                         let name = n.get_string_ref(compiler);
-                        if (self.name_bits & (1u64 << (name.hash_code() as u32 & 63))) != 0 {
+                        if (self.name_bits & (1u64 << (name.hash_bits_u32() & 63))) != 0 {
                             let bits = self.vars.get(name);
                             if bits != 0 {
                                 if is_write {
@@ -2879,7 +3021,7 @@ impl LiveRangeChecker<'_> {
             let lhs = n.get_first_child(compiler).unwrap();
             if lhs.is_name(compiler) {
                 let name = lhs.get_string_ref(compiler);
-                if (self.name_bits & (1u64 << (name.hash_code() as u32 & 63))) != 0 {
+                if (self.name_bits & (1u64 << (name.hash_bits_u32() & 63))) != 0 {
                     self.writes |= self.vars.get(name);
                 }
             }

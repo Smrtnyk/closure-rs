@@ -315,10 +315,29 @@ impl JSTypeRegistry {
         object_data_of_mut(&mut self.types[t.0 as usize].kind).doc_info = Some(doc);
     }
 
-    /// `InferJSDocInfo` for a property of the externs without JSDoc.
+    /// `InferJSDocInfo` for a property of the externs without JSDoc (updates access annotations).
     #[inline]
     pub fn set_extern_property_doc(&mut self, p: PropertyId, doc: Arc<JSDocInfo>) {
         p.set_jsdoc_info(self, Some(doc));
+    }
+
+    /// Rust-only (performance divergence): `InferJSDocInfo` for a property of the externs whose
+    /// `PropertyAccessAnnotations` are applied separately (or known to be empty), skipping
+    /// `PropertyAccessAnnotations::from_info` and `property_mut` per property.
+    #[inline]
+    pub fn set_extern_property_doc_plain(&mut self, p: PropertyId, doc: Arc<JSDocInfo>) {
+        self.properties[p.0 as usize].doc_info = Some(doc);
+    }
+
+    /// Rust-only (performance divergence): records precomputed `PropertyAccessAnnotations` for an
+    /// extern property during `extern_checks::infer_jsdoc`.
+    #[inline]
+    pub fn note_extern_property_access_annotations(
+        &mut self,
+        p: PropertyId,
+        annotations: crate::property::PropertyAccessAnnotations,
+    ) {
+        self.note_property_access_annotations_for_prop(p, annotations);
     }
 
     /// Tests: the first `types` types and the first `properties` properties with their JSDoc. The

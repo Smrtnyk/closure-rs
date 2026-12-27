@@ -66,30 +66,48 @@ impl SourceMapInput {
         }
     }
     fn decode_raw(&self) -> Result<Option<Arc<SourceMapConsumerV3>>, DecodeError> {
+        let finalize = |consumer: SourceMapConsumerV3| -> Option<Arc<SourceMapConsumerV3>> {
+            let file = consumer.get_file();
+            let default_map = file.as_ref().is_some_and(|file| !file.is_empty())
+                && consumer.get_original_sources().len() == 1
+                && consumer.get_original_sources().contains(&file)
+                && consumer
+                    .get_original_sources_content_len()
+                    .unwrap_or_else(|| panic!("java.lang.NullPointerException"))
+                    == 1
+                && consumer.get_original_names().is_empty()
+                && consumer.get_line_count() == -1;
+            if default_map {
+                None
+            } else {
+                Some(Arc::new(consumer))
+            }
+        };
+        // Rust-only (performance divergence): for on-disk UTF-8 `.map` files without in-memory
+        // code, stream-parse directly from UTF-8 bytes without expanding the file to UTF-16.
+        // Any I/O error, non-UTF-8 byte, lone surrogate, or edge-case JSON falls back cleanly to
+        // `load_code_uncached` + `SourceMapConsumerV3::parse` for 100% Java parity.
+        if !self.source_file.has_source_in_memory()
+            && !self.source_file.is_zip_entry()
+            && let Some(path) = self.source_file.file_read()
+            && self.source_file.charset() == closure_rhino::java_lang::charset::Charset::UTF_8
+            && self.source_file.can_be_read_again()
+            && let Ok(bytes) = std::fs::read(path)
+            && let Ok(text) =
+                std::str::from_utf8(bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes))
+        {
+            let mut consumer = SourceMapConsumerV3::new();
+            if consumer.parse_utf8_fast(text) {
+                return Ok(finalize(consumer));
+            }
+        }
         // Rust-only (performance divergence): Java keeps the text in the source file
         // (`getCode`); it is read without keeping it (the same text), and dropped once parsed.
         match self.source_file.load_code_uncached() {
             Ok(source_map_contents) => {
                 let mut consumer = SourceMapConsumerV3::new();
                 match consumer.parse(source_map_contents) {
-                    Ok(()) => {
-                        let file = consumer.get_file();
-                        let default_map = file.as_ref().is_some_and(|file| !file.is_empty())
-                            && consumer.get_original_sources().len() == 1
-                            && consumer.get_original_sources().contains(&file)
-                            && consumer
-                                .get_original_sources_content()
-                                .unwrap_or_else(|| panic!("java.lang.NullPointerException"))
-                                .len()
-                                == 1
-                            && consumer.get_original_names().is_empty()
-                            && consumer.get_line_count() == -1;
-                        Ok(if default_map {
-                            None
-                        } else {
-                            Some(Arc::new(consumer))
-                        })
-                    }
+                    Ok(()) => Ok(finalize(consumer)),
                     Err(e) => Err(DecodeError::Parse(e.get_message().to_string())),
                 }
             }
@@ -134,6 +152,15 @@ impl SourceMapInput {
     /// reads the text that Java reads at once, as long as nobody writes its file.
     pub(crate) fn can_be_decoded_later(&self) -> bool {
         self.source_file.can_be_read_again()
+    }
+    /// Rust-only (performance divergence): whether this map is an on-disk UTF-8 file eligible for
+    /// low-memory direct UTF-8 decoding in `decode_raw`.
+    pub(crate) fn can_use_fast_utf8_decode(&self) -> bool {
+        !self.source_file.has_source_in_memory()
+            && !self.source_file.is_zip_entry()
+            && self.source_file.file_read().is_some()
+            && self.source_file.charset() == closure_rhino::java_lang::charset::Charset::UTF_8
+            && self.source_file.can_be_read_again()
     }
     /// Rust-only: about how long the text of the map is: the bytes of its file, or the code units
     /// in memory.

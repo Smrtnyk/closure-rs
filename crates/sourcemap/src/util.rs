@@ -85,6 +85,122 @@ impl Util {
         }
     }
 
+    /// Rust-only (performance divergence): writes a comma-separated list (optionally wrapped in
+    /// `[...]`) of JSON-escaped strings through a single 16 KiB stack buffer, avoiding per-string
+    /// stack buffer initialization and virtual `Write` calls across tens of thousands of source
+    /// map `names` and `sources`.
+    pub(crate) fn write_escaped_string_list<'a>(
+        out: &mut dyn Write,
+        items: impl IntoIterator<Item = &'a JsString>,
+        brackets: bool,
+    ) -> fmt::Result {
+        const BUF: usize = 16384;
+        let mut buf = [0u8; BUF];
+        let mut len = 0usize;
+        if brackets {
+            buf[0] = b'[';
+            len = 1;
+        }
+        let mut first = true;
+        for s in items {
+            if len + 2 > BUF {
+                out.write_str(std::str::from_utf8(&buf[..len]).unwrap())?;
+                len = 0;
+            }
+            if !first {
+                buf[len] = b',';
+                len += 1;
+            }
+            first = false;
+            buf[len] = b'"';
+            len += 1;
+
+            let units = s.as_units();
+            let n = units.len();
+            let mut i = 0usize;
+            while i < n {
+                let avail = (BUF - 7).saturating_sub(len);
+                if avail == 0 {
+                    out.write_str(std::str::from_utf8(&buf[..len]).unwrap())?;
+                    len = 0;
+                    continue;
+                }
+                let c = units[i];
+                if c < 128 && Self::SAFE_JSON_ASCII[c as usize] {
+                    let run_limit = (i + avail).min(n);
+                    let mut j = i;
+                    while j + 8 <= run_limit {
+                        let block: &[u16; 8] = units[j..j + 8].try_into().unwrap();
+                        if !block
+                            .iter()
+                            .fold(true, |all, &u| all & Self::is_safe_json_ascii(u))
+                        {
+                            break;
+                        }
+                        for (dst, &u) in buf[len..len + 8].iter_mut().zip(block) {
+                            *dst = u as u8;
+                        }
+                        len += 8;
+                        j += 8;
+                    }
+                    while j < run_limit {
+                        let u = units[j];
+                        if u >= 128 || !Self::SAFE_JSON_ASCII[u as usize] {
+                            break;
+                        }
+                        buf[len] = u as u8;
+                        len += 1;
+                        j += 1;
+                    }
+                    i = j;
+                    continue;
+                }
+                let (escape, escape_len): ([u8; 6], usize) = match c {
+                    0x0a => (*b"\\n    ", 2),
+                    0x0d => (*b"\\r    ", 2),
+                    0x09 => (*b"\\t    ", 2),
+                    0x5c => (*b"\\\\    ", 2),
+                    0x22 => (*b"\\\"    ", 2),
+                    0x3e if i >= 2
+                        && units[i - 1] == units[i - 2]
+                        && matches!(units[i - 1], 0x2d | 0x5d) =>
+                    {
+                        (*b"\\u003e", 6)
+                    }
+                    0x3c if Self::starts_html_sequence(s, i + 1) => (*b"\\u003c", 6),
+                    0x20..=0x7f => {
+                        buf[len] = c as u8;
+                        len += 1;
+                        i += 1;
+                        continue;
+                    }
+                    _ => (Self::hex_escape(c), 6),
+                };
+                buf[len..len + 6].copy_from_slice(&escape);
+                len += escape_len;
+                i += 1;
+            }
+            if len + 1 > BUF {
+                out.write_str(std::str::from_utf8(&buf[..len]).unwrap())?;
+                len = 0;
+            }
+            buf[len] = b'"';
+            len += 1;
+        }
+        if brackets {
+            if len + 1 > BUF {
+                out.write_str(std::str::from_utf8(&buf[..len]).unwrap())?;
+                len = 0;
+            }
+            buf[len] = b']';
+            len += 1;
+        }
+        if len > 0 {
+            out.write_str(std::str::from_utf8(&buf[..len]).unwrap())?;
+        }
+        Ok(())
+    }
+
     fn write_escaped_units<const BUFFER: usize>(out: &mut dyn Write, s: &JsString) -> fmt::Result {
         Self::write_escaped_part::<BUFFER>(out, s, 0..s.length())
     }
@@ -252,15 +368,27 @@ impl Util {
     /// `String` without copying through a 16 KiB stack buffer or re-validating UTF-8. Byte-identical
     /// to `write_escaped_utf8_bytes(&mut out, s)`.
     pub fn escape_utf8_bytes_to_string(s: &str) -> String {
+        Self::escape_utf8_part(s, 0..s.len())
+    }
+
+    /// Rust-only (performance divergence): what `escape_utf8_bytes_to_string` writes for the
+    /// UTF-8 byte range `part` of `s` (whose endpoints must lie on UTF-8 char boundaries), with
+    /// the opening quote when `part.start == 0` and the closing quote when `part.end == s.len()`.
+    /// Joining the escaped parts of `s` is byte-identical to escaping `s` as a whole, including
+    /// HTML-escape sequences (`<!--`, `</script`, `-->`, `]]>`) straddling a boundary.
+    pub(crate) fn escape_utf8_part(s: &str, part: std::ops::Range<usize>) -> String {
         let bytes = s.as_bytes();
-        let n = bytes.len();
-        let mut out = String::with_capacity(n + (n >> 4) + 2);
-        out.push('"');
-        let mut i = 0usize;
+        let n = part.end;
+        let part_len = part.end - part.start;
+        let mut out = String::with_capacity(part_len + (part_len >> 4) + 2);
+        if part.start == 0 {
+            out.push('"');
+        }
+        let mut i = part.start;
         while i < n {
             let b = bytes[i];
-            if b < 128 && Self::SAFE_JSON_ASCII[b as usize] {
-                let run = Self::safe_ascii_prefix(&bytes[i..]);
+            if Self::is_safe_json_ascii_byte(b) {
+                let run = Self::safe_ascii_prefix(&bytes[i..n]);
                 out.push_str(&s[i..i + run]);
                 i += run;
                 continue;
@@ -298,7 +426,9 @@ impl Util {
             }
             i += 1;
         }
-        out.push('"');
+        if n == bytes.len() {
+            out.push('"');
+        }
         out
     }
 
@@ -501,6 +631,67 @@ mod escape_block_tests {
             Util::write_escaped_utf8_bytes(&mut actual, text).unwrap();
             assert_eq!(actual, expected, "mismatch on {text:?}");
             assert_eq!(Util::escape_utf8_bytes_to_string(text), expected);
+        }
+    }
+
+    #[test]
+    fn escaped_utf8_parts_join_to_the_escaped_text() {
+        let text = "ab\"\\<!--</script></SCRIPT></\u{017f}cript></scr\u{0130}pt>-->]]>-> ]> \u{0}\t\n\r\u{7f}\u{80}\u{2028}\u{1f600}🚀-->";
+        let whole = Util::escape_utf8_bytes_to_string(text);
+        let boundaries: Vec<usize> = text
+            .char_indices()
+            .map(|(i, _)| i)
+            .chain(std::iter::once(text.len()))
+            .collect();
+        for &from in &boundaries {
+            for &to in &boundaries {
+                if to < from {
+                    continue;
+                }
+                let mut parts = String::new();
+                for part in [0..from, from..to, to..text.len()] {
+                    if !part.is_empty() {
+                        parts.push_str(&Util::escape_utf8_part(text, part));
+                    }
+                }
+                assert_eq!(parts, whole, "{from} {to}");
+            }
+        }
+    }
+
+    #[test]
+    fn write_escaped_string_list_matches_individual_writes() {
+        let mut items: Vec<JsString> = vec![
+            "".into(),
+            "simple_ident".into(),
+            "has\"quote\\and\n</script>-->]]>🚀".into(),
+            JsString::from_units(vec![0xd83d, 0x3c, 0xde00]),
+        ];
+        // Exceed the 16 KiB stack buffer multiple times.
+        for i in 0..800 {
+            items.push(JsString::from(format!(
+                "identifier_number_{i}_with_padding_0123456789"
+            )));
+        }
+        for brackets in [false, true] {
+            for slice in [&items[..0], &items[..1], &items[..4], &items[..]] {
+                let mut expected = String::new();
+                if brackets {
+                    expected.push('[');
+                }
+                for (i, item) in slice.iter().enumerate() {
+                    if i != 0 {
+                        expected.push(',');
+                    }
+                    Util::write_escaped_string(&mut expected, item).unwrap();
+                }
+                if brackets {
+                    expected.push(']');
+                }
+                let mut actual = String::new();
+                Util::write_escaped_string_list(&mut actual, slice.iter(), brackets).unwrap();
+                assert_eq!(actual, expected, "brackets={brackets} len={}", slice.len());
+            }
         }
     }
 }

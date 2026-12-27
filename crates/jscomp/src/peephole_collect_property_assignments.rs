@@ -27,7 +27,7 @@
 use crate::{
     abstract_compiler::AbstractCompiler,
     abstract_peephole_optimization::{
-        AbstractPeepholeOptimization, AbstractPeepholeOptimizationFields,
+        AbstractPeepholeOptimization, AbstractPeepholeOptimizationFields, PeepholeOp,
     },
     node_util::NodeUtil,
 };
@@ -50,9 +50,24 @@ impl PeepholeCollectPropertyAssignments {
     pub fn new() -> Self {
         Self::default()
     }
+    #[inline]
+    pub(crate) fn optimize_subtree_with_token(
+        &mut self,
+        compiler: &mut AbstractCompiler,
+        subtree: NodeId,
+        token: Token,
+    ) -> Option<NodeId> {
+        if token != Token::SCRIPT && token != Token::BLOCK {
+            return Some(subtree);
+        }
+        self.optimize_subtree(compiler, subtree)
+    }
 }
 
 impl AbstractPeepholeOptimization for PeepholeCollectPropertyAssignments {
+    fn take_peephole_op(&mut self) -> Option<PeepholeOp> {
+        Some(PeepholeOp::CollectPropertyAssignments(std::mem::take(self)))
+    }
     fn fields(&self) -> &AbstractPeepholeOptimizationFields {
         &self.fields
     }

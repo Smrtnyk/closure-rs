@@ -24,7 +24,7 @@
 use crate::{
     abstract_compiler::AbstractCompiler,
     abstract_peephole_optimization::{
-        AbstractPeepholeOptimization, AbstractPeepholeOptimizationFields,
+        AbstractPeepholeOptimization, AbstractPeepholeOptimizationFields, PeepholeOp,
     },
     node_util::NodeUtil,
 };
@@ -47,9 +47,54 @@ impl MinimizeExitPoints {
     pub fn new() -> Self {
         Self::default()
     }
+    #[inline]
+    pub(crate) fn optimize_subtree_with_token(
+        &mut self,
+        compiler: &mut AbstractCompiler,
+        n: NodeId,
+        token: Token,
+    ) -> Option<NodeId> {
+        check_state!(
+            self.is_ast_normalized(compiler),
+            "MinimizeExitPoints requires the AST to be normalized"
+        );
+        match token {
+            Token::LABEL => {
+                let last_child = n.get_last_child(compiler).unwrap();
+                let label_name = n.get_first_child(compiler).unwrap().get_string(compiler);
+                self.try_minimize_exits(compiler, last_child, Token::BREAK, Some(&label_name));
+            }
+            Token::FOR | Token::FOR_IN | Token::FOR_OF | Token::FOR_AWAIT_OF | Token::WHILE => {
+                let code_block = NodeUtil::get_loop_code_block(compiler, n).unwrap();
+                self.try_minimize_exits(compiler, code_block, Token::CONTINUE, None);
+            }
+            Token::DO => {
+                let code_block = NodeUtil::get_loop_code_block(compiler, n).unwrap();
+                self.try_minimize_exits(compiler, code_block, Token::CONTINUE, None);
+
+                let cond = NodeUtil::get_condition_expression(compiler, n).unwrap();
+                if self.get_side_effect_free_boolean_value(compiler, cond) == Tri::FALSE {
+                    let first_child = n.get_first_child(compiler).unwrap();
+                    self.try_minimize_exits(compiler, first_child, Token::BREAK, None);
+                }
+            }
+            Token::BLOCK
+                if n.has_parent(compiler)
+                    && n.get_parent(compiler).unwrap().is_function(compiler) =>
+            {
+                self.try_minimize_exits(compiler, n, Token::RETURN, None);
+            }
+            Token::SWITCH => self.try_minimize_switch_exits(compiler, n, Token::BREAK, None),
+            _ => {}
+        }
+        Some(n)
+    }
 }
 
 impl AbstractPeepholeOptimization for MinimizeExitPoints {
+    fn take_peephole_op(&mut self) -> Option<PeepholeOp> {
+        Some(PeepholeOp::MinimizeExitPoints(std::mem::take(self)))
+    }
     fn fields(&self) -> &AbstractPeepholeOptimizationFields {
         &self.fields
     }
@@ -96,45 +141,8 @@ impl AbstractPeepholeOptimization for MinimizeExitPoints {
 
     // port: MinimizeExitPoints#optimizeSubtree
     fn optimize_subtree(&mut self, compiler: &mut AbstractCompiler, n: NodeId) -> Option<NodeId> {
-        check_state!(
-            self.is_ast_normalized(compiler),
-            "MinimizeExitPoints requires the AST to be normalized"
-        );
-        match n.get_token(compiler) {
-            Token::LABEL => {
-                let last_child = n.get_last_child(compiler).unwrap();
-                let label_name = n.get_first_child(compiler).unwrap().get_string(compiler);
-                self.try_minimize_exits(compiler, last_child, Token::BREAK, Some(&label_name));
-            }
-            Token::FOR | Token::FOR_IN | Token::FOR_OF | Token::FOR_AWAIT_OF | Token::WHILE => {
-                let code_block = NodeUtil::get_loop_code_block(compiler, n).unwrap();
-                self.try_minimize_exits(compiler, code_block, Token::CONTINUE, None);
-            }
-            Token::DO => {
-                let code_block = NodeUtil::get_loop_code_block(compiler, n).unwrap();
-                self.try_minimize_exits(compiler, code_block, Token::CONTINUE, None);
-
-                let cond = NodeUtil::get_condition_expression(compiler, n).unwrap();
-                if self.get_side_effect_free_boolean_value(compiler, cond) == Tri::FALSE {
-                    // Normally, we wouldn't be able to optimize BREAKs inside a loop
-                    // but as we know the condition will always be false, we can treat them
-                    // as we would a CONTINUE.
-                    let first_child = n.get_first_child(compiler).unwrap();
-                    self.try_minimize_exits(compiler, first_child, Token::BREAK, None);
-                }
-            }
-            Token::BLOCK
-                if n.has_parent(compiler)
-                    && n.get_parent(compiler).unwrap().is_function(compiler) =>
-            {
-                self.try_minimize_exits(compiler, n, Token::RETURN, None);
-            }
-            Token::SWITCH => self.try_minimize_switch_exits(compiler, n, Token::BREAK, None),
-            // TODO(johnlenz): Minimize any block that ends in a optimizable statements:
-            //   break, continue, return
-            _ => {}
-        }
-        Some(n)
+        let token = n.get_token(compiler);
+        self.optimize_subtree_with_token(compiler, n, token)
     }
 }
 

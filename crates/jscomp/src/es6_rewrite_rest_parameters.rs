@@ -25,6 +25,7 @@ use crate::{
     AbstractCompiler,
     ast_factory::AstFactory,
     compiler_pass::CompilerPass,
+    focused_traversal::{Focused, FocusedCallback, PathMarks},
     js::runtime_js_lib_manager::JsLibField,
     node_traversal::{Callback, NodeTraversal},
     node_util::NodeUtil,
@@ -32,8 +33,11 @@ use crate::{
     transpilation_passes::TranspilationPasses,
 };
 use closure_parsing::parser::feature_set::{Feature, FeatureSet};
-use closure_rhino::check_state;
-use closure_rhino::{node::NodeId, token::Token};
+use closure_rhino::{
+    check_state,
+    node::{Ast, NodeId, TokenSet},
+    token::Token,
+};
 use std::sync::{Arc, LazyLock};
 
 // port: Es6RewriteRestParameters#TRANSPILED_FEATURES
@@ -123,12 +127,28 @@ impl CompilerPass for Es6RewriteRestParameters {
     // port: Es6RewriteRestParameters#process
     fn process(&mut self, compiler: &mut AbstractCompiler, _externs: NodeId, root: NodeId) {
         check_state!(compiler.get_life_cycle_stage().is_normalized());
-        TranspilationPasses::process_transpile(compiler, root, *TRANSPILED_FEATURES, &mut [self]);
+        // Rust-only (performance divergence): only traverse paths to `ITER_REST` parameters.
+        TranspilationPasses::process_transpile(
+            compiler,
+            root,
+            *TRANSPILED_FEATURES,
+            &mut [&mut Focused::new(self)],
+        );
         TranspilationPasses::maybe_mark_features_as_transpiled_away(
             compiler,
             root,
             *TRANSPILED_FEATURES,
         );
+    }
+}
+
+impl FocusedCallback for Es6RewriteRestParameters {
+    fn mark_script(&mut self, ast: &Ast, script: NodeId, marks: &mut PathMarks) {
+        static TARGETS: TokenSet = TokenSet::of(&[Token::ITER_REST]);
+        script.skim_subtree(ast, &TARGETS, |n, _| {
+            marks.mark_path(ast, n);
+            true
+        });
     }
 }
 

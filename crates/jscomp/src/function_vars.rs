@@ -160,7 +160,10 @@ impl FunctionVars {
                 || !NodeUtil::is_function_expression(ast, function))
             && params.is_param_list(ast)
             && params.children(ast).enumerate().all(|(i, p)| {
-                i + 1 < MAX_VARIABLES_TO_ANALYZE as usize && p.is_name(ast) && !p.has_children(ast)
+                i + 1 < MAX_VARIABLES_TO_ANALYZE as usize
+                    && p.is_name(ast)
+                    && !p.has_children(ast)
+                    && *p.get_string_ref(ast) != VarId::ARGUMENTS
             })
         {
             return Some(CollectedVars::NoMerge);
@@ -172,6 +175,39 @@ impl FunctionVars {
         }
         if total < 2 || collector.vars.ordered.iter().all(FunctionVar::is_param) {
             return Some(CollectedVars::NoMerge);
+        }
+        // Rust-only (performance divergence): before running `capture_walk` over nested functions,
+        // rule out functions that already have fewer than 2 variables eligible for coalescing
+        // (e.g. wrapper functions declaring only nested functions/classes or multi-lvalue decls).
+        if collector.vars.has_nested_function {
+            let mut elig_count = 0usize;
+            let mut non_param_elig = false;
+            for v in &collector.vars.ordered {
+                let parent = v.name_node.get_parent(ast)?;
+                if parent.is_function(ast) || parent.is_class(ast) {
+                    continue;
+                }
+                if matches!(v.declaration_type, Token::LET | Token::CONST | Token::VAR) {
+                    let name_decl = NodeUtil::get_enclosing_node(ast, v.name_node, &|ast, n| {
+                        NodeUtil::is_name_declaration(ast, Some(n))
+                    })?;
+                    let mut count = 0usize;
+                    NodeUtil::visit_lhs_nodes_in_node_readonly(ast, name_decl, &mut |_| count += 1);
+                    if count > 1 {
+                        continue;
+                    }
+                }
+                elig_count += 1;
+                if !v.is_param() {
+                    non_param_elig = true;
+                }
+                if elig_count >= 2 && non_param_elig {
+                    break;
+                }
+            }
+            if elig_count < 2 || !non_param_elig {
+                return Some(CollectedVars::NoMerge);
+            }
         }
         Self::finish_collect(ast, function, collector).map(CollectedVars::Vars)
     }
@@ -233,6 +269,7 @@ impl FunctionVars {
                     Self::capture_walk_unique(
                         ast,
                         nested_fn,
+                        false,
                         own_name_bits,
                         &vars.all,
                         &vars.ordered,
@@ -292,6 +329,7 @@ impl FunctionVars {
     fn capture_walk_unique(
         ast: &Ast,
         n: NodeId,
+        parent_is_function: bool,
         own_name_bits: u64,
         own_all: &IndexMap<JsString, usize>,
         ordered: &[FunctionVar],
@@ -323,6 +361,7 @@ impl FunctionVars {
                     Self::capture_walk_unique(
                         ast,
                         c,
+                        false,
                         own_name_bits,
                         own_all,
                         ordered,
@@ -343,6 +382,7 @@ impl FunctionVars {
                         Self::capture_walk_unique(
                             ast,
                             c,
+                            false,
                             own_name_bits,
                             own_all,
                             ordered,
@@ -363,7 +403,7 @@ impl FunctionVars {
                 if !in_non_arrow_inner {
                     InnerShadowCollector::check_implicit_name(ast, n)?;
                 }
-                if !n.get_parent(ast)?.is_function(ast) {
+                if !parent_is_function {
                     let name = n.get_string_ref(ast);
                     if own_name_bits & name_bit(name) != 0
                         && let Some(&index) = own_all.get(name)
@@ -440,11 +480,13 @@ impl FunctionVars {
         if enters_scope {
             inner_chain.push(n);
         }
+        let is_fn = token == Token::FUNCTION;
         let mut child = n.get_first_child(ast);
         while let Some(c) = child {
             Self::capture_walk_unique(
                 ast,
                 c,
+                is_fn,
                 own_name_bits,
                 own_all,
                 ordered,
@@ -995,8 +1037,11 @@ struct Collector<'a> {
     vars: FunctionVars,
     /// The index of the function block scope.
     function_block: Option<usize>,
-    /// Active stack of own scope indices (into `scopes`) during `walk`.
-    scope_stack: Vec<usize>,
+    /// Active stack of own scope indices (into `scopes`) during `walk`. Inline storage avoids
+    /// per-function heap allocations for typical nesting depths.
+    scope_stack_inline: [usize; 16],
+    scope_depth: usize,
+    scope_stack_spill: Vec<usize>,
     /// Direct nested `FUNCTION` nodes discovered during `walk`, with `(fn_node, pool_start, pool_len)`
     /// referencing their enclosing own scope stack snapshot in `nested_scope_pool`.
     nested_fns: Vec<(NodeId, u32, u32)>,
@@ -1005,19 +1050,22 @@ struct Collector<'a> {
 
 impl<'a> Collector<'a> {
     /// The scopes of `function`, or `None` when this collector leaves it to the scopes: when the
-    /// function (not counting the functions in it) holds a CLASS, a synthetic block or a name
-    /// that may be an implicit variable.
+    /// function (not counting the functions in it) holds a CLASS, a synthetic block, or declares
+    /// `arguments` (plain reads of `arguments`/`exports`/`this`/`super` in expressions never
+    /// affect `get_all_vars_declared_in_function` or `compute_escaped` inside the function's own
+    /// CFG, while nested arrow functions still check implicit names during `capture_walk`).
     fn scan_function(ast: &'a Ast, function: NodeId) -> Option<Self> {
         let mut collector = Collector {
             ast,
             vars: FunctionVars::default(),
             function_block: None,
-            scope_stack: Vec::with_capacity(4),
+            scope_stack_inline: [0; 16],
+            scope_depth: 0,
+            scope_stack_spill: Vec::new(),
             nested_fns: Vec::new(),
             nested_scope_pool: Vec::new(),
         };
         let fn_name = function.get_first_child(ast)?;
-        collector.check_name(fn_name)?;
         let params = fn_name.get_next(ast)?;
         let body = params.get_next(ast)?;
         collector.enter_function_scope(function, fn_name, params)?;
@@ -1025,20 +1073,35 @@ impl<'a> Collector<'a> {
         Some(collector)
     }
 
-    /// `None` for a name that may be an implicit variable (`arguments`, `exports`, `super`,
-    /// `this`): scopes resolve those differently, and looking one up may create it.
     #[inline]
-    fn check_name(&self, n: NodeId) -> Option<()> {
-        let ast = self.ast;
-        if n.is_name(ast) {
-            let s = n.get_string_ref(ast);
-            if matches!(s.length(), 4 | 5 | 7 | 9)
-                && crate::abstract_scope::ImplicitVar::of(s).is_some()
-            {
-                return None;
-            }
+    fn push_scope_idx(&mut self, scope: usize) {
+        if self.scope_depth < self.scope_stack_inline.len() {
+            self.scope_stack_inline[self.scope_depth] = scope;
+        } else {
+            self.scope_stack_spill.push(scope);
         }
-        Some(())
+        self.scope_depth += 1;
+    }
+
+    #[inline]
+    fn pop_scope_idx(&mut self) {
+        self.scope_depth -= 1;
+        if self.scope_depth >= self.scope_stack_inline.len() {
+            self.scope_stack_spill.pop();
+        }
+    }
+
+    #[inline]
+    fn snapshot_scope_stack(&mut self) -> (u32, u32) {
+        let start = self.nested_scope_pool.len() as u32;
+        let inline_len = self.scope_depth.min(self.scope_stack_inline.len());
+        self.nested_scope_pool
+            .extend_from_slice(&self.scope_stack_inline[..inline_len]);
+        if !self.scope_stack_spill.is_empty() {
+            self.nested_scope_pool
+                .extend_from_slice(&self.scope_stack_spill);
+        }
+        (start, self.scope_depth as u32)
     }
 
     fn new_scope(&mut self, root: NodeId) -> usize {
@@ -1056,18 +1119,17 @@ impl<'a> Collector<'a> {
     ) -> Option<()> {
         let ast = self.ast;
         let scope = self.new_scope(function);
-        self.scope_stack.push(scope);
+        self.push_scope_idx(scope);
         if !args.is_param_list(ast) {
             return None;
         }
-        // Rust-only (performance divergence): leaf parameters can be checked as
-        // they are declared. Defaults and patterns still need the full walk below.
+        // Rust-only (performance divergence): leaf parameters can be declared directly; defaults
+        // and patterns only need `walk(args)` if they may contain a nested function or class.
         let plain = args
             .children(ast)
             .all(|p| p.is_name(ast) && !p.has_children(ast));
         if plain {
             for param in args.children(ast) {
-                self.check_name(param)?;
                 self.declare_var(scope, param)?;
             }
         } else {
@@ -1078,7 +1140,7 @@ impl<'a> Collector<'a> {
         {
             self.declare_var(scope, fn_name)?;
         }
-        if !plain {
+        if !plain && args.subtree_tokens(ast).may_have_function_or_class() {
             self.walk(args)?;
         }
         Some(())
@@ -1109,11 +1171,12 @@ impl<'a> Collector<'a> {
     /// scope roots are statements and the traversal visits the children of each node in order).
     fn walk(&mut self, mut n: NodeId) -> Option<()> {
         let ast = self.ast;
-        // Rust-only (performance divergence): descend the last child in place so
-        // e.g. a chain of property reads uses one frame. A scope still needs its
-        // own frame to pop the stack after the last child.
+        // Rust-only (performance divergence): non-statement subtrees cannot contain block scopes,
+        // so any expression/statement-without-blocks that lacks nested FUNCTION/CLASS nodes skips
+        // descending entirely in one `subtree_tokens` bit test.
         'descend: loop {
-            match n.get_token(ast) {
+            let token = n.get_token(ast);
+            match token {
                 Token::NUMBER
                 | Token::STRINGLIT
                 | Token::THIS
@@ -1127,33 +1190,56 @@ impl<'a> Collector<'a> {
                 | Token::BREAK
                 | Token::CONTINUE
                 | Token::DEBUGGER => return Some(()),
+                Token::FUNCTION => {
+                    self.vars.has_nested_function = true;
+                    let (start, len) = self.snapshot_scope_stack();
+                    self.nested_fns.push((n, start, len));
+                    return Some(());
+                }
+                Token::CLASS => return None,
+                Token::BLOCK
+                | Token::FOR
+                | Token::FOR_IN
+                | Token::FOR_OF
+                | Token::FOR_AWAIT_OF
+                | Token::SWITCH_BODY => {
+                    if Self::traversal_creates_block_scope(ast, n)? {
+                        let scope = self.enter_block_scope(n)?;
+                        self.push_scope_idx(scope);
+                        let mut child = n.get_first_child(ast);
+                        while let Some(c) = child {
+                            self.walk(c)?;
+                            child = c.get_next(ast);
+                        }
+                        self.pop_scope_idx();
+                        return Some(());
+                    }
+                }
+                Token::IF
+                | Token::WHILE
+                | Token::DO
+                | Token::SWITCH
+                | Token::CASE
+                | Token::DEFAULT_CASE
+                | Token::TRY
+                | Token::CATCH
+                | Token::LABEL
+                | Token::WITH => {}
                 Token::GETPROP | Token::OPTCHAIN_GETPROP => {
+                    if !n.subtree_tokens(ast).may_have_function_or_class() {
+                        return Some(());
+                    }
                     let Some(receiver) = n.get_first_child(ast) else {
                         return Some(());
                     };
                     n = receiver;
                     continue;
                 }
-                Token::FUNCTION => {
-                    self.vars.has_nested_function = true;
-                    let start = self.nested_scope_pool.len() as u32;
-                    let len = self.scope_stack.len() as u32;
-                    self.nested_scope_pool.extend_from_slice(&self.scope_stack);
-                    self.nested_fns.push((n, start, len));
-                    return Some(());
-                }
-                Token::CLASS => return None,
-                Token::NAME => self.check_name(n)?,
-                _ if Self::traversal_creates_block_scope(ast, n)? => {
-                    let scope = self.enter_block_scope(n)?;
-                    self.scope_stack.push(scope);
-                    for child in n.children(ast) {
-                        self.walk(child)?;
+                _ => {
+                    if !n.subtree_tokens(ast).may_have_function_or_class() {
+                        return Some(());
                     }
-                    self.scope_stack.pop();
-                    return Some(());
                 }
-                _ => {}
             }
             let mut child = n.get_first_child(ast);
             while let Some(c) = child {
@@ -1271,6 +1357,10 @@ impl<'a> Collector<'a> {
         block_root: NodeId,
     ) -> Option<()> {
         let ast = self.ast;
+        let toks = n.subtree_tokens(ast);
+        if !toks.may_have_declaration() && !toks.may_have_function_or_class() {
+            return Some(());
+        }
         let is_block_start = block_scope.is_some() && n == block_root;
         let entering_new_block = !is_block_start && NodeUtil::creates_block_scope(ast, n);
         if entering_new_block && hoist_scope.is_none() {
@@ -1303,9 +1393,8 @@ impl<'a> Collector<'a> {
         }
         debug_assert_eq!(s + 1, self.vars.scopes.len());
         let index = self.vars.ordered.len();
-        let entry = self.vars.all.entry(name_ref.clone());
-        if let indexmap::map::Entry::Occupied(ref occupied) = entry {
-            let existing = &self.vars.ordered[*occupied.get()];
+        if let Some(existing_idx_ref) = self.vars.all.get_mut(name_ref) {
+            let existing = &self.vars.ordered[*existing_idx_ref];
             // port: SyntacticScopeCreator.ScopeScanner#isShadowingAllowed
             // The latest declaration is in this scope for a redeclaration. The function
             // body is populated immediately after the parameters, which it cannot shadow.
@@ -1314,13 +1403,24 @@ impl<'a> Collector<'a> {
             {
                 return Some(());
             }
+            let declaration_type = Self::declaration_type(ast, n)?;
+            // NodeUtil.getAllVarsDeclaredInFunction keeps the first key's position on shadowing.
+            *existing_idx_ref = index;
+            self.vars.scope_var_counts[s] += 1;
+            self.vars.ordered.push(FunctionVar {
+                name: name_ref.clone(),
+                name_node: n,
+                scope: s,
+                declaration_type,
+            });
+            return Some(());
         }
         let declaration_type = Self::declaration_type(ast, n)?;
-        // NodeUtil.getAllVarsDeclaredInFunction keeps the first key's position on shadowing.
-        entry.insert_entry(index);
+        let owned = name_ref.clone();
+        self.vars.all.insert(owned.clone(), index);
         self.vars.scope_var_counts[s] += 1;
         self.vars.ordered.push(FunctionVar {
-            name: name_ref.clone(),
+            name: owned,
             name_node: n,
             scope: s,
             declaration_type,
@@ -1593,6 +1693,9 @@ mod tests {
             "function f(x) { var y = x; return function(exports) { return exports + y; }; }",
             "function f(x) { var y = x; return function() { return () => arguments[0] + y; }; }",
             "function f(x) { var y = x; return function(a = y) { var y = 2; return a + y + arguments.length; }; }",
+            "function f() { return arguments.length; }",
+            "function f(x) { var y = x + arguments.length; return y; }",
+            "function f(exports) { return exports; }",
         ];
         for src in cases {
             let (handled, total) = check(src);
@@ -1618,15 +1721,17 @@ mod tests {
             FunctionVars::collect_for_coalesce(&compiler, function)
         }
         use super::CollectedVars::{NoMerge, TooManyVars, Vars};
-        assert!(matches!(
-            screen("function f(x,y) {return x+y;}"),
-            Some(NoMerge)
-        ));
+        for src in [
+            "function f(x,y) {return x+y;}",
+            "function f(x) {function g() {} return g(x);}",
+        ] {
+            assert!(matches!(screen(src), Some(NoMerge)), "{src}");
+        }
         for src in [
             "(function inner(x) {return inner(x);});",
             "function f(x) {try {g(x);} catch (err) {g(err);} }",
             "function f(x) {let {a,b} = x; return a+b;}",
-            "function f(x) {function g() {} return g(x);}",
+            "function f(x) {function g() {} var y = x; return g(y);}",
             "function f(x) {if (x) {var y = x;} return y;}",
         ] {
             assert!(matches!(screen(src), Some(Vars(_))), "{src}");
@@ -1645,12 +1750,12 @@ mod tests {
     #[test]
     fn leaves_some_functions_to_the_scopes() {
         for src in [
-            "function f() { return arguments.length; }",
+            "function f(arguments) { return arguments; }",
             "function f() { class C {} return C; }",
-            "function f() { return () => arguments[0]; }",
-            "function f(exports) { return exports; }",
         ] {
             assert_eq!(check(src).0, 0, "{src}");
         }
+        // Outer function leaves arrow-captured `arguments` to scopes; inner arrow is handled.
+        assert_eq!(check("function f() { return () => arguments[0]; }"), (1, 2));
     }
 }

@@ -17,8 +17,10 @@
 //   src/com/google/javascript/jscomp/DefaultNameGenerator.java.
 
 use crate::name_generator::{NameGenerator, ReservedNames};
-use closure_rhino::fast_hash::{IndexMap, IndexSet};
-use closure_rhino::{js_string::JsString, token_stream::TokenStream};
+use closure_rhino::fast_hash::{IndexMap, IndexSet, LookupSet};
+use closure_rhino::{
+    js_string::JsString, rhino_string_pool::RhinoStringPool, token_stream::TokenStream,
+};
 use std::sync::{Arc, RwLock};
 
 pub const FIRST_CHAR: &[u16] =
@@ -260,6 +262,166 @@ impl DefaultNameGenerator {
     fn contains(&self, arr: &[usize], c: u16) -> bool {
         arr.iter().any(|&i| self.priority_lookup_map[i].name == c)
     }
+
+    /// Rust-only (performance divergence): batch-generates `count` interned names under a single
+    /// `reserved_names` read lock + filtered short-name table and a thread-local string-pool cache,
+    /// avoiding per-name `RwLock` acquisitions, `Vec<u16>`/`JsString` allocations, and 55K-entry
+    /// hash probes while producing the exact same name sequence as `generate_next_name`.
+    pub(crate) fn generate_next_names_interned(
+        &mut self,
+        count: usize,
+        out: &mut Vec<JsString>,
+        add_to_reserved: bool,
+    ) {
+        if count == 0 {
+            return;
+        }
+        let prefix_units = self.prefix.as_units();
+        if prefix_units.len() > 16 || self.first_chars.is_empty() || self.non_first_chars.is_empty()
+        {
+            let start = out.len();
+            out.reserve(count);
+            RhinoStringPool::with_thread_cache(|| {
+                for _ in 0..count {
+                    let name = RhinoStringPool::add_or_get(self.generate_next_name());
+                    if add_to_reserved {
+                        self.reserved_names.write().unwrap().insert(name.clone());
+                    }
+                    out.push(name);
+                }
+            });
+            let _ = start;
+            return;
+        }
+
+        let first_units: Vec<u16> = self
+            .first_chars
+            .iter()
+            .map(|&idx| self.priority_lookup_map[idx].name)
+            .collect();
+        let non_first_units: Vec<u16> = self
+            .non_first_chars
+            .iter()
+            .map(|&idx| self.priority_lookup_map[idx].name)
+            .collect();
+        let f_len = first_units.len() as i32;
+        let nf_len = non_first_units.len() as i32;
+
+        let start_len = out.len();
+        let target_len = start_len + count;
+        out.reserve(count);
+
+        {
+            let reserved_guard = self.reserved_names.read().unwrap();
+            let mut short_reserved: LookupSet<u64> = LookupSet::default();
+            let mut short_len_mask: u8 = 0;
+            for s in reserved_guard.iter() {
+                let u = s.as_units();
+                if u.len() <= 7
+                    && u.starts_with(prefix_units)
+                    && let Some(packed) = pack_short_ascii_units(u)
+                {
+                    short_len_mask |= 1u8 << (u.len() as u8);
+                    short_reserved.insert(packed);
+                }
+            }
+
+            let mut buf = [0u16; 32];
+            buf[..prefix_units.len()].copy_from_slice(prefix_units);
+
+            // Every generated name in a batch is strictly unique, so skip `with_thread_cache`
+            // (which would incur a 0% hit rate and allocate/rehash a temporary table).
+            while out.len() < target_len {
+                let mut len = prefix_units.len();
+                let mut i = self.name_count;
+                if len == 0 {
+                    let pos = (i % f_len) as usize;
+                    buf[0] = first_units[pos];
+                    len = 1;
+                    i /= f_len;
+                }
+                while i > 0 {
+                    i = i.wrapping_sub(1);
+                    let pos = (i % nf_len) as usize;
+                    buf[len] = non_first_units[pos];
+                    len += 1;
+                    i /= nf_len;
+                }
+                self.name_count = self.name_count.wrapping_add(1);
+                let cand = &buf[..len];
+                if is_keyword_or_bad_units(cand) {
+                    continue;
+                }
+                if len <= 7 {
+                    if (short_len_mask & (1u8 << (len as u8))) != 0
+                        && let Some(packed) = pack_short_ascii_units(cand)
+                        && short_reserved.contains(&packed)
+                    {
+                        continue;
+                    }
+                } else {
+                    let tmp = JsString::from_slice(cand);
+                    if reserved_guard.contains(&tmp) {
+                        continue;
+                    }
+                }
+                out.push(RhinoStringPool::add_or_get_slice(cand));
+            }
+        }
+
+        if add_to_reserved {
+            let mut rw = self.reserved_names.write().unwrap();
+            rw.reserve(count);
+            for name in &out[start_len..target_len] {
+                rw.insert(name.clone());
+            }
+        }
+    }
+}
+
+#[inline]
+fn pack_short_ascii_units(units: &[u16]) -> Option<u64> {
+    if units.len() > 7 {
+        return None;
+    }
+    let mut key = (units.len() as u64) << 56;
+    for (i, &u) in units.iter().enumerate() {
+        if u >= 128 {
+            return None;
+        }
+        key |= u64::from(u) << (i * 8);
+    }
+    Some(key)
+}
+
+#[inline]
+fn is_keyword_or_bad_units(units: &[u16]) -> bool {
+    match units.len() {
+        2 => matches!(
+            (units[0], units[1]),
+            (0x69, 0x66) /* if */ | (0x69, 0x6e) /* in */ | (0x64, 0x6f) /* do */
+        ),
+        3 => matches!(
+            (units[0], units[1], units[2]),
+            (0x66, 0x6f, 0x72) /* for */
+                | (0x69, 0x6e, 0x74) /* int */
+                | (0x6e, 0x65, 0x77) /* new */
+                | (0x74, 0x72, 0x79) /* try */
+                | (0x76, 0x61, 0x72) /* var */
+                | (0x6c, 0x65, 0x74) /* let */
+        ),
+        4..=10 | 12 => {
+            if !units
+                .iter()
+                .all(|&c| (b'a' as u16..=b'z' as u16).contains(&c))
+            {
+                return false;
+            }
+            let s = JsString::from_slice(units);
+            TokenStream::is_keyword(&s) || DefaultNameGenerator::is_bad_name(&s)
+        }
+        _ => false,
+    }
 }
 
 impl Default for DefaultNameGenerator {
@@ -316,19 +478,52 @@ impl NameGenerator for DefaultNameGenerator {
     }
     // port: DefaultNameGenerator#generateNextName
     fn generate_next_name(&mut self) -> JsString {
+        let prefix_units = self.prefix.as_units();
+        let f_len = self.first_chars.len() as i32;
+        let nf_len = self.non_first_chars.len() as i32;
+        if prefix_units.len() <= 16 {
+            let mut buf = [0u16; 32];
+            buf[..prefix_units.len()].copy_from_slice(prefix_units);
+            loop {
+                let mut len = prefix_units.len();
+                let mut i: i32 = self.name_count;
+                if len == 0 {
+                    let pos: i32 = i % f_len;
+                    buf[0] = self.priority_lookup_map[self.first_chars[pos as usize]].name;
+                    len = 1;
+                    i /= f_len;
+                }
+                while i > 0 {
+                    i = i.wrapping_sub(1);
+                    let pos: i32 = i % nf_len;
+                    buf[len] = self.priority_lookup_map[self.non_first_chars[pos as usize]].name;
+                    len += 1;
+                    i /= nf_len;
+                }
+                self.name_count = self.name_count.wrapping_add(1);
+                let cand = &buf[..len];
+                if is_keyword_or_bad_units(cand) {
+                    continue;
+                }
+                let name = JsString::from_slice(cand);
+                if !self.reserved_names.read().unwrap().contains(&name) {
+                    return name;
+                }
+            }
+        }
         loop {
-            let mut sb = self.prefix.as_units().to_vec();
+            let mut sb = prefix_units.to_vec();
             let mut i: i32 = self.name_count;
             if sb.is_empty() {
-                let pos: i32 = i % self.first_chars.len() as i32;
+                let pos: i32 = i % f_len;
                 sb.push(self.priority_lookup_map[self.first_chars[pos as usize]].name);
-                i /= self.first_chars.len() as i32;
+                i /= f_len;
             }
             while i > 0 {
                 i = i.wrapping_sub(1);
-                let pos: i32 = i % self.non_first_chars.len() as i32;
+                let pos: i32 = i % nf_len;
                 sb.push(self.priority_lookup_map[self.non_first_chars[pos as usize]].name);
-                i /= self.non_first_chars.len() as i32;
+                i /= nf_len;
             }
             self.name_count = self.name_count.wrapping_add(1);
             let name = JsString::from_units(sb);
@@ -368,3 +563,75 @@ replay_default_name_generator_fields!(
     first_chars: Vec<usize>,
     non_first_chars: Vec<usize>,
 );
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn batch_interned_matches_single_generate_next_name() {
+        let mut reserved = IndexSet::default();
+        for w in ["a", "b", "aa", "ab", "aB", "if", "for", "longReservedName"] {
+            reserved.insert(JsString::from(w));
+        }
+        let mut single = DefaultNameGenerator::with_reserved_characters(
+            Arc::new(RwLock::new(reserved.clone())),
+            JsString::from(""),
+            &IndexSet::default(),
+        );
+        let mut batch = DefaultNameGenerator::with_reserved_characters(
+            Arc::new(RwLock::new(reserved)),
+            JsString::from(""),
+            &IndexSet::default(),
+        );
+        let expected: Vec<JsString> = (0..4000)
+            .map(|_| {
+                let s = single.generate_next_name();
+                single.reserved_names.write().unwrap().insert(s.clone());
+                s
+            })
+            .collect();
+        let mut actual = Vec::new();
+        batch.generate_next_names_interned(4000, &mut actual, true);
+        assert_eq!(actual, expected);
+        assert_eq!(
+            *batch.reserved_names.read().unwrap(),
+            *single.reserved_names.read().unwrap()
+        );
+    }
+
+    #[test]
+    fn keyword_or_bad_units_matches_token_stream() {
+        for s in [
+            "a",
+            "if",
+            "in",
+            "do",
+            "to",
+            "for",
+            "int",
+            "new",
+            "try",
+            "var",
+            "let",
+            "foo",
+            "eval",
+            "void",
+            "yield",
+            "await",
+            "class",
+            "return",
+            "default",
+            "function",
+            "interface",
+            "instanceof",
+            "synchronized",
+            "IF",
+            "a1",
+        ] {
+            let js = JsString::from(s);
+            let expected = TokenStream::is_keyword(&js) || DefaultNameGenerator::is_bad_name(&js);
+            assert_eq!(is_keyword_or_bad_units(js.as_units()), expected, "{s}");
+        }
+    }
+}
