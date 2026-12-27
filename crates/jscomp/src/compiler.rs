@@ -4569,8 +4569,9 @@ impl Compiler {
     fn with_ast_arc<R>(&mut self, f: impl FnOnce(&Self, &Arc<Ast>) -> R) -> R {
         let ast = Arc::new(std::mem::replace(&mut self.ast, Ast::new()));
         let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(self, &ast)));
-        self.ast = Arc::try_unwrap(ast)
-            .expect("all pool workers must complete before restoring Compiler::ast");
+        self.ast = Arc::try_unwrap(ast).unwrap_or_else(|_| {
+            panic!("all pool workers must complete before restoring Compiler::ast")
+        });
         match res {
             Ok(v) => v,
             Err(panic) => std::panic::resume_unwind(panic),

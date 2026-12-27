@@ -301,9 +301,15 @@ pub fn run_on_pool<R: Send + 'static>(
             let batch = Arc::clone(&batch);
             state.jobs.push_back(Box::new(move || {
                 let res = catch_unwind(AssertUnwindSafe(|| work()));
+                // Drop this worker's `Arc<work>` BEFORE signaling completion so callers using
+                // `Arc::try_unwrap` on resources captured inside `work` right after `run_on_pool`
+                // returns cannot race with closure teardown on a preempted worker.
+                drop(work);
                 let mut guard = batch.results.lock().unwrap();
                 guard.push(res);
-                if batch.remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
+                let last = batch.remaining.fetch_sub(1, Ordering::AcqRel) == 1;
+                drop(guard);
+                if last {
                     batch.done.notify_one();
                 }
             }));
@@ -312,6 +318,7 @@ pub fn run_on_pool<R: Send + 'static>(
     pool.wake.notify_all();
 
     let here_res = catch_unwind(AssertUnwindSafe(|| work()));
+    drop(work);
 
     // Wait for all helpers, cooperatively executing any pending foreground jobs so nested calls
     // on the pool can never deadlock.
@@ -341,26 +348,27 @@ pub fn run_on_pool<R: Send + 'static>(
     out
 }
 
+type PoolSlot<T> = (Mutex<Option<std::thread::Result<T>>>, Condvar);
+
 /// Rust-only (performance divergence): submits a `'static` foreground job onto the persistent
 /// worker pool, returning a handle that waits cooperatively (never deadlocking on nested calls).
-/// If no pool worker is available, runs the job inline when `join()` is called.
+/// If no pool worker is available, runs the job inline when `join()` is called. Dropping an
+/// unjoined handle (for instance while unwinding from a panic) still waits for the worker to
+/// complete so any `Arc`s captured by the job are released before the caller resumes.
 pub struct PoolHandle<T> {
-    state: Arc<(Mutex<Option<std::thread::Result<T>>>, Condvar)>,
+    state: Option<Arc<PoolSlot<T>>>,
     inline: Option<Box<dyn FnOnce() -> T + Send + 'static>>,
 }
 
-impl<T: Send + 'static> PoolHandle<T> {
-    pub fn join(mut self) -> T {
-        if let Some(job) = self.inline.take() {
-            return job();
-        }
+impl<T> PoolHandle<T> {
+    fn wait_state(state: &PoolSlot<T>) -> std::thread::Result<T> {
         let pool = GlobalPool::get();
-        let (lock, cvar) = &*self.state;
+        let (lock, cvar) = state;
         loop {
             {
                 let mut guard = lock.lock().unwrap();
                 if let Some(res) = guard.take() {
-                    return res.unwrap_or_else(|panic| resume_unwind(panic));
+                    return res;
                 }
             }
             if let Some(job) = pool.try_pop() {
@@ -369,15 +377,34 @@ impl<T: Send + 'static> PoolHandle<T> {
             }
             let mut guard = lock.lock().unwrap();
             if let Some(res) = guard.take() {
-                return res.unwrap_or_else(|panic| resume_unwind(panic));
+                return res;
             }
             let (mut guard, _) = cvar
                 .wait_timeout(guard, std::time::Duration::from_micros(200))
                 .unwrap();
             if let Some(res) = guard.take() {
-                return res.unwrap_or_else(|panic| resume_unwind(panic));
+                return res;
             }
         }
+    }
+}
+
+impl<T> Drop for PoolHandle<T> {
+    fn drop(&mut self) {
+        if let Some(state) = self.state.take() {
+            let _ = Self::wait_state(&state);
+        }
+    }
+}
+
+impl<T: Send + 'static> PoolHandle<T> {
+    pub fn join(mut self) -> T {
+        if let Some(job) = self.inline.take() {
+            self.state = None;
+            return job();
+        }
+        let state = self.state.take().expect("PoolHandle joined once");
+        Self::wait_state(&state).unwrap_or_else(|panic| resume_unwind(panic))
     }
 }
 
@@ -387,33 +414,35 @@ pub fn spawn_on_pool<T: Send + 'static>(
     min_workers: usize,
     job: impl FnOnce() -> T + Send + 'static,
 ) -> PoolHandle<T> {
-    let state = Arc::new((Mutex::new(None), Condvar::new()));
     if !persistent_pool_enabled() || available_cpus() < 2 {
         return PoolHandle {
-            state,
+            state: None,
             inline: Some(Box::new(job)),
         };
     }
     let pool = GlobalPool::get();
     if pool.ensure_workers(min_workers.max(1)) == 0 {
         return PoolHandle {
-            state,
+            state: None,
             inline: Some(Box::new(job)),
         };
     }
+    let state = Arc::new((Mutex::new(None), Condvar::new()));
     let slot = Arc::clone(&state);
     {
         let mut guard = pool.state.lock().unwrap();
         guard.jobs.push_back(Box::new(move || {
             let res = catch_unwind(AssertUnwindSafe(job));
             let (lock, cvar) = &*slot;
-            *lock.lock().unwrap() = Some(res);
+            {
+                *lock.lock().unwrap() = Some(res);
+            }
             cvar.notify_one();
         }));
     }
     pool.wake.notify_one();
     PoolHandle {
-        state,
+        state: Some(state),
         inline: None,
     }
 }
@@ -570,5 +599,26 @@ mod tests {
         assert!(panicked.is_err());
         let ok = run_on_pool(2, Arc::new(|| 42usize));
         assert!(ok.iter().all(|&x| x == 42));
+
+        // Workers must drop their captured Arcs before signaling completion so callers can
+        // immediately reclaim sole ownership via `Arc::try_unwrap`.
+        for _ in 0..200 {
+            let shared = Arc::new(123usize);
+            let work = {
+                let shared = Arc::clone(&shared);
+                Arc::new(move || *shared)
+            };
+            let vals = run_on_pool(4, work);
+            assert!(vals.iter().all(|&v| v == 123));
+            assert_eq!(Arc::try_unwrap(shared), Ok(123));
+        }
+
+        // Dropping an unjoined PoolHandle still waits for the worker to release its captured Arc.
+        let shared = Arc::new(999usize);
+        {
+            let shared_clone = Arc::clone(&shared);
+            let _handle = spawn_on_pool(2, move || *shared_clone);
+        }
+        assert_eq!(Arc::try_unwrap(shared), Ok(999));
     }
 }
