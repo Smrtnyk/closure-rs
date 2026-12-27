@@ -43,6 +43,32 @@ pub fn has_memory_limit() -> bool {
     })
 }
 
+/// Remaining virtual address space in bytes when `RLIMIT_AS` is finite (Linux `/proc/self/`),
+/// or `None` when unlimited or not on Linux. Not cached because `VmSize` changes at runtime.
+pub fn remaining_address_space_bytes() -> Option<usize> {
+    if !has_memory_limit() {
+        return None;
+    }
+    let limits = std::fs::read_to_string("/proc/self/limits").ok()?;
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    parse_remaining_address_space(&limits, &status)
+}
+
+fn parse_remaining_address_space(limits: &str, status: &str) -> Option<usize> {
+    let limit_bytes: u64 = limits
+        .lines()
+        .find_map(|line| line.strip_prefix("Max address space"))
+        .and_then(|values| values.split_ascii_whitespace().next())
+        .and_then(|soft| soft.parse().ok())?;
+    let vm_size_kib: u64 = status
+        .lines()
+        .find_map(|line| line.strip_prefix("VmSize:"))
+        .and_then(|values| values.split_ascii_whitespace().next())
+        .and_then(|kib| kib.parse().ok())?;
+    let vm_size_bytes = vm_size_kib.saturating_mul(1024);
+    Some(usize::try_from(limit_bytes.saturating_sub(vm_size_bytes)).unwrap_or(usize::MAX))
+}
+
 /// `std::thread::available_parallelism`, asked once per process (on Linux it reads the process's
 /// affinity and cgroup quota files each time, and the parallel sections ask before each pass).
 /// One if memory is limited by address: the stacks of helpers would then use up, unused, what the
@@ -453,6 +479,20 @@ mod tests {
         assert!(limits_memory(&limits("unlimited", "524288000")));
         assert!(limits_memory(&limits("524288000", "unlimited")));
         assert!(!limits_memory(""));
+
+        let status = "Name:\tclosure-rs\nVmSize:\t  1060000 kB\nVmRSS:\t   50000 kB\n";
+        assert_eq!(
+            parse_remaining_address_space(&limits("unlimited", "unlimited"), status),
+            None
+        );
+        assert_eq!(
+            parse_remaining_address_space(&limits("unlimited", "1132462080"), status),
+            Some(1_132_462_080 - 1_060_000 * 1024)
+        );
+        assert_eq!(
+            parse_remaining_address_space(&limits("unlimited", "524288000"), status),
+            Some(0)
+        );
     }
 
     #[test]

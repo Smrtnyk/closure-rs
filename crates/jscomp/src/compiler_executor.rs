@@ -120,21 +120,20 @@ impl CompilerExecutor {
                 }
             }
         };
-        // Where the address space is limited (`ulimit -v`), reserving the full 64 MiB stack can
-        // barely succeed while leaving no virtual address space for the heap; start at the minimum
-        // compiler stack size instead so the allocator keeps headroom (still falling back to the
-        // calling thread if even that cannot be started).
-        let mut stack_size = if closure_rhino::helper_threads::has_memory_limit() {
-            MIN_COMPILER_STACK_SIZE
-        } else {
-            COMPILER_STACK_SIZE
-        };
-        while Self::get_default_executor_service()
-            .stack_size(stack_size)
-            .spawn(run(process.clone()))
-            .is_err()
-        {
-            stack_size /= 2;
+        // Where the address space is limited (`ulimit -v`), keep at least `MIN_VA_HEADROOM` free
+        // after reserving the compiler thread's stack so glibc/TLS/file mappings cannot hit ENOMEM
+        // right after `spawn` succeeds. If even `MIN_COMPILER_STACK_SIZE` would not leave that
+        // headroom, run directly on the calling thread (which already has a stack).
+        const MIN_VA_HEADROOM: usize = 1 << 24;
+        let mut stack_size = COMPILER_STACK_SIZE;
+        if let Some(free_va) = closure_rhino::helper_threads::remaining_address_space_bytes() {
+            while stack_size >= MIN_COMPILER_STACK_SIZE
+                && free_va < stack_size.saturating_add(MIN_VA_HEADROOM)
+            {
+                stack_size /= 2;
+            }
+        }
+        loop {
             if stack_size < MIN_COMPILER_STACK_SIZE {
                 let (_, f) = process.lock().unwrap().take().expect("run once");
                 // No thread waits for jobs: they are dropped (`run_on_waiting_thread`).
@@ -142,6 +141,14 @@ impl CompilerExecutor {
                 PROCESS_COMPILER_THREAD.with(|flag| flag.set(true));
                 return closure_rhino::rhino_string_pool::RhinoStringPool::with_thread_cache(f);
             }
+            if Self::get_default_executor_service()
+                .stack_size(stack_size)
+                .spawn(run(process.clone()))
+                .is_ok()
+            {
+                break;
+            }
+            stack_size /= 2;
         }
         loop {
             match receiver
