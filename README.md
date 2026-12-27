@@ -64,9 +64,9 @@ systems, [build from source](#building); those builds are not tested by the proj
 ### Java and closure-rs
 
 The table compares the Java reference compiler at `v20261216` with the profile-guided Linux
-x64 binary shipped in `closure-rs@20261216.2.0`. Wall time and peak resident set size (RSS)
+x64 binary shipped in `closure-rs@20261216.3.0`. Wall time and peak resident set size (RSS)
 are medians of five fresh processes per compiler on one
-[GitHub Actions runner](https://github.com/Smrtnyk/closure-rs/actions/runs/51170383818)
+[GitHub Actions runner](https://github.com/Smrtnyk/closure-rs/actions/runs/52080423900)
 (4 vCPUs, AMD EPYC 7763, Ubuntu 24.04.5 LTS). Java ran on Temurin 21.0.12.1 with
 default JVM settings. Speedup is Java wall time divided by closure-rs wall time, calculated
 before rounding. The times depend on the processor of the runner, so tables of different releases
@@ -74,16 +74,16 @@ cannot be compared with each other; the next section compares two releases on on
 
 | Project (JavaScript input) | Level | Java | closure-rs | Speedup | Java peak RSS | closure-rs peak RSS |
 |---|---|---:|---:|---:|---:|---:|
-| ONLYOFFICE spreadsheet SDK 9.2.0.119 (34.9 MB) | ADVANCED | 76.34 s | 6.43 s | 11.9× | 2,510 MiB | 1,076 MiB |
-|  | SIMPLE | 58.63 s | 4.52 s | 13.0× | 2,227 MiB | 912 MiB |
-| three.js r186 (1.3 MB) | ADVANCED | 15.61 s | 0.60 s | 26.2× | 608 MiB | 180 MiB |
-|  | SIMPLE | 10.26 s | 0.30 s | 33.9× | 504 MiB | 141 MiB |
-| fabric.js 7.4.0 (0.8 MB) | ADVANCED | 12.62 s | 0.48 s | 26.1× | 500 MiB | 134 MiB |
-|  | SIMPLE | 7.47 s | 0.19 s | 38.7× | 420 MiB | 98 MiB |
-| d3 7.9.0 (0.6 MB) | ADVANCED | 12.74 s | 0.47 s | 27.2× | 510 MiB | 158 MiB |
-|  | SIMPLE | 8.93 s | 0.25 s | 35.8× | 538 MiB | 112 MiB |
-| lodash 4.17.21 (0.2 MB) | ADVANCED | 8.17 s | 0.17 s | 49.1× | 386 MiB | 103 MiB |
-|  | SIMPLE | 5.24 s | 0.11 s | 48.2× | 352 MiB | 77 MiB |
+| ONLYOFFICE spreadsheet SDK 9.2.0.119 (34.9 MB) | ADVANCED | 74.89 s | 5.25 s | 14.3× | 2,391 MiB | 841 MiB |
+|  | SIMPLE | 54.90 s | 3.49 s | 15.7× | 2,303 MiB | 739 MiB |
+| three.js r186 (1.3 MB) | ADVANCED | 14.48 s | 0.49 s | 29.6× | 569 MiB | 177 MiB |
+|  | SIMPLE | 9.76 s | 0.28 s | 34.6× | 499 MiB | 123 MiB |
+| fabric.js 7.4.0 (0.8 MB) | ADVANCED | 12.15 s | 0.40 s | 30.6× | 518 MiB | 126 MiB |
+|  | SIMPLE | 7.58 s | 0.18 s | 42.5× | 398 MiB | 99 MiB |
+| d3 7.9.0 (0.6 MB) | ADVANCED | 12.89 s | 0.38 s | 33.5× | 486 MiB | 152 MiB |
+|  | SIMPLE | 8.01 s | 0.22 s | 37.1× | 525 MiB | 104 MiB |
+| lodash 4.17.21 (0.2 MB) | ADVANCED | 8.39 s | 0.14 s | 61.2× | 397 MiB | 98 MiB |
+|  | SIMPLE | 5.24 s | 0.09 s | 58.2× | 348 MiB | 77 MiB |
 
 The ONLYOFFICE browser build compiles 394 source files into two dependent ES5 chunks with
 source maps and renaming reports. At ADVANCED it took closure-rs 11× as long as three.js.
@@ -93,27 +93,28 @@ successfully, with byte-identical JavaScript, source maps and diagnostics.
 
 ### Change from the previous release
 
-On the same runner, the published Linux x64 binaries for `20261216.2.0` and
-`20261216.1.0` compiled all 52 jobs over six rounds, alternating which version ran first.
+On the same runner, the published Linux x64 binaries for `20261216.3.0` and
+`20261216.2.0` compiled all 52 jobs over six rounds, alternating which version ran first.
 The percentages are the geometric mean of the per-job median ratios. A negative value means
 less time or memory.
 
 | Workload | Jobs | Wall time | CPU time | Peak RSS |
 |---|---:|---:|---:|---:|
-| SIMPLE | 24 | −2.8% | −1.4% | +0.1% |
-| ADVANCED | 24 | −7.6% | −7.2% | −1.0% |
-| Flag variants | 4 | −4.8% | −3.0% | −2.5% |
-| All jobs | 52 | −5.2% | −4.3% | −0.6% |
+| SIMPLE | 24 | −7.2% | −8.0% | −5.7% |
+| ADVANCED | 24 | −8.3% | −8.3% | −3.4% |
+| Flag variants | 4 | −5.3% | −6.3% | −1.6% |
+| All jobs | 52 | −7.5% | −8.1% | −4.4% |
 
-Median wall time fell on 49 of 52 jobs and rose by at most 0.5% on the other three. The sum of
-the medians fell from 21.87 s to 21.22 s (3.0%), less than the mean because the largest project
-gained little: ONLYOFFICE took 2.4% less time in ADVANCED and 0.2% more in SIMPLE. Compiling four
-library bundles as five dependent chunks took 6.0% less time in SIMPLE and 5.0% less in ADVANCED.
+Median wall time fell on all 52 jobs. The sum of the medians fell from 20.50 s to 17.90 s
+(12.7%), more than the mean because the largest projects gained most: ONLYOFFICE took 17.2%
+less time in SIMPLE (4.17 s to 3.45 s) and 16.3% less in ADVANCED (6.24 s to 5.22 s), and
+compiling four library bundles as five dependent chunks took 12.6% less time in SIMPLE and
+13.9% less in ADVANCED.
 
-Peak RSS stayed about the same. It fell on 22 jobs and rose on 30, from 10.7% less (three.js
-modules in ADVANCED) to 10.5% more (d3-interpolate in SIMPLE, 56.8 MiB to 62.8 MiB); the smallest
-jobs vary by as much between runs of one version. Both versions produced identical output on all
-52 jobs.
+Peak RSS fell on 44 of 52 jobs, by up to 21.5% on ONLYOFFICE in ADVANCED (1,074 MiB to
+843 MiB) and 20.2% in SIMPLE (914 MiB to 730 MiB), and rose by at most 5.2% on the remaining
+eight (lodash-es in SIMPLE with pretty-printing, 107.8 MiB to 113.4 MiB). Both versions
+produced identical output on all 52 jobs.
 [Benchmark method and commands](bench/README.md#reproducing-the-readme-tables)
 
 ## Versioning
