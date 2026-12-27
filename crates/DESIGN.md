@@ -3260,3 +3260,115 @@ named by crate and file: `jstype/property_map.rs` is `crates/jstype/src/property
   to each other. The new code takes the place of the old in the file: its functions are aligned
   to 16 bytes and those of the old code to 64, which leaves room for longer jumps between separated
   blocks. The output is the same either way.
+- `jscomp/source_map_input.rs`, `sourcemap/{source_map_consumer_v3,base64_vlq}.rs`: on-disk UTF-8
+  input source maps stream-parse directly from UTF-8 bytes without UTF-16 expansion or a Gson DOM,
+  decoding Base64-VLQ from bytes, interning ASCII `sources`/`names` directly, and keeping
+  `sourcesContent` as UTF-8 `Arc<String>` (lazily converted to UTF-16 on demand and eligible for
+  background decoding at >= 256 KiB even under typechecking). Any non-canonical JSON, lone
+  surrogate, `sections`, or `x_*` extension falls back to the UTF-16/Gson path
+  (`CLOSURE_RS_FAST_INPUT_SOURCEMAP=off|on|verify`). `SourceMapConsumerV3::search` uses shift-based
+  entry-index binary search.
+- `sourcemap/{source_map_generator_v3,util}.rs`, `rhino/helper_threads.rs`, `jscomp/compiler.rs`,
+  `cli/abstract_command_line_runner.rs`: parallel V3 slice builders store delta-zigzag-varint
+  `CompactSegments` instead of 24 B `EmittedSeg` vectors and defer Base64-VLQ encoding into
+  `ParallelV3Tail::write_to_consuming`, streaming VLQ slices and `sourcesContent` entries in
+  bounded pipelines on a lazy `#![forbid(unsafe_code)]` persistent output worker pool
+  (`CLOSURE_RS_POOL=off`, `ulimit -v`-safe, gated on >= 256 KiB emitted code or embedded sources
+  and program node count excluding bundled externs) with ref-counted cross-chunk
+  `SharedEscapedSources`, 16 KiB buffered `sources`/`names` emission, mapping-weighted multi-chunk
+  slicing, and overlapped `.js`/`.js.map` writes.
+- `rhino/{java_lang/double,node,rhino_string_pool}.rs`, `parsing/ir_factory.rs`:
+  `IRFactory::normalize_number_at` parses decimal floats directly from `&[u16]` via stack-buffered
+  `parse_double_units`; `PropRemapper` uses `LookupMap`, skips JSDoc without node references via
+  `jsdoc_refers_to_nodes`, and rebuilds chains bottom-up in a single pass; scoped helper threads
+  lazily initialize per-thread `RhinoStringPool` caches on first intern.
+- `jscomp/{abstract_peephole_optimization,peephole_optimizations_pass,peephole_*,statement_fusion}.rs`:
+  `PeepholeOptimizationsPass` devirtualizes the 9 built-in peephole passes into a concrete
+  `PeepholeOp` enum (keeping `Custom(Box<dyn AbstractPeepholeOptimization>)` for tests), eliminating
+  vtable dispatch, repeated token lookups, and no-op `has_new_features()` checks. On large builds
+  (`!change_times_are_shown()`), parallel `&Ast` workers build an exact-post-order 8-byte
+  `WorkItem` candidate worklist (`CLOSURE_RS_PEEPHOLE_WORKLIST=off|verify`) and filtered
+  `postNormalizePeephole` block lists (`CLOSURE_RS_PEEPHOLE_LISTED=off|verify`);
+  `latePeepholeOptimizations` drains `SyntacticScopeCache` coarsely after worklist execution so
+  `varCheckValidity` skips stale queue replay. `CandidateRules` threads `remaining: u16` for early
+  exit, and `PeepholeMinimizeConditions` / `PeepholeSubstituteAlternateSyntax` /
+  `PeepholeReplaceKnownMethods` / `StatementFusion` add zero-allocation fast paths.
+- `jscomp/{inline_functions,function_injector,function_argument_injector,expression_decomposer}.rs`:
+  `InlineFunctions` replaces per-unit scans with O(1) `DeepUnitStamp` + cached `container_units`,
+  cross-run `KeptCost` caching in `FunctionFactsCache`, read-only `ExpressionDecomposer` call-site
+  prescreening, filtered `resolve_inline_conflicts`, pruned post-order Walk 3, direct
+  `FunctionInjector::try_fast_mutate_block` (`CLOSURE_RS_FAST_BLOCK_INLINE=off|on|verify`), and
+  Bloom-filtered single-pass `FunctionArgumentInjector`, with parallel workers gated at
+  `root_chars >= 1_000_000`.
+- `jscomp/{inline_and_collapse_properties,inline_properties,inline_simple_methods,optimize_calls,pure_function_identifier}.rs`,
+  `jscomp/{es6_rewrite_class,es6_rewrite_destructuring,es6_for_of_converter,es6_rewrite_rest_parameters,es6_rewrite_spread_expressions,late_es6_to_es3_converter,rewrite_logical_assignment_operators_pass,rewrite_nullish_coalesce_operator,rewrite_optional_chaining_operator}.rs`:
+  `Es6RewriteClass` gates `GlobalNamespace` and super-call rewriting on live `Token::SUPER` with a
+  root-filtered namespace (`CLOSURE_RS_ES6_SUPER_FILTERED_GN=off|on|verify`), and 8 ES transpilers
+  use `FocusedCallback` preserving `UniqueIdSupplier` order. `InlineAndCollapseProperties` uses
+  guarded `skim_visits` for `FindDynamicallyImportedModules`, skips `decisions_log` locking when
+  inactive, pre-marks exact live `CONST` destructuring aliases, and memoizes
+  `AggressiveInlineAliases::maybe_inline_inner_name`. `InlineSimpleMethods`, `InlineProperties`,
+  `OptimizeCalls` (parallel `SymbolUniverse` + radix merge + sharded incremental updates), and
+  `PureFunctionIdentifier` (skipping Java `HashMap` bucket order when `!validate_artificial_purity`
+  and coalescing parallel-resolved change scopes) use O(1) stamps, pool-ID bitsets/Blooms, and
+  `root_chars >= 1_000_000` parallel thresholds.
+- `jscomp/{code_generator,code_printer,code_consumer}.rs`: `append_char`, `add_ascii_no_newline`,
+  `add_quoted_no_newline`, `WORD_CHAR_ASCII` and `fast_precedence` LUTs, single-digit integer fast
+  path, zero-alloc `append_hex`/`region_matches`, and `inline_source_file_id` dedup in
+  `MappedCodePrinter::track_licenses`.
+- `jscomp/{reference_collector.rs,reference_collector/*,inline_variables.rs,inline_object_literals.rs,variable_reference_check.rs,infer_consts.rs}`:
+  Single-wave arbitrary-height bottom-up DAG (`AtomicU32` + `OnceLock`) and thread-local scratch
+  for `VariableReferenceCheck`/`InferConsts`, plus in-place handoff of extern-redeclared hoisted
+  globals. `InlineVariables` short-circuits non-inlinable `NAME`-initialized aliases without
+  dirtying outer `CleanSubtreeCache` frames, resolves negative cases on borrowed
+  `&ReferenceCollection` before `StandardVarExpert` allocation, and skips clean `LOCALS_ONLY`
+  scripts/functions. `ReferenceCollector` tracks dense `var_sat` saturation, shares a 4096-slot
+  `lookup_kept_var_meta` cache, enables `Callback::passes_over`, and runs LPT-first `TreeScreener`
+  with lazy parallel nested rescreening. `InlineObjectLiterals` validates clean functions
+  structurally, uses `CleanSubtreeCache`/`FunctionReferenceCache` and a 4096-bit Bloom filter for
+  hoisted reachability, and gates parallel precompute at `root_chars >= 1.5M..2M`.
+- `jscomp/{var_check,process_defines,declared_global_externs_on_window,gather_extern_properties,normalize,ast_validator,es6_rewrite_modules,parallel_parse,compiler_input}.rs`,
+  `jscomp/{modules/*,deps/*,source_file/bundled_externs.rs}`: `VarCheck` validates unchanged bundled
+  externs via `ScriptNames::reference_name_refs()` and collects global vars directly in
+  `varCheckValidity`; `ProcessDefines` (`Mode::OPTIMIZE`, `< 1M` chars) scans `&Ast` directly
+  (`CLOSURE_RS_FAST_PROCESS_DEFINES=off|on|verify`); `DeclaredGlobalExternsOnWindow` caches copied
+  non-constructor JSDocs by `Arc` identity; `GatherExternProperties` skips `NodeTraversal` on
+  unchanged bundled externs and skips re-interning interned pool IDs; `Normalize` collects Pass 1
+  globals directly and caps `gen_strings` interning to `<= 2` threads. `Es6RewriteModules` uses
+  direct `RenameGlobalVars` with a Bloom `ShadowStack` and incremental `AccessorSummary` updates
+  (`CLOSURE_RS_ES6_SKIP_GETTERS=off|verify`); `EsModuleProcessor`/`ModuleMapCreator`/`ModuleLoader`
+  use direct scans, borrowed lookup caches, and ASCII path ordering; `parallel_parse` combines
+  stat checks, prebuilds regex dependency info, and pipelines multi-file jobs in consumer order.
+- `jscomp/{function_vars,structured_liveness,live_variables_analysis,control_flow_analysis,coalesce_variable_names,flow_sensitive_inline_variables,dead_assignments_elimination,default_name_generator,rename_properties,rename_vars,make_declared_names_unique}.rs`:
+  `FunctionVars` handles implicit `arguments`/`exports`/`this`/`super` reads, `ControlFlowAnalysis`
+  builds linear-function CFGs in O(k), `LiveVariablesAnalysis` uses inline 16-slot pool-ID lookups,
+  and `structured_liveness` enables conservative `NESTED_FUNCTIONS` screening for DAE.
+  `CoalesceVariableNames` skips `LiveRangeChecker` when `!has_write`; FSIV and DAE use coarse
+  whole-script `UnitCache` entries (`>= 32` scripts, DAE parallel threshold `250_000` chars);
+  `DefaultNameGenerator::generate_next_names_interned` batches generation under one lock;
+  `RenameProperties`, `RenameVars`, and `ContextualRenameInverter` use pool-ID bitsets, flat
+  worker-aggregated rewrite tables, unchanged bundled-extern fast paths, LPT scheduling, and
+  zero-alloc `$jscomp$N` inversion.
+- `jstype/src/{arrow_type,equality_checker,js_type,js_type_registry,js_type_registry/*,named_type,property,property_map,prototype_object_type,subtype_checker,union_type}.rs`,
+  `jscomp/{typed_scope_creator.rs,typed_scope_creator/*,type_inference.rs,type_inference_pass.rs,type_check.rs,type_validator.rs,check_access_controls.rs,serialization/{color_pool,convert_types_to_colors,js_type_reconserializer}.rs}`:
+  Compact inline `PropertyTable::One`, 4-element `UnionAlternates`/`ParameterList`, `LookupMap`
+  `eq_cache`, hash-bucketed `SubtypeCache`, and zero-copy `CRSTXT07` `typed_externs.bin`
+  (`StaticPropertyIndex` + RLE `extern_checks` + Section 11 `ExternColorIds`/`ExternAstProps`).
+  `TypedScopeCreator` uses O(1) tombstoned `remove_all_deferred_actions`, fused
+  `DirectFirstOrderAnalyzer` (`CLOSURE_RS_DIRECT_FOFA=off|verify`), and direct monomorphized scope
+  walkers; `TypeInference` extends structured inference to `WHILE`/`DO`/`FOR*`/`SWITCH` loops
+  (`CLOSURE_RS_ACYCLIC_INFERENCE=off|on|verify`) with shared `AcyclicInferenceScratch`;
+  `JSTypeData`'s interior-mutable flags use `AtomicBool`/`AtomicU8` (`Relaxed`) enabling direct and
+  LPT-scheduled parallel read-only `TypeCheck::js` (`CLOSURE_RS_PARALLEL_TYPECHECK=off|verify`,
+  gated at `>= 250K` chars/thread) with deterministic serial replay; `CheckAccessControls` adds
+  `passes_over`, per-`VarId` caching, and `WarningsGuard` gating (`CLOSURE_RS_FAST_ACCESS_CONTROLS=verify`);
+  `ConvertTypesToColors`/`ColorPool` skip untyped `replace_jstypes_in_range` and use precomputed
+  `ExternAstProps`/`ExternColorIds` and Bloom filters.
+- `jscomp/remove_unused_code.rs`, `jscomp/remove_unused_code/parallel_leaf.rs`: expanded parallel
+  `&Ast` `LeafSim` prefill for `LeafFunctionSummary` and property-gated `StagedSummary` (including
+  ES6 classes/destructuring/default params, nested `StagedFallbacks`, Run 0 `split_big_fns`,
+  per-function LPT work-stealing at `>= 16 KB`, `OUTER_REQUIRES_NO_FN_CLASS`/`OUTER_UNCOND_MARK`/
+  `OUTER_REQUIRES_LOCAL_LITERAL`, and cached failed/aborted entries), fixpoint dead-property
+  finalization (`LeafDeadProps`/`StagedDeadProps` with internal-pin `unsafe_dead_props` tracking),
+  128-bit 3-hash Bloom accessor-drop pruning, zero-`Arc::clone` `fast_hit` replay, and 2-entry MRU
+  per-scope `replay_scope_tables` lookup in `traverse_name_node`.
