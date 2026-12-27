@@ -177,16 +177,16 @@ impl ModuleLoader {
             .collect();
         paths.sort_by(|a, b| best_match_path_ordering(a, b));
         let total = paths.len();
-        let mut dupe_module_paths: IndexMap<String, usize> = IndexMap::<_, _>::default();
-        for p in paths {
-            *dupe_module_paths.entry(p).or_default() += 1;
-        }
-        if total != dupe_module_paths.len() {
+        if paths.windows(2).any(|w| w[0] == w[1]) {
+            let mut dupe_module_paths: IndexMap<&str, usize> = IndexMap::<_, _>::default();
+            for p in &paths {
+                *dupe_module_paths.entry(p.as_str()).or_default() += 1;
+            }
             let entries: Vec<_> = dupe_module_paths
                 .iter()
                 .map(|(p, count)| {
                     if *count == 1 {
-                        p.clone()
+                        (*p).to_owned()
                     } else {
                         format!("{p} x {count}")
                     }
@@ -198,17 +198,30 @@ impl ModuleLoader {
                 format!("[{}]", entries.join(", "))
             );
         }
-        dupe_module_paths.into_keys().collect()
+        let mut set = IndexSet::with_capacity_and_hasher(total, Default::default());
+        for p in paths {
+            set.insert(p);
+        }
+        set
     }
     // port: ModuleLoader#normalize
     pub fn normalize(path: &str, module_root_paths: &[String]) -> String {
-        let normalized_path = if Self::is_ambiguous_identifier(path) {
-            format!("/{path}")
-        } else {
-            path.into()
-        };
+        if module_root_paths.is_empty() {
+            return path.into();
+        }
+        if Self::is_ambiguous_identifier(path) {
+            for root in module_root_paths {
+                if let Some(root_no_slash) = root.strip_prefix('/')
+                    && let Some(trailing) = path.strip_prefix(root_no_slash)
+                    && let Some(trailing) = trailing.strip_prefix('/')
+                {
+                    return trailing.into();
+                }
+            }
+            return path.into();
+        }
         for root in module_root_paths {
-            if let Some(trailing) = normalized_path.strip_prefix(root)
+            if let Some(trailing) = path.strip_prefix(root)
                 && let Some(trailing) = trailing.strip_prefix('/')
             {
                 return trailing.into();
@@ -264,6 +277,9 @@ impl ModuleLoader {
 }
 // port: ModuleLoader#BEST_MATCH_PATH_ORDERING
 pub(crate) fn best_match_path_ordering(a: &str, b: &str) -> Ordering {
+    if a.is_ascii() && b.is_ascii() {
+        return b.len().cmp(&a.len()).then_with(|| a.cmp(b));
+    }
     b.encode_utf16()
         .count()
         .cmp(&a.encode_utf16().count())
@@ -346,6 +362,11 @@ impl ModulePath {
     // port: ModuleLoader.ModulePath#toModuleName
     pub fn to_module_name(&self) -> String {
         ModuleNames::to_module_name(&self.path)
+    }
+    /// Rust-only (performance divergence): borrow the normalized path without allocating via `Display`.
+    #[inline]
+    pub fn as_str(&self) -> &str {
+        &self.path
     }
     // port: ModuleLoader.ModulePath#resolveJsModule
     pub fn resolve_js_module(

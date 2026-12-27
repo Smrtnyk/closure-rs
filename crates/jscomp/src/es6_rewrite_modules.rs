@@ -55,7 +55,7 @@ use crate::{
 };
 use closure_jstype::{TypeId, js_type_native::JSTypeNative};
 use closure_parsing::parser::feature_set::Feature;
-use closure_rhino::fast_hash::{IndexMap, IndexSet};
+use closure_rhino::fast_hash::{IndexMap, IndexSet, LookupSet};
 use closure_rhino::node::SnapshotUse;
 use closure_rhino::{
     check_argument, check_not_null, check_state,
@@ -161,6 +161,11 @@ pub struct Es6RewriteModules {
     has_es6_goog_namespace: bool,
     /// Rust-only (performance divergence): see `should_traverse_script`.
     top_level_only: TopLevelMode,
+    /// Rust-only (performance divergence): getter property names added by `add_getter_export`
+    /// during this pass and whether any ES6 module renamed `"Object"` (which could alter
+    /// `Object.defineProperty` / `Object.defineProperties` / `Object.create` detection).
+    added_getter_names: Vec<JsString>,
+    renamed_object: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -169,6 +174,25 @@ enum TopLevelMode {
     On,
     Verify,
 }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SkipGettersMode {
+    Off,
+    On,
+    Verify,
+}
+
+/// Rust-only (performance divergence): controls skipping/incremental update of
+/// `GatherGetterAndSetterProperties::update` at the end of `Es6RewriteModules::process`
+/// (`CLOSURE_RS_ES6_SKIP_GETTERS=off|verify`).
+static SKIP_GETTERS_MODE: LazyLock<SkipGettersMode> =
+    LazyLock::new(
+        || match std::env::var("CLOSURE_RS_ES6_SKIP_GETTERS").as_deref() {
+            Ok("off") => SkipGettersMode::Off,
+            Ok("verify") => SkipGettersMode::Verify,
+            _ => SkipGettersMode::On,
+        },
+    );
 
 /// `CLOSURE_RS_ES6_MODULES_TOP_LEVEL=off` traverses every module; `=verify` traverses them and
 /// checks that every import and export is at the top level of a module body.
@@ -180,6 +204,61 @@ static TOP_LEVEL_MODE: LazyLock<TopLevelMode> =
             _ => TopLevelMode::On,
         },
     );
+
+/// Rust-only (performance divergence): `CLOSURE_RS_ES6_DIRECT_RENAME=off` runs `RenameGlobalVars`
+/// through `Focused` + `NodeTraversal` + `SyntacticScopeCreator` instead of the direct
+/// scope-tracking `&mut AbstractCompiler` walker.
+static DIRECT_RENAME_ENABLED: LazyLock<bool> =
+    LazyLock::new(|| std::env::var("CLOSURE_RS_ES6_DIRECT_RENAME").as_deref() != Ok("off"));
+
+/// Rust-only (performance divergence): shared immutable `@const` `JSDocInfo`s attached to every
+/// rewritten ES module's exports object and non-mutated export assignments.
+static MODULE_VAR_CONST_JSDOC: LazyLock<Option<Arc<JSDocInfo>>> = LazyLock::new(|| {
+    let mut builder = JSDocInfo::builder();
+    builder.record_constancy();
+    builder.build()
+});
+
+static EXPORT_ASSIGN_CONST_JSDOC: LazyLock<Option<Arc<JSDocInfo>>> = LazyLock::new(|| {
+    let mut builder = JSDocInfo::builder();
+    builder.parse_documentation();
+    builder.record_constancy();
+    builder.build()
+});
+
+static ARGUMENTS_JS_STRING: LazyLock<JsString> = LazyLock::new(|| JsString::from("arguments"));
+
+/// Rust-only (performance divergence): scoped shadow-name stack paired with a 64-bit Bloom mask
+/// so non-shadowed candidate names reject in O(1) without scanning the vector.
+#[derive(Default)]
+struct ShadowStack {
+    names: Vec<JsString>,
+    mask: u64,
+}
+
+impl ShadowStack {
+    #[inline]
+    fn mark(&self) -> (usize, u64) {
+        (self.names.len(), self.mask)
+    }
+
+    #[inline]
+    fn truncate(&mut self, mark: (usize, u64)) {
+        self.names.truncate(mark.0);
+        self.mask = mark.1;
+    }
+
+    #[inline]
+    fn push(&mut self, name: JsString, bit: u64) {
+        self.names.push(name);
+        self.mask |= bit;
+    }
+
+    #[inline]
+    fn contains(&self, name: &JsString, bit: u64) -> bool {
+        (self.mask & bit) != 0 && self.names.iter().any(|s| s == name)
+    }
+}
 
 impl Es6RewriteModules {
     /// Creates a new Es6RewriteModules instance which can be used to rewrite ES6 modules to a
@@ -236,6 +315,8 @@ impl Es6RewriteModules {
             chunk_output_type,
             has_es6_goog_namespace: false,
             top_level_only: TopLevelMode::Off,
+            added_getter_names: Vec::new(),
+            renamed_object: false,
         }
     }
 
@@ -493,9 +574,27 @@ impl Es6RewriteModules {
             self.create_exports_object(&module_name, t, script, module_object_type, &this_module);
 
         // Rename vars to not conflict in global scope.
-        let mut renamer = RenameGlobalVars::new(self, this_module.clone(), script);
-        NodeTraversal::traverse(t.get_compiler(), script, &mut Focused::new(&mut renamer));
-        let saw_goog = renamer.saw_goog;
+        let (saw_goog, renamed_obj) = {
+            let mut renamer = RenameGlobalVars::new(self, this_module.clone(), script);
+            if *DIRECT_RENAME_ENABLED
+                && self.preprocessor_symbol_table.is_none()
+                && !t.get_compiler().has_seen_name(WatchedName::Goog)
+                && t.get_compiler()
+                    .get_options()
+                    .get_synthetic_block_start_marker()
+                    .is_none()
+            {
+                renamer.walk_script_direct(t.get_compiler(), script, Some(input.clone()));
+                let renamed_obj = renamer.candidate_names.contains(&JsString::from("Object"));
+                (renamer.saw_goog, renamed_obj)
+            } else {
+                NodeTraversal::traverse(t.get_compiler(), script, &mut Focused::new(&mut renamer));
+                (renamer.saw_goog, true)
+            }
+        };
+        if renamed_obj {
+            self.renamed_object = true;
+        }
 
         // Rename the exports object to something we can reference later.
         let first = module_var.get_first_child(t).unwrap();
@@ -567,9 +666,7 @@ impl Es6RewriteModules {
         first.put_boolean_prop(t, NodeId::MODULE_EXPORT, true);
         // TODO(b/144593112): Stop adding JSDoc when this pass moves to always be after
         // typechecking.
-        let mut info_builder = JSDocInfo::builder();
-        info_builder.record_constancy();
-        module_var.set_jsdoc_info(t, info_builder.build());
+        module_var.set_jsdoc_info(t, MODULE_VAR_CONST_JSDOC.clone());
         first.set_declared_constant_var(t, true);
         let module_var_srcref = module_var.srcref_tree_if_missing(t, script);
         script.add_child_to_back(t, module_var_srcref);
@@ -648,11 +745,7 @@ impl Es6RewriteModules {
                     .create_assign(t.get_compiler(), get_prop, rhs);
                 // TODO(b/144593112): Stop adding JSDoc when this pass moves to always be after
                 // typechecking
-                let mut builder = JSDocInfo::builder();
-                builder.parse_documentation();
-                builder.record_constancy();
-                let info = builder.build();
-                assign.set_jsdoc_info(t, info);
+                assign.set_jsdoc_info(t, EXPORT_ASSIGN_CONST_JSDOC.clone());
                 let expr_result = self
                     .ast_factory
                     .expr_result(t.get_compiler(), assign)
@@ -666,7 +759,7 @@ impl Es6RewriteModules {
 
     // port: Es6RewriteModules#addGetterExport
     fn add_getter_export(
-        &self,
+        &mut self,
         compiler: &mut AbstractCompiler,
         script: NodeId,
         for_source_info: NodeId,
@@ -674,6 +767,7 @@ impl Es6RewriteModules {
         exported_name: &JsString,
         value: NodeId,
     ) {
+        self.added_getter_names.push(exported_name.clone());
         let getter = self
             .ast_factory
             .create_getter_def(compiler, exported_name.clone(), value);
@@ -1054,24 +1148,36 @@ impl Es6RewriteModules {
 
     // port: Es6RewriteModules#declareGlobalVariable
     fn declare_global_variable(&self, n: NodeId, t: &mut NodeTraversal<'_>) {
-        check_state!(n.is_name(t));
+        let current_script = t.get_current_script();
+        let input = t.get_input().cloned();
+        self.declare_global_variable_direct(t.get_compiler(), n, current_script, input);
+    }
+
+    fn declare_global_variable_direct(
+        &self,
+        compiler: &mut AbstractCompiler,
+        n: NodeId,
+        current_script: Option<NodeId>,
+        input: Option<crate::compiler_input::CompilerInput>,
+    ) {
+        check_state!(n.is_name(compiler));
         if !self.ast_factory.is_adding_types() {
             return;
         }
         let global_typed_scope = check_not_null!(self.global_typed_scope);
 
-        let name = n.get_string(t);
-        if global_typed_scope.has_own_slot(t.get_compiler(), name.clone()) {
-            let current_script = t.get_current_script().unwrap();
-            t.report(
+        let name = n.get_string(compiler);
+        if global_typed_scope.has_own_slot(compiler, name.clone()) {
+            let current_script = current_script.unwrap();
+            compiler.report(JSError::make(
+                compiler,
                 current_script,
                 &ILLEGAL_MODULE_RENAMING_CONFLICT,
                 &[&name.to_string()],
-            );
+            ));
         } else {
-            let type_ = check_not_null!(n.get_jstype(t));
-            let input = t.get_input().cloned();
-            global_typed_scope.declare(t.get_compiler(), name, Some(n), Some(type_), input, false);
+            let type_ = check_not_null!(n.get_jstype(compiler));
+            global_typed_scope.declare(compiler, name, Some(n), Some(type_), input, false);
         }
     }
 }
@@ -1101,7 +1207,67 @@ impl CompilerPass for Es6RewriteModules {
         // TranspilationPasses.maybeMarkFeaturesAsTranspiledAway}
         NodeUtil::remove_feature_from_all_scripts(compiler, root, Feature::MODULES);
         // This pass may add getters properties on module objects.
-        GatherGetterAndSetterProperties::update(compiler, externs, root);
+        let skip_mode = *SKIP_GETTERS_MODE;
+        let can_skip_getters = skip_mode != SkipGettersMode::Off
+            && !self.renamed_object
+            && compiler.get_accessor_summary().is_some()
+            && compiler
+                .get_options()
+                .get_assume_properties_are_statically_analyzable()
+            && !compiler.get_options().get_process_common_js_modules()
+            && !compiler.get_options().get_angular_pass()
+            && (self.added_getter_names.is_empty()
+                || compiler.get_options().get_typed_ast_output_file().is_none());
+        if can_skip_getters {
+            let mut updated_summary: Option<Arc<crate::accessor_summary::AccessorSummary>> = None;
+            if !self.added_getter_names.is_empty() {
+                let existing = compiler.get_accessor_summary().unwrap();
+                let needs_update = self.added_getter_names.iter().any(|name| {
+                    !existing
+                        .get_accessors()
+                        .get(name)
+                        .is_some_and(|k| k.has_getter())
+                });
+                if needs_update {
+                    let mut accessors = existing.get_accessors().clone();
+                    for name in &self.added_getter_names {
+                        accessors
+                            .entry(name.clone())
+                            .and_modify(|k| {
+                                *k = k.union_with(
+                                    crate::accessor_summary::PropertyAccessKind::GETTER_ONLY,
+                                );
+                            })
+                            .or_insert(crate::accessor_summary::PropertyAccessKind::GETTER_ONLY);
+                    }
+                    updated_summary = Some(Arc::new(
+                        crate::accessor_summary::AccessorSummary::create(accessors),
+                    ));
+                }
+            }
+            if skip_mode == SkipGettersMode::Verify {
+                let expected = updated_summary
+                    .unwrap_or_else(|| Arc::clone(compiler.get_accessor_summary().unwrap()));
+                GatherGetterAndSetterProperties::update(compiler, externs, root);
+                let actual = compiler.get_accessor_summary().unwrap();
+                assert_eq!(
+                    expected.get_accessors().len(),
+                    actual.get_accessors().len(),
+                    "CLOSURE_RS_ES6_SKIP_GETTERS=verify: accessor count mismatch"
+                );
+                for (k, v) in expected.get_accessors() {
+                    assert_eq!(
+                        actual.get_accessors().get(k),
+                        Some(v),
+                        "CLOSURE_RS_ES6_SKIP_GETTERS=verify: accessor mismatch for {k}"
+                    );
+                }
+            } else if let Some(summary) = updated_summary {
+                compiler.set_accessor_summary(summary);
+            }
+        } else {
+            GatherGetterAndSetterProperties::update(compiler, externs, root);
+        }
     }
 }
 
@@ -1471,7 +1637,10 @@ struct RenameGlobalVars<'a> {
     /// Rust-only (performance divergence): Bloom mask over `(script top-level vars ∪
     /// this_module.bound_names())` so unrelated NAMEs skip `t.get_scope()`.
     candidate_mask: u64,
-    candidate_names: IndexSet<JsString>,
+    candidate_names: LookupSet<JsString>,
+    /// Rust-only (performance divergence): caches `name -> name$$module$...` per module so
+    /// repeated references to the same top-level variable allocate once instead of per reference.
+    renamed_locals: closure_rhino::fast_hash::LookupMap<JsString, JsString>,
     /// Rust-only (performance divergence): tracks whether any `goog` NAME may exist after renaming
     /// so `rewrite_requires` can skip pure ES6 modules in O(1).
     saw_goog: bool,
@@ -1489,7 +1658,8 @@ impl<'a> RenameGlobalVars<'a> {
             this_module,
             script,
             candidate_mask: 0,
-            candidate_names: IndexSet::<_>::default(),
+            candidate_names: LookupSet::default(),
+            renamed_locals: closure_rhino::fast_hash::LookupMap::default(),
             saw_goog: false,
             global_name_suffix: None,
         }
@@ -1699,6 +1869,869 @@ impl<'a> RenameGlobalVars<'a> {
         }
     }
 
+    /// Rust-only (performance divergence): direct scope-tracking `&mut AbstractCompiler` walk of
+    /// `script` equivalent to `NodeTraversal::traverse(compiler, script, &mut Focused::new(self))`,
+    /// avoiding `Focused` pre-scan, `PathMarks`, `NodeTraversal`, and `SyntacticScope`/`VarId`
+    /// arena allocations on every ES6 module.
+    fn walk_script_direct(
+        &mut self,
+        compiler: &mut AbstractCompiler,
+        script: NodeId,
+        input: Option<crate::compiler_input::CompilerInput>,
+    ) {
+        let mut top_level_vars: LookupSet<JsString> = LookupSet::default();
+        let mut mask = 0u64;
+        Self::collect_hoist_scope_vars(&compiler.ast, script, true, &mut |name| {
+            mask |= Self::name_bit(&name);
+            self.candidate_names.insert(name.clone());
+            top_level_vars.insert(name);
+        });
+
+        let bound_names = self.this_module.bound_names();
+        self.candidate_names.reserve(bound_names.len());
+        for name in bound_names.keys() {
+            mask |= Self::name_bit(name);
+            self.candidate_names.insert(name.clone());
+        }
+        self.candidate_mask = mask;
+
+        let mut shadowed = ShadowStack::default();
+        self.walk_children_direct(
+            compiler,
+            script,
+            script,
+            &input,
+            &top_level_vars,
+            &mut shadowed,
+        );
+        self.visit_direct(
+            compiler,
+            script,
+            script.get_parent(compiler),
+            script,
+            &input,
+            &top_level_vars,
+            &shadowed,
+        );
+    }
+
+    fn collect_lhs_names(ast: &Ast, n: NodeId, out: &mut impl FnMut(JsString)) {
+        if n.has_one_child(ast)
+            && let Some(first) = n.get_first_child(ast)
+            && first.is_name(ast)
+        {
+            out(first.get_string(ast));
+        } else {
+            NodeUtil::visit_lhs_nodes_in_node_readonly(ast, n, &mut |lhs| {
+                out(lhs.get_string(ast));
+            });
+        }
+    }
+
+    /// Collects variables declared in a hoist scope (`SCRIPT`, function body `BLOCK`, or class
+    /// static `BLOCK`), mirroring `SyntacticScopeCreator::scan_vars`.
+    fn collect_hoist_scope_vars(
+        ast: &Ast,
+        root: NodeId,
+        in_block_scope: bool,
+        out: &mut impl FnMut(JsString),
+    ) {
+        fn scan(ast: &Ast, n: NodeId, in_block_scope: bool, out: &mut impl FnMut(JsString)) {
+            match n.get_token(ast) {
+                Token::VAR => {
+                    RenameGlobalVars::collect_lhs_names(ast, n, out);
+                    return;
+                }
+                Token::LET | Token::CONST => {
+                    if in_block_scope {
+                        RenameGlobalVars::collect_lhs_names(ast, n, out);
+                    }
+                    return;
+                }
+                Token::IMPORT => {
+                    RenameGlobalVars::collect_lhs_names(ast, n, out);
+                    return;
+                }
+                Token::EXPORT => {
+                    if let Some(decl) = n.get_first_child(ast) {
+                        scan(ast, decl, in_block_scope, out);
+                    }
+                    return;
+                }
+                Token::FUNCTION => {
+                    if in_block_scope
+                        && !NodeUtil::is_function_expression(ast, n)
+                        && let Some(fn_name) = n.get_first_child(ast)
+                        && fn_name.is_name(ast)
+                        && !fn_name.get_string_ref(ast).is_empty()
+                    {
+                        out(fn_name.get_string(ast));
+                    }
+                    return;
+                }
+                Token::CLASS => {
+                    if in_block_scope
+                        && !NodeUtil::is_class_expression(ast, n)
+                        && let Some(class_name) = n.get_first_child(ast)
+                        && class_name.is_name(ast)
+                        && !class_name.get_string_ref(ast).is_empty()
+                    {
+                        out(class_name.get_string(ast));
+                    }
+                    return;
+                }
+                Token::CATCH => {
+                    if in_block_scope {
+                        RenameGlobalVars::collect_lhs_names(ast, n, out);
+                    }
+                    if let Some(block) = n.get_second_child(ast) {
+                        scan(ast, block, in_block_scope, out);
+                    }
+                    return;
+                }
+                Token::BLOCK
+                | Token::FOR
+                | Token::FOR_IN
+                | Token::FOR_OF
+                | Token::FOR_AWAIT_OF
+                | Token::SWITCH_BODY => {
+                    let entering_new_block = NodeUtil::creates_block_scope(ast, n);
+                    if NodeUtil::is_shallow_statement_tree(ast, Some(n)) {
+                        let child_block = if entering_new_block {
+                            false
+                        } else {
+                            in_block_scope
+                        };
+                        let mut c = n.get_first_child(ast);
+                        while let Some(cur) = c {
+                            scan(ast, cur, child_block, out);
+                            c = cur.get_next(ast);
+                        }
+                    }
+                    return;
+                }
+                Token::DO
+                | Token::WHILE
+                | Token::WITH
+                | Token::IF
+                | Token::LABEL
+                | Token::TRY
+                | Token::SWITCH
+                | Token::CASE
+                | Token::DEFAULT_CASE => {}
+                _ => return,
+            }
+            let mut c = n.get_first_child(ast);
+            while let Some(cur) = c {
+                scan(ast, cur, in_block_scope, out);
+                c = cur.get_next(ast);
+            }
+        }
+
+        let mut c = root.get_first_child(ast);
+        while let Some(cur) = c {
+            scan(ast, cur, in_block_scope, out);
+            c = cur.get_next(ast);
+        }
+    }
+
+    fn push_shadow_if_candidate(&self, name: JsString, shadowed: &mut ShadowStack) {
+        let bit = Self::name_bit(&name);
+        if (self.candidate_mask & bit) != 0 && self.candidate_names.contains(&name) {
+            shadowed.push(name, bit);
+        }
+    }
+
+    fn push_lhs_shadows(&self, ast: &Ast, n: NodeId, shadowed: &mut ShadowStack) {
+        Self::collect_lhs_names(ast, n, &mut |s| {
+            self.push_shadow_if_candidate(s, shadowed);
+        });
+    }
+
+    /// Pushes candidate-matching declarations of a hoist scope (`FUNCTION` body or class static
+    /// `BLOCK`) onto `shadowed`.
+    fn push_hoist_shadows(&self, ast: &Ast, root: NodeId, shadowed: &mut ShadowStack) {
+        if self.candidate_mask == 0 {
+            return;
+        }
+        fn scan(
+            this: &RenameGlobalVars<'_>,
+            ast: &Ast,
+            n: NodeId,
+            in_block_scope: bool,
+            shadowed: &mut ShadowStack,
+        ) {
+            match n.get_token(ast) {
+                Token::VAR => {
+                    this.push_lhs_shadows(ast, n, shadowed);
+                    return;
+                }
+                Token::LET | Token::CONST => {
+                    if in_block_scope {
+                        this.push_lhs_shadows(ast, n, shadowed);
+                    }
+                    return;
+                }
+                Token::FUNCTION => {
+                    if in_block_scope
+                        && !NodeUtil::is_function_expression(ast, n)
+                        && let Some(fn_name) = n.get_first_child(ast)
+                        && fn_name.is_name(ast)
+                        && !fn_name.get_string_ref(ast).is_empty()
+                    {
+                        this.push_shadow_if_candidate(fn_name.get_string(ast), shadowed);
+                    }
+                    return;
+                }
+                Token::CLASS => {
+                    if in_block_scope
+                        && !NodeUtil::is_class_expression(ast, n)
+                        && let Some(class_name) = n.get_first_child(ast)
+                        && class_name.is_name(ast)
+                        && !class_name.get_string_ref(ast).is_empty()
+                    {
+                        this.push_shadow_if_candidate(class_name.get_string(ast), shadowed);
+                    }
+                    return;
+                }
+                Token::CATCH => {
+                    if in_block_scope {
+                        this.push_lhs_shadows(ast, n, shadowed);
+                    }
+                    if let Some(block) = n.get_second_child(ast) {
+                        scan(this, ast, block, in_block_scope, shadowed);
+                    }
+                    return;
+                }
+                Token::BLOCK
+                | Token::FOR
+                | Token::FOR_IN
+                | Token::FOR_OF
+                | Token::FOR_AWAIT_OF
+                | Token::SWITCH_BODY => {
+                    let entering_new_block = NodeUtil::creates_block_scope(ast, n);
+                    if NodeUtil::is_shallow_statement_tree(ast, Some(n)) {
+                        let child_block = if entering_new_block {
+                            false
+                        } else {
+                            in_block_scope
+                        };
+                        let mut c = n.get_first_child(ast);
+                        while let Some(cur) = c {
+                            scan(this, ast, cur, child_block, shadowed);
+                            c = cur.get_next(ast);
+                        }
+                    }
+                    return;
+                }
+                Token::DO
+                | Token::WHILE
+                | Token::WITH
+                | Token::IF
+                | Token::LABEL
+                | Token::TRY
+                | Token::SWITCH
+                | Token::CASE
+                | Token::DEFAULT_CASE => {}
+                _ => return,
+            }
+            let mut c = n.get_first_child(ast);
+            while let Some(cur) = c {
+                scan(this, ast, cur, in_block_scope, shadowed);
+                c = cur.get_next(ast);
+            }
+        }
+        let mut c = root.get_first_child(ast);
+        while let Some(cur) = c {
+            scan(self, ast, cur, true, shadowed);
+            c = cur.get_next(ast);
+        }
+    }
+
+    /// Pushes candidate-matching block-scoped declarations (`LET`/`CONST`/`FUNCTION`/`CLASS`/
+    /// `CATCH`) directly owned by block scope root `root`.
+    fn push_block_shadows(&self, ast: &Ast, root: NodeId, shadowed: &mut ShadowStack) {
+        if self.candidate_mask == 0 {
+            return;
+        }
+        fn scan(this: &RenameGlobalVars<'_>, ast: &Ast, n: NodeId, shadowed: &mut ShadowStack) {
+            match n.get_token(ast) {
+                Token::LET | Token::CONST => {
+                    this.push_lhs_shadows(ast, n, shadowed);
+                }
+                Token::FUNCTION => {
+                    if !NodeUtil::is_function_expression(ast, n)
+                        && let Some(fn_name) = n.get_first_child(ast)
+                        && fn_name.is_name(ast)
+                        && !fn_name.get_string_ref(ast).is_empty()
+                    {
+                        this.push_shadow_if_candidate(fn_name.get_string(ast), shadowed);
+                    }
+                }
+                Token::CLASS => {
+                    if !NodeUtil::is_class_expression(ast, n)
+                        && let Some(class_name) = n.get_first_child(ast)
+                        && class_name.is_name(ast)
+                        && !class_name.get_string_ref(ast).is_empty()
+                    {
+                        this.push_shadow_if_candidate(class_name.get_string(ast), shadowed);
+                    }
+                }
+                Token::CATCH => {
+                    this.push_lhs_shadows(ast, n, shadowed);
+                    if let Some(block) = n.get_second_child(ast)
+                        && !NodeUtil::creates_block_scope(ast, block)
+                    {
+                        let mut c = block.get_first_child(ast);
+                        while let Some(cur) = c {
+                            scan(this, ast, cur, shadowed);
+                            c = cur.get_next(ast);
+                        }
+                    }
+                }
+                Token::DO
+                | Token::WHILE
+                | Token::WITH
+                | Token::IF
+                | Token::LABEL
+                | Token::TRY
+                | Token::SWITCH
+                | Token::CASE
+                | Token::DEFAULT_CASE => {
+                    let mut c = n.get_first_child(ast);
+                    while let Some(cur) = c {
+                        scan(this, ast, cur, shadowed);
+                        c = cur.get_next(ast);
+                    }
+                }
+                Token::BLOCK
+                | Token::FOR
+                | Token::FOR_IN
+                | Token::FOR_OF
+                | Token::FOR_AWAIT_OF
+                | Token::SWITCH_BODY
+                    if !NodeUtil::creates_block_scope(ast, n)
+                        && NodeUtil::is_shallow_statement_tree(ast, Some(n)) =>
+                {
+                    let mut c = n.get_first_child(ast);
+                    while let Some(cur) = c {
+                        scan(this, ast, cur, shadowed);
+                        c = cur.get_next(ast);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut c = root.get_first_child(ast);
+        while let Some(cur) = c {
+            scan(self, ast, cur, shadowed);
+            c = cur.get_next(ast);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn walk_children_direct(
+        &mut self,
+        compiler: &mut AbstractCompiler,
+        parent: NodeId,
+        change_scope: NodeId,
+        input: &Option<crate::compiler_input::CompilerInput>,
+        top_level_vars: &LookupSet<JsString>,
+        shadowed: &mut ShadowStack,
+    ) {
+        let mut child = parent.get_first_child(compiler);
+        while let Some(c) = child {
+            let next = c.get_next(compiler);
+            self.walk_node_direct(
+                compiler,
+                c,
+                Some(parent),
+                change_scope,
+                input,
+                top_level_vars,
+                shadowed,
+            );
+            child = next;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn walk_node_direct(
+        &mut self,
+        compiler: &mut AbstractCompiler,
+        n: NodeId,
+        parent: Option<NodeId>,
+        change_scope: NodeId,
+        input: &Option<crate::compiler_input::CompilerInput>,
+        top_level_vars: &LookupSet<JsString>,
+        shadowed: &mut ShadowStack,
+    ) {
+        match n.get_token(compiler) {
+            Token::NUMBER
+            | Token::STRINGLIT
+            | Token::TRUE
+            | Token::FALSE
+            | Token::NULL
+            | Token::THIS
+            | Token::EMPTY
+            | Token::SUPER
+            | Token::REGEXP
+            | Token::BIGINT => {
+                if n.get_jsdoc_info_ref(compiler).is_some() {
+                    self.visit_direct(
+                        compiler,
+                        n,
+                        parent,
+                        change_scope,
+                        input,
+                        top_level_vars,
+                        shadowed,
+                    );
+                }
+                return;
+            }
+            Token::FUNCTION => {
+                let fn_name = n.get_first_child(compiler).unwrap();
+                let params = fn_name.get_next(compiler).unwrap();
+                let body = params.get_next(compiler).unwrap();
+                let is_expr = NodeUtil::is_function_expression(compiler, n);
+                if !is_expr {
+                    self.walk_node_direct(
+                        compiler,
+                        fn_name,
+                        Some(n),
+                        change_scope,
+                        input,
+                        top_level_vars,
+                        shadowed,
+                    );
+                }
+                let fn_mark = shadowed.mark();
+                if is_expr
+                    && fn_name.is_name(compiler)
+                    && !fn_name.get_string_ref(compiler).is_empty()
+                {
+                    self.push_shadow_if_candidate(fn_name.get_string(compiler), shadowed);
+                }
+                if !n.is_arrow_function(compiler) {
+                    self.push_shadow_if_candidate(ARGUMENTS_JS_STRING.clone(), shadowed);
+                }
+                self.push_lhs_shadows(&compiler.ast, params, shadowed);
+                if is_expr {
+                    self.walk_node_direct(
+                        compiler,
+                        fn_name,
+                        Some(n),
+                        n,
+                        input,
+                        top_level_vars,
+                        shadowed,
+                    );
+                }
+                self.walk_node_direct(
+                    compiler,
+                    params,
+                    Some(n),
+                    n,
+                    input,
+                    top_level_vars,
+                    shadowed,
+                );
+                let body_mark = shadowed.mark();
+                if body.is_block(compiler) {
+                    self.push_hoist_shadows(&compiler.ast, body, shadowed);
+                    self.walk_children_direct(compiler, body, n, input, top_level_vars, shadowed);
+                    self.visit_direct(compiler, body, Some(n), n, input, top_level_vars, shadowed);
+                } else {
+                    self.walk_node_direct(
+                        compiler,
+                        body,
+                        Some(n),
+                        n,
+                        input,
+                        top_level_vars,
+                        shadowed,
+                    );
+                }
+                shadowed.truncate(body_mark);
+                shadowed.truncate(fn_mark);
+                self.visit_direct(
+                    compiler,
+                    n,
+                    parent,
+                    change_scope,
+                    input,
+                    top_level_vars,
+                    shadowed,
+                );
+                return;
+            }
+            Token::CLASS => {
+                let class_name = n.get_first_child(compiler).unwrap();
+                let extends_clause = class_name.get_next(compiler).unwrap();
+                let members = extends_clause.get_next(compiler).unwrap();
+                let is_expr = NodeUtil::is_class_expression(compiler, n);
+                self.walk_node_direct(
+                    compiler,
+                    extends_clause,
+                    Some(n),
+                    change_scope,
+                    input,
+                    top_level_vars,
+                    shadowed,
+                );
+                if !is_expr {
+                    self.walk_node_direct(
+                        compiler,
+                        class_name,
+                        Some(n),
+                        change_scope,
+                        input,
+                        top_level_vars,
+                        shadowed,
+                    );
+                }
+                let class_mark = shadowed.mark();
+                if is_expr
+                    && class_name.is_name(compiler)
+                    && !class_name.get_string_ref(compiler).is_empty()
+                {
+                    self.push_shadow_if_candidate(class_name.get_string(compiler), shadowed);
+                    self.walk_node_direct(
+                        compiler,
+                        class_name,
+                        Some(n),
+                        change_scope,
+                        input,
+                        top_level_vars,
+                        shadowed,
+                    );
+                }
+                // Walk CLASS_MEMBERS: computed keys first, then member values (mirroring
+                // `NodeTraversal::traverse_class_members`).
+                let mut m = members.get_first_child(compiler);
+                while let Some(member) = m {
+                    let next_m = member.get_next(compiler);
+                    if matches!(
+                        member.get_token(compiler),
+                        Token::COMPUTED_PROP | Token::COMPUTED_FIELD_DEF
+                    ) {
+                        let key = member.get_first_child(compiler).unwrap();
+                        self.walk_node_direct(
+                            compiler,
+                            key,
+                            Some(member),
+                            change_scope,
+                            input,
+                            top_level_vars,
+                            shadowed,
+                        );
+                    }
+                    m = next_m;
+                }
+                let mut m = members.get_first_child(compiler);
+                while let Some(member) = m {
+                    let next_m = member.get_next(compiler);
+                    match member.get_token(compiler) {
+                        Token::COMPUTED_PROP | Token::COMPUTED_FIELD_DEF => {
+                            if let Some(val) = member.get_second_child(compiler) {
+                                self.walk_node_direct(
+                                    compiler,
+                                    val,
+                                    Some(member),
+                                    change_scope,
+                                    input,
+                                    top_level_vars,
+                                    shadowed,
+                                );
+                            }
+                            self.visit_direct(
+                                compiler,
+                                member,
+                                Some(members),
+                                change_scope,
+                                input,
+                                top_level_vars,
+                                shadowed,
+                            );
+                        }
+                        Token::BLOCK => {
+                            // Class static block creates a hoist scope.
+                            let mark = shadowed.mark();
+                            self.push_hoist_shadows(&compiler.ast, member, shadowed);
+                            self.walk_children_direct(
+                                compiler,
+                                member,
+                                change_scope,
+                                input,
+                                top_level_vars,
+                                shadowed,
+                            );
+                            self.visit_direct(
+                                compiler,
+                                member,
+                                Some(members),
+                                change_scope,
+                                input,
+                                top_level_vars,
+                                shadowed,
+                            );
+                            shadowed.truncate(mark);
+                        }
+                        _ => {
+                            self.walk_node_direct(
+                                compiler,
+                                member,
+                                Some(members),
+                                change_scope,
+                                input,
+                                top_level_vars,
+                                shadowed,
+                            );
+                        }
+                    }
+                    m = next_m;
+                }
+                self.visit_direct(
+                    compiler,
+                    members,
+                    Some(n),
+                    change_scope,
+                    input,
+                    top_level_vars,
+                    shadowed,
+                );
+                shadowed.truncate(class_mark);
+                self.visit_direct(
+                    compiler,
+                    n,
+                    parent,
+                    change_scope,
+                    input,
+                    top_level_vars,
+                    shadowed,
+                );
+                return;
+            }
+            Token::BLOCK
+            | Token::FOR
+            | Token::FOR_IN
+            | Token::FOR_OF
+            | Token::FOR_AWAIT_OF
+            | Token::SWITCH_BODY
+                if !(n.is_block(compiler) && parent.is_some_and(|p| p.is_function(compiler)))
+                    && NodeUtil::creates_block_scope(compiler, n) =>
+            {
+                let mark = shadowed.mark();
+                self.push_block_shadows(&compiler.ast, n, shadowed);
+                self.walk_children_direct(
+                    compiler,
+                    n,
+                    change_scope,
+                    input,
+                    top_level_vars,
+                    shadowed,
+                );
+                self.visit_direct(
+                    compiler,
+                    n,
+                    parent,
+                    change_scope,
+                    input,
+                    top_level_vars,
+                    shadowed,
+                );
+                shadowed.truncate(mark);
+                return;
+            }
+            _ => {}
+        }
+        self.walk_children_direct(compiler, n, change_scope, input, top_level_vars, shadowed);
+        self.visit_direct(
+            compiler,
+            n,
+            parent,
+            change_scope,
+            input,
+            top_level_vars,
+            shadowed,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn visit_direct(
+        &mut self,
+        compiler: &mut AbstractCompiler,
+        n: NodeId,
+        parent: Option<NodeId>,
+        change_scope: NodeId,
+        input: &Option<crate::compiler_input::CompilerInput>,
+        top_level_vars: &LookupSet<JsString>,
+        shadowed: &ShadowStack,
+    ) {
+        if let Some(info) = n.get_jsdoc_info_ref(compiler) {
+            let type_nodes = info.get_type_nodes();
+            if !type_nodes.is_empty() {
+                for type_node in type_nodes {
+                    self.fix_type_node_direct(
+                        compiler,
+                        type_node,
+                        change_scope,
+                        top_level_vars,
+                        shadowed,
+                    );
+                }
+            }
+        }
+        if n.is_name(compiler) {
+            let name_ref = n.get_string_ref(compiler);
+            let bit = Self::name_bit(name_ref);
+            if (self.candidate_mask & bit) == 0
+                || !self.candidate_names.contains(name_ref)
+                || shadowed.contains(name_ref, bit)
+            {
+                return;
+            }
+            let name = n.get_string(compiler);
+            if top_level_vars.contains(&name) {
+                let new_name = if let Some(cached) = self.renamed_locals.get(&name) {
+                    cached.clone()
+                } else {
+                    let suffix = self.global_name_suffix.get_or_insert_with(|| {
+                        JsString::from("$$").concat(
+                            &ModuleRenaming::get_global_name(
+                                compiler,
+                                self.this_module.metadata(),
+                                None,
+                            )
+                            .join(compiler),
+                        )
+                    });
+                    let built = name.concat(suffix);
+                    self.renamed_locals.insert(name.clone(), built.clone());
+                    built
+                };
+                if new_name == "goog" {
+                    self.saw_goog = true;
+                }
+                n.set_string(compiler, new_name);
+                n.set_original_name(compiler, Some(name));
+                let cs = if parent.is_some_and(|p| p.is_function(compiler)) {
+                    parent.unwrap()
+                } else {
+                    change_scope
+                };
+                compiler.report_change_to_change_scope(cs);
+                if NodeUtil::is_declaration_l_value(compiler, n) {
+                    self.outer.declare_global_variable_direct(
+                        compiler,
+                        n,
+                        Some(self.script),
+                        input.clone(),
+                    );
+                }
+            } else if let Some(binding) = self.this_module.bound_names().get(&name).cloned() {
+                let replacement = self.replace(compiler, n, &binding);
+                if !binding.metadata().is_es6_module()
+                    || (replacement.is_name(compiler)
+                        && replacement.get_string_ref(compiler) == "goog")
+                {
+                    self.saw_goog = true;
+                }
+                let parent = parent.unwrap();
+                if replacement.is_name(compiler)
+                    && parent.is_call(compiler)
+                    && parent.get_first_child(compiler) == Some(n)
+                    && parent.get_boolean_prop(compiler, NodeId::FREE_CALL)
+                {
+                    parent.put_boolean_prop(compiler, NodeId::FREE_CALL, true);
+                }
+                if NodeUtil::is_declaration_l_value(compiler, n) {
+                    self.outer.declare_global_variable_direct(
+                        compiler,
+                        n,
+                        Some(self.script),
+                        input.clone(),
+                    );
+                }
+                compiler.report_change_to_change_scope(change_scope);
+            }
+        }
+    }
+
+    fn fix_type_node_direct(
+        &self,
+        compiler: &mut AbstractCompiler,
+        type_node: NodeId,
+        change_scope: NodeId,
+        top_level_vars: &LookupSet<JsString>,
+        shadowed: &ShadowStack,
+    ) {
+        let outer = self.outer;
+        if type_node.is_string_lit(compiler) {
+            let this_module = &self.this_module;
+            let name = type_node.get_string(compiler);
+            let dot = name.index_of_char(b'.' as u16);
+            let candidate = if dot < 0 {
+                let bit = Self::name_bit(&name);
+                (self.candidate_mask & bit) != 0
+                    && self.candidate_names.contains(&name)
+                    && !shadowed.contains(&name, bit)
+            } else {
+                let base = name.substring(0, dot as usize);
+                let bit = Self::name_bit(&base);
+                (self.candidate_mask & bit) != 0
+                    && self.candidate_names.contains(&base)
+                    && !shadowed.contains(&base, bit)
+            };
+            if candidate {
+                let splitted = dot_splitter_split_to_list(&name, 0);
+                let base_name = splitted[0].clone();
+                let rest = if splitted.len() > 1 {
+                    name.substring_from(base_name.length())
+                } else {
+                    JsString::from("")
+                };
+                if top_level_vars.contains(&base_name) {
+                    let new_name = ModuleRenaming::get_global_name_of_es_module_local_variable(
+                        compiler,
+                        this_module.metadata(),
+                        &base_name,
+                    )
+                    .join(compiler)
+                    .concat(&rest);
+                    if name != new_name {
+                        type_node.set_string(compiler, new_name);
+                        type_node.set_original_name(compiler, Some(name.clone()));
+                        compiler.report_change_to_change_scope(change_scope);
+                    }
+                } else if let Some(binding) = this_module.bound_names().get(&base_name) {
+                    let global_name = ModuleRenaming::get_global_name_for_js_doc(
+                        compiler,
+                        outer
+                            .module_map
+                            .as_ref()
+                            .expect("java.lang.NullPointerException"),
+                        binding,
+                        &splitted[1..],
+                    );
+                    if name != global_name {
+                        type_node.set_string(compiler, global_name);
+                        type_node.set_original_name(compiler, Some(name.clone()));
+                        compiler.report_change_to_change_scope(change_scope);
+                    }
+                }
+            }
+            type_node.set_original_name(compiler, Some(name));
+        }
+
+        let mut child = type_node.get_first_child(compiler);
+        while let Some(c) = child {
+            self.fix_type_node_direct(compiler, c, change_scope, top_level_vars, shadowed);
+            child = c.get_next(compiler);
+        }
+    }
+
     // port: Es6RewriteModules.RenameGlobalVars#maybeSetNewName
     fn maybe_set_new_name(
         &self,
@@ -1837,6 +2870,74 @@ impl Callback for RenameGlobalVars<'_> {
                 }
                 t.report_code_change();
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::compiler::Compiler;
+    use crate::compiler_options::CompilerOptions;
+    use crate::gather_module_metadata::GatherModuleMetadata;
+    use crate::modules::module_map_creator::ModuleMapCreator;
+    use crate::source_file::SourceFile;
+
+    #[test]
+    fn direct_rename_handles_anon_class_shadowing_and_incremental_getters() {
+        let mod_a = r#"
+            export let count = 1;
+            export function inc() { count++; }
+            const Anon = class {
+                m(count) { return count + 1; }
+            };
+            export {Anon};
+        "#;
+        let mod_b = r#"
+            import * as ns from './a.js';
+            console.log(ns.count, ns.Anon);
+        "#;
+        let mut compiler = Compiler::new();
+        let opts = CompilerOptions::new();
+        let a = Arc::new(SourceFile::from_code("a.js", mod_a));
+        let b = Arc::new(SourceFile::from_code("b.js", mod_b));
+        compiler.init(&[], &[a, b], opts);
+        compiler.parse_inputs();
+        let externs = compiler.get_externs_root().unwrap();
+        let root = compiler.get_js_root().unwrap();
+
+        GatherGetterAndSetterProperties::update(&mut compiler, externs, root);
+        GatherModuleMetadata::new(false, crate::deps::module_loader::ResolutionMode::BROWSER)
+            .process(&mut compiler, externs, root);
+        let metadata_map = compiler.get_module_metadata_map().unwrap().clone();
+        ModuleMapCreator::new(metadata_map.clone()).process(&mut compiler, externs, root);
+        let module_map = compiler.get_module_map().unwrap().clone();
+
+        let mut pass = Es6RewriteModules::new(
+            &mut compiler,
+            Some(metadata_map),
+            Some(module_map),
+            None,
+            None,
+        );
+        pass.process(&mut compiler, externs, root);
+
+        // Incremental AccessorSummary must match full GatherGetterAndSetterProperties::update.
+        let incremental = compiler.get_accessor_summary().unwrap().clone();
+        assert!(
+            incremental
+                .get_accessors()
+                .get(&JsString::from("count"))
+                .is_some_and(|k| k.has_getter())
+        );
+        GatherGetterAndSetterProperties::update(&mut compiler, externs, root);
+        let fresh = compiler.get_accessor_summary().unwrap();
+        assert_eq!(
+            incremental.get_accessors().len(),
+            fresh.get_accessors().len()
+        );
+        for (k, v) in incremental.get_accessors() {
+            assert_eq!(fresh.get_accessors().get(k), Some(v), "mismatch for {k}");
         }
     }
 }

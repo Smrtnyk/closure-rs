@@ -172,6 +172,14 @@ impl ScriptNames {
             .map(move |&(at, name)| (self.nodes.node(at), name))
     }
 
+    /// The distinct names in the global scope, declarations included, without cloning `JsString`.
+    pub(crate) fn reference_name_refs(self) -> impl ExactSizeIterator<Item = &'static JsString> {
+        self.table
+            .reference_ids
+            .iter()
+            .map(move |&id| self.bundle.interned_string(id))
+    }
+
     /// The distinct names in the global scope, declarations included, with their NAMEs.
     pub(crate) fn references(
         self,
@@ -357,6 +365,17 @@ impl SourceFile {
                 .set_has_no_compile_annotation(no_compile)
                 .build(),
         )
+    }
+
+    /// Rust-only (performance divergence): checks whether this bundled browser extern has a
+    /// matching parser snapshot for `config` without loading or cloning its source text.
+    pub(crate) fn has_bundled_extern_snapshot(
+        &self,
+        config: &closure_parsing::config::Config,
+    ) -> bool {
+        self.is_original_bundled_extern(None)
+            && config == &*closure_parsing::extern_snapshot::CONFIG
+            && self.bundled_node_count().is_some()
     }
 
     pub(crate) fn extern_snapshot(

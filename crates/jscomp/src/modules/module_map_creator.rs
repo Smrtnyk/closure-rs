@@ -40,7 +40,7 @@ use crate::{
         unresolved_module::{UnresolvedModule, UnresolvedModuleId, UnresolvedModules},
     },
 };
-use closure_rhino::fast_hash::{IndexMap, IndexSet};
+use closure_rhino::fast_hash::{IndexMap, IndexSet, LookupMap};
 use closure_rhino::{js_string::JsString, node::NodeId};
 use std::sync::Arc;
 
@@ -115,6 +115,10 @@ struct ModuleRequestResolverImpl<'a> {
     unresolved_modules: &'a mut IndexMap<String, UnresolvedModuleId>,
     unresolved_modules_by_closure_namespace: &'a mut IndexMap<JsString, UnresolvedModuleId>,
     modules: &'a mut UnresolvedModules,
+    /// Rust-only (performance divergence): caches successful `(script_path, module_request)` ->
+    /// `UnresolvedModuleId` lookups so repeated specifier resolutions avoid `to_string()`,
+    /// `NodeModuleResolver` mutex locking, and `to_module_name()` allocations.
+    resolved_requests: LookupMap<String, LookupMap<JsString, Option<UnresolvedModuleId>>>,
 }
 
 impl ModuleRequestResolverImpl<'_> {
@@ -179,28 +183,50 @@ impl ModuleRequestResolverImpl<'_> {
             return self.resolve_for_closure(&namespace);
         }
 
+        let script_path = module_path.as_str();
+        if let Some(&cached) = self
+            .resolved_requests
+            .get(script_path)
+            .and_then(|by_req| by_req.get(module_request))
+        {
+            return cached;
+        }
         let for_line_info = for_line_info.unwrap();
+        let req_str = module_request.to_string();
         let mut requested_path = module_path.resolve_js_module(
-            &module_request.to_string(),
+            &req_str,
             for_line_info.get_source_file_name(compiler).as_deref(),
             for_line_info.get_lineno(compiler),
             for_line_info.get_charno(compiler),
         );
         // The module loader reported to the compiler (its ErrorHandler) during the resolution.
         compiler.flush_module_errors();
+        let found_directly = requested_path.is_some();
         if requested_path.is_none() {
-            let path = module_path.resolve_module_as_path(&module_request.to_string());
-            if !self.unresolved_modules.contains_key(&path.to_module_name()) {
-                let module_name = path.to_module_name();
+            let path = module_path.resolve_module_as_path(&req_str);
+            let module_name = path.to_module_name();
+            if !self.unresolved_modules.contains_key(&module_name) {
                 let module = self.get_fallback_for_missing_non_closure_module(path);
                 self.unresolved_modules.insert(module_name, module);
                 return Some(module);
             }
             requested_path = Some(path);
         }
-        self.unresolved_modules
+        let result = self
+            .unresolved_modules
             .get(&requested_path.unwrap().to_module_name())
-            .copied()
+            .copied();
+        if found_directly {
+            if let Some(by_req) = self.resolved_requests.get_mut(script_path) {
+                by_req.insert(module_request.clone(), result);
+            } else {
+                let mut by_req = LookupMap::default();
+                by_req.insert(module_request.clone(), result);
+                self.resolved_requests
+                    .insert(script_path.to_owned(), by_req);
+            }
+        }
+        result
     }
 }
 
@@ -303,61 +329,58 @@ impl ModuleMapCreator {
             unresolved_modules_by_closure_namespace: &mut self
                 .unresolved_modules_by_closure_namespace,
             modules: &mut self.modules,
+            resolved_requests: LookupMap::default(),
         };
-        let mut resolved_modules: IndexMap<String, Arc<Module>> = IndexMap::<_, _>::default();
+        let mut resolved_modules: IndexMap<String, Arc<Module>> =
+            IndexMap::with_capacity_and_hasher(
+                request_resolver.unresolved_modules.len(),
+                Default::default(),
+            );
         let mut resolved_closure_modules: IndexMap<JsString, Arc<Module>> =
-            IndexMap::<_, _>::default();
+            IndexMap::with_capacity_and_hasher(
+                request_resolver
+                    .unresolved_modules_by_closure_namespace
+                    .len(),
+                Default::default(),
+            );
 
         // We need to resolve in a loop as any missing reference will add a fake to the
-        // unresolvedModules map (see getFallback* methods above). This would cause a concurrent
-        // modification exception if we just iterated over unresolvedModules. So the first loop
-        // through should resolve any "known" modules, and the second any "unrecognized" modules.
-        loop {
-            let to_resolve: Vec<String> = request_resolver
-                .unresolved_modules
-                .keys()
-                .filter(|k| !resolved_modules.contains_key(*k))
-                .cloned()
-                .collect();
-            for key in to_resolve {
-                let module = *request_resolver.unresolved_modules.get(&key).unwrap();
-                let resolved = module.resolve(compiler, &mut request_resolver);
-                resolved_modules.insert(key, resolved.clone());
-                for namespace in resolved.metadata().goog_namespaces().iter() {
-                    resolved_closure_modules.insert(namespace.clone(), resolved.clone());
-                }
+        // unresolvedModules map (see getFallback* methods above). New entries are always appended
+        // at the end of the `IndexMap`, so advancing an index resolves every entry in exact order
+        // without cloning all keys on each wave.
+        let mut idx = 0usize;
+        while idx < request_resolver.unresolved_modules.len() {
+            let (key, module) = {
+                let (k, &m) = request_resolver.unresolved_modules.get_index(idx).unwrap();
+                (k.clone(), m)
+            };
+            idx += 1;
+            let resolved = module.resolve(compiler, &mut request_resolver);
+            for namespace in resolved.metadata().goog_namespaces().iter() {
+                resolved_closure_modules.insert(namespace.clone(), resolved.clone());
             }
-            if request_resolver
-                .unresolved_modules
-                .keys()
-                .all(|k| resolved_modules.contains_key(k))
-            {
-                break;
-            }
+            resolved_modules.insert(key, resolved);
         }
 
-        loop {
-            let to_resolve: Vec<JsString> = request_resolver
+        let mut ns_idx = 0usize;
+        while ns_idx
+            < request_resolver
                 .unresolved_modules_by_closure_namespace
-                .keys()
-                .filter(|k| !resolved_closure_modules.contains_key(*k))
-                .cloned()
-                .collect();
-            for namespace in to_resolve {
-                let module = *request_resolver
+                .len()
+        {
+            let (namespace, module) = {
+                let (k, &m) = request_resolver
                     .unresolved_modules_by_closure_namespace
-                    .get(&namespace)
+                    .get_index(ns_idx)
                     .unwrap();
-                let resolved = module.resolve(compiler, &mut request_resolver);
-                resolved_closure_modules.insert(namespace, resolved);
+                (k.clone(), m)
+            };
+            ns_idx += 1;
+            if resolved_closure_modules.contains_key(&namespace) {
+                continue;
             }
-            if request_resolver
-                .unresolved_modules_by_closure_namespace
-                .keys()
-                .all(|k| resolved_closure_modules.contains_key(k))
-            {
-                break;
-            }
+            let resolved = module.resolve(compiler, &mut request_resolver);
+            resolved_closure_modules.insert(namespace, resolved);
         }
 
         self.unresolved_modules.clear();

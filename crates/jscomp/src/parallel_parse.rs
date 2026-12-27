@@ -771,7 +771,17 @@ fn early_regex_dep_loader(
                 options.get_browser_resolver_prefix_replacements().clone(),
             ),
         ),
-        ResolutionMode::NODE | ResolutionMode::WEBPACK => return None,
+        ResolutionMode::NODE => {
+            if compiler
+                .get_inputs_in_order()
+                .iter()
+                .any(|input| input.get_name().ends_with(".json"))
+            {
+                return None;
+            }
+            Arc::new(crate::deps::node_module_resolver::Factory::new())
+        }
+        ResolutionMode::WEBPACK => return None,
     };
     let inputs = compiler
         .get_inputs_in_order()
@@ -864,6 +874,9 @@ fn start_jobs(
     }
     let mut jobs = Vec::with_capacity(inputs.len());
     let mut job_of = IndexMap::<_, _>::default();
+    let mut total_bytes: u64 = 0;
+    let mut all_sized = true;
+    let mut sizes: Vec<u64> = Vec::with_capacity(inputs.len());
     for input in inputs {
         if input.is_parsed() || job_of.contains_key(input) {
             continue;
@@ -871,10 +884,6 @@ fn start_jobs(
         let source_file = input.get_source_file();
         // JSON inputs are wrapped in `(...)` by `process_json_inputs` before parsing.
         if early && unified && source_file.get_name().ends_with(".json") {
-            continue;
-        }
-        // The compiler reads the text of a pipe itself, once and where Java does.
-        if !source_file.can_be_read_again() {
             continue;
         }
         let (context, slot) = if source_file.is_extern() {
@@ -894,10 +903,30 @@ fn start_jobs(
             continue;
         };
         if source_file.is_bundled_browser_extern()
-            && let Ok(code) = source_file.read_source_uncached()
-            && source_file.extern_snapshot(&config, &code).is_some()
+            && source_file.has_bundled_extern_snapshot(&config)
         {
             continue;
+        }
+        // Rust-only (performance divergence): combine `can_be_read_again()` and on-disk byte-size
+        // probing into a single `std::fs::metadata` syscall per file.
+        if let Some(path) = source_file.file_read() {
+            let Ok(meta) = std::fs::metadata(path) else {
+                continue;
+            };
+            if !meta.is_file() {
+                continue;
+            }
+            if all_sized {
+                if !source_file.is_zip_entry() {
+                    let len = meta.len();
+                    sizes.push(len);
+                    total_bytes = total_bytes.saturating_add(len);
+                } else {
+                    all_sized = false;
+                }
+            }
+        } else {
+            all_sized = false;
         }
         let kind = StaticSourceFile::get_kind(source_file);
         job_of.insert(input.clone(), jobs.len());
@@ -923,19 +952,6 @@ fn start_jobs(
         && !deps.entry_points().is_empty()
         && !compiler.get_options().get_process_common_js_modules();
     let mut threads = threads;
-    let mut total_bytes: u64 = 0;
-    let mut all_sized = true;
-    let mut sizes: Vec<u64> = Vec::with_capacity(jobs.len());
-    for job in &jobs {
-        if let Ok(meta) = std::fs::metadata(job.input.get_name()) {
-            let len = meta.len();
-            sizes.push(len);
-            total_bytes = total_bytes.saturating_add(len);
-        } else {
-            all_sized = false;
-            break;
-        }
-    }
     if all_sized {
         if total_bytes < MIN_PARALLEL_PARSE_BYTES {
             return;
@@ -956,25 +972,64 @@ fn start_jobs(
         return;
     }
     let order = if imports.is_none() && jobs.len() >= 4 {
-        let mut large: Vec<(u64, usize)> = Vec::new();
-        let mut rest: Vec<usize> = Vec::with_capacity(jobs.len());
-        for (i, job) in jobs.iter().enumerate() {
-            let size = sizes.get(i).copied().unwrap_or_else(|| {
+        let size_of = |i: usize, job: &Job| {
+            sizes.get(i).copied().unwrap_or_else(|| {
                 std::fs::metadata(job.input.get_name())
                     .map(|m| m.len())
                     .unwrap_or(0)
-            });
-            if size >= 200_000 {
-                large.push((size, i));
-            } else {
-                rest.push(i);
+            })
+        };
+        if jobs.len() <= threads.saturating_mul(2) {
+            // Few large files (e.g. bundles-chunks): schedule largest files first so the
+            // single-file critical path starts immediately.
+            let mut large: Vec<(u64, usize)> = Vec::new();
+            let mut rest: Vec<usize> = Vec::with_capacity(jobs.len());
+            for (i, job) in jobs.iter().enumerate() {
+                let size = size_of(i, job);
+                if size >= 200_000 {
+                    large.push((size, i));
+                } else {
+                    rest.push(i);
+                }
             }
+            large.sort_unstable_by_key(|&(sz, _)| std::cmp::Reverse(sz));
+            let mut order = Vec::with_capacity(jobs.len());
+            order.extend(large.into_iter().map(|(_, i)| i));
+            order.extend(rest);
+            order
+        } else {
+            // Many files (e.g. onlyoffice-cell): feed the main thread's consumer queue from
+            // the front so `append_preparsed` pipelines continuously with worker parsing instead
+            // of starving head files behind tail files and causing serial main-thread parses.
+            // Externs go first (consumed first), then the head wave of code files, then any
+            // giant tail stragglers (>= 800 KiB), then the rest in exact consumer order.
+            let head_wave = threads.saturating_mul(3);
+            let mut ext_jobs: Vec<usize> = Vec::new();
+            let mut head_code: Vec<usize> = Vec::with_capacity(head_wave);
+            let mut giant_tail: Vec<(u64, usize)> = Vec::new();
+            let mut rest_code: Vec<usize> = Vec::with_capacity(jobs.len());
+            for (i, job) in jobs.iter().enumerate() {
+                if job.input.get_source_file().is_extern() {
+                    ext_jobs.push(i);
+                } else if head_code.len() < head_wave {
+                    head_code.push(i);
+                } else {
+                    let size = size_of(i, job);
+                    if size >= 800_000 {
+                        giant_tail.push((size, i));
+                    } else {
+                        rest_code.push(i);
+                    }
+                }
+            }
+            giant_tail.sort_unstable_by_key(|&(sz, _)| std::cmp::Reverse(sz));
+            let mut order = Vec::with_capacity(jobs.len());
+            order.extend(ext_jobs);
+            order.extend(head_code);
+            order.extend(giant_tail.into_iter().map(|(_, i)| i));
+            order.extend(rest_code);
+            order
         }
-        large.sort_unstable_by_key(|&(sz, _)| std::cmp::Reverse(sz));
-        let mut order = Vec::with_capacity(jobs.len());
-        order.extend(large.into_iter().map(|(_, i)| i));
-        order.extend(rest);
-        order
     } else {
         (0..jobs.len()).collect()
     };
@@ -1152,6 +1207,21 @@ fn parse(
     {
         *slot.lock().unwrap() = Some(code.clone());
     }
+    // Rust-only (performance divergence): compute regex DependencyInfo BEFORE full JS parsing so
+    // `prebuild_dependency_info_parallel` on the compiler thread hits `dep_slots` immediately
+    // even while the worker is still mid-parse.
+    if let (Some((parser, recorder)), Some(dep_slot)) = (regex_state, dep_slot)
+        && !source_file.is_extern()
+    {
+        recorder.lock().unwrap().errors.clear();
+        let info = if let Some(info) = bundled_dep {
+            info
+        } else {
+            parser.parse_file(job.input.get_name(), job.input.get_name(), code.clone())
+        };
+        let errs = std::mem::take(&mut recorder.lock().unwrap().errors);
+        *dep_slot.lock().unwrap() = Some((info, true, errs));
+    }
     let mut ast = Ast::new_for_preparse();
     // Rust-only (performance divergence): room for the nodes the parse of a large file makes
     // (see `Ast::estimated_parse_nodes`, and a fifth more: one file can be denser than the
@@ -1191,18 +1261,6 @@ fn parse(
             &mut ast, script,
         );
         srcinfo_annotated = true;
-    }
-    if let (Some((parser, recorder)), Some(dep_slot)) = (regex_state, dep_slot)
-        && !source_file.is_extern()
-    {
-        recorder.lock().unwrap().errors.clear();
-        let info = if let Some(info) = bundled_dep {
-            info
-        } else {
-            parser.parse_file(job.input.get_name(), job.input.get_name(), code.clone())
-        };
-        let errs = std::mem::take(&mut recorder.lock().unwrap().errors);
-        *dep_slot.lock().unwrap() = Some((info, true, errs));
     }
     Some(Preparsed {
         ast,

@@ -329,7 +329,7 @@ impl<'a> Builder<'a> {
 /// Propagate constant annotations and IS_CONSTANT_NAME property over the Var graph.
 ///
 /// Also invokes t.getScope() on every scope, for use with the `DuplicateDeclarationHandler`.
-struct PropagateConstantPropertyOverVars {
+struct PropagateConstantPropertyOverVars<'a> {
     assert_on_change: bool,
     /// Rust-only (performance divergence): caches per-VarId constant status (0 = unknown,
     /// 1 = not constant, 2 = constant) so repeated references to the same variable avoid
@@ -343,12 +343,15 @@ struct PropagateConstantPropertyOverVars {
     /// whose `var_const_cache` entries are already populated, avoiding repeated O(#global_vars)
     /// scans across externs and fallback scripts in `run_pass2_parallel`.
     precomputed_global: Option<(ScopeId, u64)>,
+    /// Rust-only (performance divergence): optional precomputed set of constant global variable
+    /// names so `ScriptNames` bundled externs check membership directly without `get_var_of_node`.
+    global_consts: Option<&'a LookupSet<JsString>>,
     /// Rust-only (performance divergence): optional verification log for
     /// `CLOSURE_RS_NORMALIZE_PASS2_PARALLEL=verify`.
     verify_const_marks: Option<Vec<NodeId>>,
 }
 
-impl PropagateConstantPropertyOverVars {
+impl<'a> PropagateConstantPropertyOverVars<'a> {
     // port: Normalize.PropagateConstantPropertyOverVars#PropagateConstantPropertyOverVars
     fn new(forbid_changes: bool) -> Self {
         Self {
@@ -356,6 +359,7 @@ impl PropagateConstantPropertyOverVars {
             var_const_cache: Vec::new(),
             scope_const_masks: Vec::new(),
             precomputed_global: None,
+            global_consts: None,
             verify_const_marks: None,
         }
     }
@@ -365,18 +369,20 @@ impl PropagateConstantPropertyOverVars {
         global_scope: ScopeId,
         var_const_cache: Vec<u8>,
         global_const_mask: u64,
+        global_consts: &'a LookupSet<JsString>,
     ) -> Self {
         Self {
             assert_on_change: forbid_changes,
             var_const_cache,
             scope_const_masks: Vec::new(),
             precomputed_global: Some((global_scope, global_const_mask)),
+            global_consts: Some(global_consts),
             verify_const_marks: None,
         }
     }
 }
 
-impl ScopedCallback for PropagateConstantPropertyOverVars {
+impl ScopedCallback for PropagateConstantPropertyOverVars<'_> {
     // port: Normalize.PropagateConstantPropertyOverVars#enterScope
     fn enter_scope(&mut self, t: &mut NodeTraversal<'_>) {
         // Cause the scope to be created, which will cause duplicate
@@ -416,7 +422,7 @@ impl ScopedCallback for PropagateConstantPropertyOverVars {
     }
 }
 
-impl Callback for PropagateConstantPropertyOverVars {
+impl Callback for PropagateConstantPropertyOverVars<'_> {
     // port: Normalize.PropagateConstantPropertyOverVars#shouldTraverse
     fn should_traverse(
         &mut self,
@@ -449,23 +455,57 @@ impl Callback for PropagateConstantPropertyOverVars {
         // are not constant unless pass 1 marked them. `visit` decides by the name alone, for the
         // generated statements as well (`Pass1DirectWalker::walk_script_with_table`).
         if let Some(names) = ScriptNames::of(t, script, record.data) {
+            let mask = self.scope_const_masks.last().copied().unwrap_or(0);
             let mut constants = false;
-            for (_, nodes) in names.references() {
-                for n in nodes {
-                    self.visit(t, n, None);
-                    if !n.get_boolean_prop(t, Prop::IS_CONSTANT_NAME) {
-                        break;
+            if (mask & record.data.name_hash_mask) != 0 {
+                for (name, nodes) in names.references() {
+                    if (mask & (1u64 << (name.hash_code() & 63))) == 0 {
+                        continue;
                     }
-                    constants = true;
+                    if let Some(global_consts) = self.global_consts {
+                        if !global_consts.contains(name) {
+                            continue;
+                        }
+                        constants = true;
+                        for n in nodes {
+                            if !n.get_boolean_prop(t, Prop::IS_CONSTANT_NAME)
+                                && !NodeUtil::is_nonlocal_module_export_name(t, n)
+                            {
+                                check_state!(
+                                    !self.assert_on_change,
+                                    "The name %s is not annotated as constant.",
+                                    name.to_string_lossy()
+                                );
+                                if let Some(log) = &mut self.verify_const_marks {
+                                    log.push(n);
+                                }
+                                n.put_boolean_prop(t, Prop::IS_CONSTANT_NAME, true);
+                            }
+                        }
+                    } else {
+                        for n in nodes {
+                            self.visit(t, n, None);
+                            if !n.get_boolean_prop(t, Prop::IS_CONSTANT_NAME) {
+                                break;
+                            }
+                            constants = true;
+                        }
+                    }
                 }
             }
             if !constants && let Some(first) = record.generated {
-                let mut window = first;
-                while let Some(child) = window.get_first_child(t) {
-                    window = child;
+                if let Some(global_consts) = self.global_consts {
+                    let window_name = JsString::from("window");
+                    constants = (mask & (1u64 << (window_name.hash_code() & 63))) != 0
+                        && global_consts.contains(&window_name);
+                } else {
+                    let mut window = first;
+                    while let Some(child) = window.get_first_child(t) {
+                        window = child;
+                    }
+                    self.visit(t, window, None);
+                    constants = window.get_boolean_prop(t, Prop::IS_CONSTANT_NAME);
                 }
-                self.visit(t, window, None);
-                constants = window.get_boolean_prop(t, Prop::IS_CONSTANT_NAME);
             }
             let first = if constants {
                 record.generated.or(record.rest)
@@ -1797,12 +1837,75 @@ impl Normalize {
             global_scope,
             global_var_const_cache,
             global_const_mask,
+            &global_consts,
         );
-        NodeTraversal::builder()
-            .set_compiler(compiler)
-            .set_callback(&mut propagate_reusable)
-            .set_scope_creator(&mut global_scope_creator)
-            .traverse_with_scope(externs, global_scope);
+        if externs.is_root(compiler)
+            && compiler
+                .get_options()
+                .get_synthetic_block_start_marker()
+                .is_none()
+        {
+            let window_name = JsString::from("window");
+            let window_is_const = (global_const_mask & (1u64 << (window_name.hash_code() & 63)))
+                != 0
+                && global_consts.contains(&window_name);
+            let mut ext_child = externs.get_first_child(compiler);
+            while let Some(script) = ext_child {
+                ext_child = script.get_next(compiler);
+                if script.is_script(compiler)
+                    && let Some(record) = compiler
+                        .parsed_script_record_with_generated::<BundledScript>(
+                            script,
+                            SnapshotUse::SyntaxAndNonParamNames,
+                        )
+                    && let Some(names) = ScriptNames::of(compiler, script, record.data)
+                {
+                    let mut constants = false;
+                    if (global_const_mask & record.data.name_hash_mask) != 0 {
+                        for (name, nodes) in names.references() {
+                            if (global_const_mask & (1u64 << (name.hash_code() & 63))) == 0
+                                || !global_consts.contains(name)
+                            {
+                                continue;
+                            }
+                            constants = true;
+                            for n in nodes {
+                                if !n.get_boolean_prop(compiler, Prop::IS_CONSTANT_NAME)
+                                    && !NodeUtil::is_nonlocal_module_export_name(compiler, n)
+                                {
+                                    n.put_boolean_prop(compiler, Prop::IS_CONSTANT_NAME, true);
+                                }
+                            }
+                        }
+                    }
+                    let mut st = if constants || window_is_const {
+                        record.generated.or(record.rest)
+                    } else {
+                        record.rest
+                    };
+                    while let Some(s) = st {
+                        st = s.get_next(compiler);
+                        NodeTraversal::builder()
+                            .set_compiler(compiler)
+                            .set_callback(&mut propagate_reusable)
+                            .set_scope_creator(&mut global_scope_creator)
+                            .traverse_with_scope(s, global_scope);
+                    }
+                } else {
+                    NodeTraversal::builder()
+                        .set_compiler(compiler)
+                        .set_callback(&mut propagate_reusable)
+                        .set_scope_creator(&mut global_scope_creator)
+                        .traverse_with_scope(script, global_scope);
+                }
+            }
+        } else {
+            NodeTraversal::builder()
+                .set_compiler(compiler)
+                .set_callback(&mut propagate_reusable)
+                .set_scope_creator(&mut global_scope_creator)
+                .traverse_with_scope(externs, global_scope);
+        }
 
         // 4. Collect scripts under `root` and partition giant IIFEs into statement chunks.
         let mut scripts: Vec<NodeId> = Vec::new();
@@ -3699,8 +3802,13 @@ impl<'a> Pass1DirectWalker<'a> {
                 param.set_string(compiler, new_name);
                 renamed += 1;
             }
-            if self.annotate_by_convention && (!is_new || renamed_may_be_constant) {
-                self.norm.annotate_constants_by_convention(compiler, param);
+            if self.annotate_by_convention
+                && (!is_new || renamed_may_be_constant)
+                && compiler
+                    .get_coding_convention()
+                    .is_constant(param.get_string_ref(compiler))
+            {
+                param.put_boolean_prop(compiler, Prop::IS_CONSTANT_NAME, true);
             }
         }
         compiler.report_changes_to_change_scope(script, renamed);
@@ -5284,6 +5392,185 @@ fn push_pass1_root_units(
     flush_run(&mut run_start, stmts, units);
 }
 
+/// Rust-only (performance divergence): collects all global variable names directly from
+/// `externs` (using `ScriptNames::globals` for unchanged bundled scripts) and `root` (skipping
+/// function bodies), bypassing `SyntacticScopeCreator` in Pass 1. Bails out (`None`) on
+/// `MODULE_BODY`, non-2-child `CATCH`, or `goog.provide`/`goog.loadModule`.
+fn collect_pass1_global_names_direct(
+    ast: &Ast,
+    global_root: NodeId,
+    externs: NodeId,
+    root: NodeId,
+) -> Option<Vec<JsString>> {
+    if !global_root.is_root(ast) || !externs.is_root(ast) {
+        return None;
+    }
+    let check_goog = ast.has_seen_name(closure_rhino::node::WatchedName::Goog);
+    let mut vars: Vec<JsString> = Vec::with_capacity(2048);
+
+    fn declare_lhs(ast: &Ast, n: NodeId, vars: &mut Vec<JsString>) {
+        if n.has_one_child(ast)
+            && let Some(first) = n.get_first_child(ast)
+            && first.is_name(ast)
+        {
+            vars.push(first.get_string(ast));
+        } else {
+            NodeUtil::visit_lhs_nodes_in_node_readonly(ast, n, &mut |lhs| {
+                vars.push(lhs.get_string(ast));
+            });
+        }
+    }
+
+    fn scan_node(
+        ast: &Ast,
+        n: NodeId,
+        in_block_scope: bool,
+        check_goog: bool,
+        vars: &mut Vec<JsString>,
+    ) -> bool {
+        match n.get_token(ast) {
+            Token::VAR => {
+                declare_lhs(ast, n, vars);
+                return true;
+            }
+            Token::LET | Token::CONST => {
+                if in_block_scope {
+                    declare_lhs(ast, n, vars);
+                }
+                return true;
+            }
+            Token::IMPORT => {
+                declare_lhs(ast, n, vars);
+                return true;
+            }
+            Token::EXPORT => {
+                let Some(decl) = n.get_first_child(ast) else {
+                    return false;
+                };
+                return scan_node(ast, decl, in_block_scope, check_goog, vars);
+            }
+            Token::FUNCTION => {
+                if NodeUtil::is_function_expression(ast, n) || !in_block_scope {
+                    return true;
+                }
+                if let Some(fn_name) = n.get_first_child(ast)
+                    && fn_name.is_name(ast)
+                    && !fn_name.get_string_ref(ast).is_empty()
+                {
+                    vars.push(fn_name.get_string(ast));
+                }
+                return true;
+            }
+            Token::CLASS => {
+                if NodeUtil::is_class_expression(ast, n) || !in_block_scope {
+                    return true;
+                }
+                if let Some(class_name) = n.get_first_child(ast)
+                    && class_name.is_name(ast)
+                    && !class_name.get_string_ref(ast).is_empty()
+                {
+                    vars.push(class_name.get_string(ast));
+                }
+                return true;
+            }
+            Token::CATCH => {
+                if !n.has_two_children(ast) {
+                    return false;
+                }
+                if in_block_scope {
+                    declare_lhs(ast, n, vars);
+                }
+                let block = n.get_second_child(ast).unwrap();
+                return scan_node(ast, block, in_block_scope, check_goog, vars);
+            }
+            Token::MODULE_BODY => return false,
+            Token::EXPR_RESULT => {
+                if check_goog
+                    && n.get_parent(ast).is_some_and(|p| p.is_script(ast))
+                    && (NodeUtil::is_goog_provide_call(ast, n)
+                        || n.get_first_child(ast)
+                            .is_some_and(|call| NodeUtil::is_bundled_goog_module_call(ast, call)))
+                {
+                    return false;
+                }
+                return true;
+            }
+            Token::BLOCK
+            | Token::FOR
+            | Token::FOR_IN
+            | Token::FOR_OF
+            | Token::FOR_AWAIT_OF
+            | Token::SWITCH_BODY => {
+                let entering_new_block = NodeUtil::creates_block_scope(ast, n);
+                if NodeUtil::is_shallow_statement_tree(ast, Some(n)) {
+                    let child_block = if entering_new_block {
+                        false
+                    } else {
+                        in_block_scope
+                    };
+                    let mut c = n.get_first_child(ast);
+                    while let Some(cur) = c {
+                        if !scan_node(ast, cur, child_block, check_goog, vars) {
+                            return false;
+                        }
+                        c = cur.get_next(ast);
+                    }
+                }
+                return true;
+            }
+            Token::DO
+            | Token::WHILE
+            | Token::WITH
+            | Token::IF
+            | Token::LABEL
+            | Token::TRY
+            | Token::SWITCH
+            | Token::CASE
+            | Token::DEFAULT_CASE
+            | Token::ROOT
+            | Token::SCRIPT => {}
+            _ => return true,
+        }
+        let mut c = n.get_first_child(ast);
+        while let Some(cur) = c {
+            if !scan_node(ast, cur, in_block_scope, check_goog, vars) {
+                return false;
+            }
+            c = cur.get_next(ast);
+        }
+        true
+    }
+
+    let mut ext_child = externs.get_first_child(ast);
+    while let Some(child) = ext_child {
+        if child.is_script(ast)
+            && let Some(record) = ast.parsed_script_record_with_generated::<BundledScript>(
+                child,
+                SnapshotUse::SyntaxAndNonParamNames,
+            )
+            && let Some(names) = ScriptNames::of(ast, child, record.data)
+        {
+            for name_node in names.globals() {
+                vars.push(name_node.get_string(ast));
+            }
+            let mut st = record.rest;
+            while let Some(s) = st {
+                if !scan_node(ast, s, true, check_goog, &mut vars) {
+                    return None;
+                }
+                st = s.get_next(ast);
+            }
+        } else if !scan_node(ast, child, true, check_goog, &mut vars) {
+            return None;
+        }
+        ext_child = child.get_next(ast);
+    }
+    if !scan_node(ast, root, true, check_goog, &mut vars) {
+        return None;
+    }
+    Some(vars)
+}
+
 impl Normalize {
     fn run_pass1_fast(
         &self,
@@ -5299,13 +5586,43 @@ impl Normalize {
             .get_synthetic_block_start_marker()
             .is_some();
 
-        // 1. Build global scope once (reuses `SyntacticScopeCache` script records) and reserve
-        // global names in `FlatContextualRenamer`.
-        let mut global_scope_creator = SyntacticScopeCreator::new();
-        let global_scope = global_scope_creator.create_scope(compiler, global_root, None);
+        // 1. Reserve global variable names in `FlatContextualRenamer` directly via
+        // `ScriptNames::globals` for unchanged bundled externs + top-level hoisted var scan,
+        // avoiding a throwaway `SyntacticScope` that Pass 1 mutations immediately invalidate.
         let mut renamer = FlatContextualRenamer::new();
-        for v in global_scope.get_var_iterable(compiler) {
-            renamer.reserve_global_name(&v.get_name(compiler));
+        let direct_globals = (!verify)
+            .then(|| collect_pass1_global_names_direct(&compiler.ast, global_root, externs, root))
+            .flatten();
+        if let Some(names) = direct_globals {
+            for name in &names {
+                renamer.reserve_global_name(name);
+            }
+        } else {
+            let mut global_scope_creator = SyntacticScopeCreator::new();
+            let global_scope = global_scope_creator.create_scope(compiler, global_root, None);
+            if verify
+                && let Some(direct) =
+                    collect_pass1_global_names_direct(&compiler.ast, global_root, externs, root)
+            {
+                let direct_set: LookupSet<JsString> = direct.into_iter().collect();
+                let mut scope_count = 0usize;
+                for v in global_scope.get_var_iterable(compiler) {
+                    let n = v.get_name(compiler);
+                    assert!(
+                        direct_set.contains(&n),
+                        "CLOSURE_RS_NORMALIZE_FAST=verify: direct pass1 globals missing {n}"
+                    );
+                    scope_count += 1;
+                }
+                assert_eq!(
+                    direct_set.len(),
+                    scope_count,
+                    "CLOSURE_RS_NORMALIZE_FAST=verify: direct pass1 globals count mismatch"
+                );
+            }
+            for v in global_scope.get_var_iterable(compiler) {
+                renamer.reserve_global_name(&v.get_name(compiler));
+            }
         }
         renamer.push_global_frame();
 
@@ -6423,8 +6740,16 @@ fn allocate_pass1_names_no_sep(
     }
     renamer.set_no_separator_mode(false);
 
-    let gen_strings: Vec<JsString> = if threads >= 2 && pending_gen.len() >= 1024 {
-        let chunk_size = (pending_gen.len() / (threads * 4)).max(256);
+    // Cap string-interning parallelism at 2 threads (and only above 16K strings) because
+    // `RhinoStringPool` contention on `NEXT_INTERNED_ID` / `INTERNED_CHUNKS` makes 4-8 threads
+    // slower than 2 threads, while smaller compiles are fastest serially.
+    let gen_threads = if pending_gen.len() >= 16_384 {
+        threads.min(2)
+    } else {
+        1
+    };
+    let gen_strings: Vec<JsString> = if gen_threads >= 2 {
+        let chunk_size = (pending_gen.len() / (gen_threads * 4)).max(256);
         let mut ranges: Vec<(usize, usize)> = Vec::new();
         let mut pos = 0usize;
         while pos < pending_gen.len() {
@@ -6433,14 +6758,18 @@ fn allocate_pass1_names_no_sep(
             pos = end;
         }
         let pending_ref = &pending_gen;
-        let batches =
-            run_scoped_indexed("normalize-pass1-names", threads, &ranges, |_, &(s, e)| {
+        let batches = run_scoped_indexed(
+            "normalize-pass1-names",
+            gen_threads,
+            &ranges,
+            |_, &(s, e)| {
                 let mut out = Vec::with_capacity(e - s);
                 for (name, id) in &pending_ref[s..e] {
                     out.push(ContextualRenamer::get_unique_name(name, *id));
                 }
                 Some(out)
-            });
+            },
+        );
         let mut per_chunk: Vec<Option<Vec<JsString>>> = vec![None; ranges.len()];
         for batch in batches {
             for (idx, chunk) in batch {
@@ -6472,6 +6801,9 @@ fn apply_pass1_plan_prealloc(
     gen_strings: &[JsString],
     changed_scopes: &mut LookupSet<NodeId>,
 ) {
+    let numbered_not_const = compiler
+        .get_coding_convention()
+        .numbered_names_are_not_constant();
     let mut last_cs: Option<NodeId> = None;
     let mut report_cs = |compiler: &mut AbstractCompiler, cs: NodeId| {
         if last_cs != Some(cs) {
@@ -6500,7 +6832,7 @@ fn apply_pass1_plan_prealloc(
                     compiler.report_change_to_enclosing_scope(parent);
                 }
             }
-            if sr.is_const_conv {
+            if sr.is_const_conv && !numbered_not_const {
                 let shared: &AbstractCompiler = compiler;
                 if NodeUtil::is_constant_by_convention(
                     shared,
@@ -6536,7 +6868,7 @@ fn apply_pass1_plan_prealloc(
                         compiler.report_change_to_enclosing_scope(parent);
                     }
                 }
-                if ir.is_const_conv {
+                if ir.is_const_conv && !numbered_not_const {
                     let shared: &AbstractCompiler = compiler;
                     if NodeUtil::is_constant_by_convention(
                         shared,

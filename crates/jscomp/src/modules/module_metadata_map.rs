@@ -18,7 +18,7 @@
 
 //! Contains metadata around modules (or scripts) that is useful for checking imports / requires.
 use crate::deps::module_loader::ModulePath;
-use closure_rhino::fast_hash::IndexMap;
+use closure_rhino::fast_hash::{IndexMap, LookupSet};
 use closure_rhino::{
     check_state,
     js_string::JsString,
@@ -181,12 +181,14 @@ impl ModuleMetadataMap {
     ) -> Self {
         // ImmutableSet.builder().addAll(modulesByPath.values()).addAll(...).build(), with
         // ModuleMetadata's reference equality.
-        let mut module_metadata: Vec<Arc<ModuleMetadata>> = Vec::new();
+        let total = modules_by_path.len() + modules_by_goog_namespace.len();
+        let mut seen_ptrs: LookupSet<usize> = LookupSet::with_capacity(total);
+        let mut module_metadata: Vec<Arc<ModuleMetadata>> = Vec::with_capacity(total);
         for m in modules_by_path
             .values()
             .chain(modules_by_goog_namespace.values())
         {
-            if !module_metadata.iter().any(|o| Arc::ptr_eq(o, m)) {
+            if seen_ptrs.insert(Arc::as_ptr(m) as usize) {
                 module_metadata.push(m.clone());
             }
         }

@@ -2917,7 +2917,9 @@ impl Compiler {
     ) {
         let non_empty = if tracker.supports_deduped_replay()
             && !self.get_options().should_print_input_delimiter()
-            && self.node_count() >= 40_000
+            && (self.get_options().should_print_externs()
+                || self.estimated_program_nodes() >= 40_000)
+            && self.has_nodes(scripts, 40_000)
         {
             scripts
                 .iter()
@@ -3448,7 +3450,9 @@ impl Compiler {
             }
             let non_empty = if tracker.supports_deduped_replay()
                 && !compiler.get_options().should_print_input_delimiter()
-                && compiler.node_count() >= 40_000
+                && (compiler.get_options().should_print_externs()
+                    || compiler.estimated_program_nodes() >= 40_000)
+                && compiler.has_nodes_in_roots(&roots, 40_000)
             {
                 roots
                     .iter()
@@ -4717,7 +4721,14 @@ impl Compiler {
     }
     /// Whether the trees of `scripts` have at least `limit` nodes (counted up to `limit`).
     fn has_nodes(&self, scripts: &[(i32, NodeId)], limit: usize) -> bool {
-        let mut stack: Vec<NodeId> = scripts.iter().map(|&(_, root)| root).collect();
+        self.has_nodes_iter(scripts.iter().map(|&(_, root)| root), limit)
+    }
+    /// Whether the trees of `roots` have at least `limit` nodes (counted up to `limit`).
+    fn has_nodes_in_roots(&self, roots: &[NodeId], limit: usize) -> bool {
+        self.has_nodes_iter(roots.iter().copied(), limit)
+    }
+    fn has_nodes_iter(&self, roots: impl Iterator<Item = NodeId>, limit: usize) -> bool {
+        let mut stack: Vec<NodeId> = roots.collect();
         let mut count = 0;
         while let Some(node) = stack.pop() {
             count += 1;
@@ -5306,7 +5317,9 @@ impl Compiler {
                     crate::compiler_license_tracker::SingleBinaryLicenseTracker::new(compiler);
                 let non_empty =
                     if crate::code_printer::LicenseTracker::supports_deduped_replay(&tracker)
-                        && compiler.node_count() >= 40_000
+                        && (compiler.get_options().should_print_externs()
+                            || compiler.estimated_program_nodes() >= 40_000)
+                        && compiler.has_nodes(&scripts, 40_000)
                     {
                         scripts
                             .iter()

@@ -3134,7 +3134,21 @@ impl AbstractCommandLineRunner<closure_jscomp::compiler::Compiler, CompilerOptio
                         }))
                     };
 
-                if total_budget < 2 {
+                let total_code_bytes: usize = open_tasks
+                    .iter()
+                    .map(|(_, _, _, code, _)| match code {
+                        Ok(bytes) => bytes.len(),
+                        Err(js) => js.length(),
+                    })
+                    .sum();
+                let use_pool = total_budget >= 2
+                    && (total_code_bytes >= 256 * 1024
+                        || open_tasks.iter().any(|(_, _, _, _, chunk)| {
+                            chunk
+                                .emitted_sources()
+                                .is_some_and(|sources| !sources.is_empty())
+                        }));
+                if !use_pool {
                     for (js_file, map_file, wrapper, code, prepared_chunk) in open_tasks {
                         match write_js_file(js_file, wrapper, code) {
                             Ok(Ok(())) => {}

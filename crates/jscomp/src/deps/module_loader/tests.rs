@@ -1202,3 +1202,41 @@ fn test_try_relative_path_from_reports_illegal_argument() {
         "./m0.js"
     );
 }
+
+#[test]
+fn test_fast_path_normalize_ordering_and_duplicate_paths() {
+    // Zero-alloc normalize handles empty roots, ambiguous paths, and leading-slash paths.
+    let empty: [String; 0] = [];
+    let roots_root = vec!["/src".to_string()];
+    assert_eq!(ModuleLoader::normalize("src/a/b.js", &empty), "src/a/b.js");
+    assert_eq!(ModuleLoader::normalize("src/a/b.js", &roots_root), "a/b.js");
+    assert_eq!(
+        ModuleLoader::normalize("/src/a/b.js", &roots_root),
+        "a/b.js"
+    );
+    assert_eq!(
+        ModuleLoader::normalize("other/a/b.js", &roots_root),
+        "other/a/b.js"
+    );
+
+    // ASCII vs non-ASCII root ordering preserves longest-first (UTF-16 length) then lexicographic.
+    let mut roots = vec![
+        "a/b".to_string(),
+        "a/b/c".to_string(),
+        "a/b/d".to_string(),
+        "café/x".to_string(),
+        "café/x/y".to_string(),
+    ];
+    roots.sort_by(|a, b| best_match_path_ordering(a, b));
+    assert_eq!(roots, ["café/x/y", "café/x", "a/b/c", "a/b/d", "a/b"]);
+
+    // Sorted-window duplicate check still rejects distinct inputs resolving to the same path.
+    let err = std::panic::catch_unwind(|| {
+        ModuleLoader::builder()
+            .set_module_roots(vec!["root1", "root2"])
+            .set_inputs(inputs(&["root1/foo.js", "root2/foo.js"]))
+            .set_factory(Arc::clone(BrowserModuleResolver::FACTORY))
+            .build()
+    });
+    assert!(err.is_err());
+}

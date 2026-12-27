@@ -33,22 +33,43 @@ use crate::j2cl_source_file_checker::J2clSourceFileChecker;
 use crate::js_error::JSError;
 use crate::node_traversal::{Callback, NodeTraversal};
 use crate::node_util::NodeUtil;
+use crate::source_file::bundled_script::BundledScript;
 use closure_jstype::JSTypeNative;
 use closure_jstype::prelude::*;
 use closure_parsing::parser::feature_set::Feature;
-use closure_rhino::fast_hash::{IndexMap, IndexSet};
+use closure_rhino::fast_hash::{IndexMap, IndexSet, LookupMap, LookupSet};
 use closure_rhino::ir::IR;
 use closure_rhino::java_lang::pattern::Pattern;
 use closure_rhino::js_string::JsString;
 use closure_rhino::js_type_expression::JSTypeExpression;
 use closure_rhino::jscomp_base::tri::Tri;
 use closure_rhino::jsdoc_info::{Bit, JSDocInfo};
-use closure_rhino::node::{Ast, NodeId, WatchedName};
+use closure_rhino::node::{Ast, NodeId, SnapshotUse, WatchedName};
 use closure_rhino::token::Token;
 use std::cell::RefCell;
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
+
+/// Rust-only (performance divergence): controls the direct `&Ast` fast path for
+/// `ProcessDefines` in `Mode::OPTIMIZE` (`CLOSURE_RS_FAST_PROCESS_DEFINES=off|on|verify`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FastProcessDefinesMode {
+    On,
+    Off,
+    Verify,
+}
+
+static FAST_PROCESS_DEFINES_MODE: LazyLock<FastProcessDefinesMode> =
+    LazyLock::new(
+        || match std::env::var("CLOSURE_RS_FAST_PROCESS_DEFINES").as_deref() {
+            Ok("off") => FastProcessDefinesMode::Off,
+            Ok("verify") => FastProcessDefinesMode::Verify,
+            _ => FastProcessDefinesMode::On,
+        },
+    );
+
+type DirectDefineEntry = (JsString, Option<NodeId>, Option<NodeId>);
 
 /// Defines in this set will not be flagged with "unknown define" warnings. There are flags that
 /// always set these defines, even when they might not be in the binary.
@@ -362,18 +383,28 @@ impl ProcessDefines {
 
     // port: ProcessDefines#overrideDefines
     fn override_defines(&mut self, compiler: &mut AbstractCompiler) {
+        let defines = self
+            .define_by_define_name
+            .values()
+            .map(|d| (d.define_name.clone(), d.value_parent, d.value))
+            .collect::<Vec<_>>();
+        self.override_defines_entries(compiler, &defines);
+    }
+
+    fn override_defines_entries(
+        &mut self,
+        compiler: &mut AbstractCompiler,
+        defines: &[(JsString, Option<NodeId>, Option<NodeId>)],
+    ) {
         if self.mode.optimize() {
-            let defines = self
-                .define_by_define_name
-                .values()
-                .map(|d| (d.define_name.clone(), d.value_parent, d.value))
-                .collect::<Vec<_>>();
             for (define_name, value_parent, value) in defines {
+                let value_parent = *value_parent;
+                let value = *value;
                 let Some(value_parent) = value_parent else {
                     continue;
                 };
 
-                let input_value = self.get_replacement_for_define(compiler, &define_name, value);
+                let input_value = self.get_replacement_for_define(compiler, define_name, value);
                 let Some(input_value) = input_value.filter(|iv| Some(*iv) != value) else {
                     continue;
                 };
@@ -404,15 +435,15 @@ impl ProcessDefines {
                 // will provide a hook for passes like J2clUtilGetDefineRewriterPass to read them
                 // in out-of-scope contexts.
                 if J2clSourceFileChecker::should_run_j2cl_passes(compiler) {
-                    let alias = get_global_define_alias(&define_name);
-                    if alias != define_name {
+                    let alias = get_global_define_alias(define_name);
+                    if alias != *define_name {
                         // If we had:
                         //  var x = goog.define('y', ...);
                         // we'll add an additional statement:
                         //  var goog$defines$y = x;
                         let global_define_name = NodeUtil::new_name_with_srcref(
                             compiler,
-                            get_global_define_alias(&define_name),
+                            get_global_define_alias(define_name),
                             value_parent,
                         );
                         let define_lhs = if value_parent.is_assign(compiler) {
@@ -447,11 +478,13 @@ impl ProcessDefines {
                 .cloned()
                 .collect::<IndexSet<_>>();
             union.extend(self.replacement_values_from_closure_defines.keys().cloned());
+            let define_names_present: LookupSet<&JsString> =
+                defines.iter().map(|(n, _, _)| n).collect();
             let unused_replacements = union
                 .into_iter()
                 .filter(|k| {
                     !(known_defines_contains(k)
-                        || self.define_by_define_name.contains_key(k)
+                        || define_names_present.contains(k)
                         || self.unknown_defines_to_ignore.contains(k))
                 })
                 .collect::<Vec<_>>();
@@ -1405,6 +1438,386 @@ impl ProcessDefines {
         }
         Some(roots)
     }
+
+    /// Rust-only (performance divergence): direct `&Ast` fast path for `Mode::OPTIMIZE` when all
+    /// live `@define`s are simple top-level global declarations/assignments (e.g. injected
+    /// `$jscomp.ASSUME_*` runtime defines) with no shadowing, multiple sets, or unsafe writes to
+    /// their watched roots. Avoids constructing `GlobalNamespace` and `SyntacticScopeCreator`.
+    fn try_collect_direct_optimize_defines(
+        &self,
+        compiler: &AbstractCompiler,
+        externs: NodeId,
+        root: NodeId,
+        all_live: &[NodeId],
+        roots: &IndexSet<JsString>,
+    ) -> Option<Vec<DirectDefineEntry>> {
+        let ast: &Ast = compiler;
+        if all_live.is_empty() || roots.is_empty() {
+            return None;
+        }
+
+        struct Candidate {
+            define_name: JsString,
+            value_parent: NodeId,
+            value: Option<NodeId>,
+            seen: bool,
+        }
+
+        let mut candidates: Vec<Candidate> = Vec::with_capacity(all_live.len());
+        let mut by_decl_node: LookupMap<NodeId, usize> = LookupMap::with_capacity(all_live.len());
+        let mut by_qname: LookupMap<JsString, usize> = LookupMap::with_capacity(all_live.len());
+        // Prefix qnames (e.g. "$jscomp" for "$jscomp.ASSUME_ES5") mapped to the direct child
+        // property names that belong to a watched define.
+        let mut prefix_props: LookupMap<JsString, Vec<JsString>> = LookupMap::default();
+        let mut root_set: LookupSet<JsString> = LookupSet::with_capacity(roots.len());
+        let mut root_mask = 0u64;
+        let mut root_strs: LookupSet<String> = LookupSet::with_capacity(roots.len());
+        for r in roots {
+            if !r.is_empty() {
+                root_mask |= 1u64 << (r.hash_code() & 63);
+            }
+            if let Ok(s) = String::from_utf16(r.as_units()) {
+                root_strs.insert(s);
+            }
+            root_set.insert(r.clone());
+        }
+
+        let is_top_level_script_stmt = |stmt: NodeId| -> bool {
+            let Some(p) = stmt.get_parent(ast) else {
+                return false;
+            };
+            p.is_script(ast)
+                && p.get_parent(ast)
+                    .is_some_and(|gp| gp == externs || gp == root)
+        };
+
+        let mut push_candidate =
+            |decl_node: NodeId, value_parent: NodeId, value: Option<NodeId>| -> Option<()> {
+                if self.is_goog_define_call(compiler, value) {
+                    return None;
+                }
+                let qname = decl_node.get_qualified_name(ast)?;
+                if qname.is_empty() || by_qname.contains_key(&qname) {
+                    return None;
+                }
+                // Record prefix -> property links so object-literal writes to prefixes can be
+                // checked against watched define properties.
+                let mut cur = decl_node;
+                while cur.is_get_prop(ast) {
+                    let parent_obj = cur.get_first_child(ast)?;
+                    let prefix = parent_obj.get_qualified_name(ast)?;
+                    let prop = cur.get_string(ast);
+                    prefix_props.entry(prefix).or_default().push(prop);
+                    cur = parent_obj;
+                }
+                let idx = candidates.len();
+                by_decl_node.insert(decl_node, idx);
+                by_qname.insert(qname.clone(), idx);
+                candidates.push(Candidate {
+                    define_name: qname,
+                    value_parent,
+                    value,
+                    seen: false,
+                });
+                Some(())
+            };
+
+        for &n in all_live {
+            match n.get_token(ast) {
+                Token::VAR | Token::CONST => {
+                    if !is_top_level_script_stmt(n) || !n.has_one_child(ast) {
+                        return None;
+                    }
+                    let name = n.get_first_child(ast)?;
+                    if !name.is_name(ast) {
+                        return None;
+                    }
+                    let val = name.get_first_child(ast);
+                    push_candidate(name, name, val)?;
+                }
+                Token::NAME => {
+                    let parent = n.get_parent(ast)?;
+                    if (parent.is_var(ast) || parent.is_const(ast))
+                        && is_top_level_script_stmt(parent)
+                    {
+                        let val = n.get_first_child(ast);
+                        push_candidate(n, n, val)?;
+                    } else if parent.is_assign(ast)
+                        && parent.get_first_child(ast) == Some(n)
+                        && let Some(expr) = parent.get_parent(ast)
+                        && expr.is_expr_result(ast)
+                        && is_top_level_script_stmt(expr)
+                    {
+                        let val = parent.get_last_child(ast);
+                        push_candidate(n, parent, val)?;
+                    } else {
+                        return None;
+                    }
+                }
+                Token::ASSIGN => {
+                    let expr = n.get_parent(ast)?;
+                    if !expr.is_expr_result(ast) || !is_top_level_script_stmt(expr) {
+                        return None;
+                    }
+                    let lhs = n.get_first_child(ast)?;
+                    if !lhs.is_qualified_name(ast) {
+                        return None;
+                    }
+                    let val = n.get_last_child(ast);
+                    push_candidate(lhs, n, val)?;
+                }
+                Token::EXPR_RESULT => {
+                    if !is_top_level_script_stmt(n) {
+                        return None;
+                    }
+                    let assign = n.get_first_child(ast)?;
+                    if !assign.is_assign(ast) {
+                        return None;
+                    }
+                    let lhs = assign.get_first_child(ast)?;
+                    if !lhs.is_qualified_name(ast) {
+                        return None;
+                    }
+                    let val = assign.get_last_child(ast);
+                    push_candidate(lhs, assign, val)?;
+                }
+                Token::GETPROP => {
+                    let assign = n.get_parent(ast)?;
+                    if !assign.is_assign(ast) || assign.get_first_child(ast) != Some(n) {
+                        return None;
+                    }
+                    let expr = assign.get_parent(ast)?;
+                    if !expr.is_expr_result(ast) || !is_top_level_script_stmt(expr) {
+                        return None;
+                    }
+                    if !n.is_qualified_name(ast) {
+                        return None;
+                    }
+                    let val = assign.get_last_child(ast);
+                    push_candidate(n, assign, val)?;
+                }
+                _ => return None,
+            }
+        }
+
+        // Verify across `externs` (skipping unchanged bundled externs via `BundledScript`) and
+        // `root` in AST order that no watched root is shadowed locally and no watched define has a
+        // second write or unsafe mutation.
+        let mut ordered_indices: Vec<usize> = Vec::with_capacity(candidates.len());
+
+        let is_local_decl = |node: NodeId| -> bool {
+            let Some(p) = node.get_parent(ast) else {
+                return false;
+            };
+            match p.get_token(ast) {
+                Token::PARAM_LIST | Token::CATCH | Token::IMPORT | Token::IMPORT_SPEC => true,
+                Token::FUNCTION | Token::CLASS => {
+                    p.get_first_child(ast) == Some(node)
+                        && (!is_top_level_script_stmt(p)
+                            || NodeUtil::is_function_expression(ast, p)
+                            || NodeUtil::is_class_expression(ast, p))
+                }
+                Token::VAR | Token::LET | Token::CONST => !is_top_level_script_stmt(p),
+                Token::ARRAY_PATTERN
+                | Token::OBJECT_PATTERN
+                | Token::ITER_REST
+                | Token::OBJECT_REST
+                | Token::DEFAULT_VALUE
+                | Token::STRING_KEY => NodeUtil::is_l_value(ast, node),
+                _ => false,
+            }
+        };
+
+        let obj_lit_sets_watched_prop = |rhs: NodeId, watched_props: &[JsString]| -> bool {
+            if rhs.is_object_lit(ast) {
+                let mut k = rhs.get_first_child(ast);
+                while let Some(key) = k {
+                    if !key.is_string_key(ast) {
+                        return true;
+                    }
+                    let name = key.get_string_ref(ast);
+                    if watched_props.iter().any(|w| w == name) {
+                        return true;
+                    }
+                    k = key.get_next(ast);
+                }
+                return false;
+            }
+            // Common runtime-lib idiom: `var $jscomp = $jscomp || {};`
+            if rhs.is_or(ast)
+                && let Some(second) = rhs.get_second_child(ast)
+                && second.is_object_lit(ast)
+                && !second.has_children(ast)
+            {
+                return false;
+            }
+            // Any other RHS writing to a prefix could define properties dynamically; bail out
+            // unless it's a pure empty initializer or non-object-lit? Actually `GlobalNamespace`
+            // only records property sets from OBJECTLIT keys! Still, `var $jscomp = other;` sets
+            // `$jscomp` (not `$jscomp.ASSUME_ES5`), UNLESS `rhs` is an OBJECTLIT or CALL/etc.
+            // Conservatively accept only empty/non-matching OBJECTLIT, `$jscomp || {}`, or
+            // `NAME`/`GETPROP` (which cannot declare nested OBJECTLIT keys).
+            !matches!(
+                rhs.get_token(ast),
+                Token::NAME | Token::GETPROP | Token::NULL | Token::VOID
+            )
+        };
+
+        let mut check_subtree = |root_sub: NodeId| -> bool {
+            let mut stack = vec![root_sub];
+            while let Some(n) = stack.pop() {
+                match n.get_token(ast) {
+                    Token::WITH | Token::MODULE_BODY => return false,
+                    Token::NAME => {
+                        let s = n.get_string_ref(ast);
+                        if !s.is_empty()
+                            && (root_mask & (1u64 << (s.hash_code() & 63))) != 0
+                            && root_set.contains(s)
+                        {
+                            if is_local_decl(n) {
+                                return false;
+                            }
+                            // Walk up GETPROP chain to find the longest qualified name rooted at `n`.
+                            let mut top = n;
+                            while let Some(p) = top.get_parent(ast) {
+                                if p.is_get_prop(ast) && p.get_first_child(ast) == Some(top) {
+                                    top = p;
+                                } else {
+                                    break;
+                                }
+                            }
+                            if let Some(&idx) = by_decl_node.get(&top) {
+                                if candidates[idx].seen {
+                                    return false;
+                                }
+                                candidates[idx].seen = true;
+                                ordered_indices.push(idx);
+                            } else {
+                                // Check if `top` (or a GETELEM parent) writes to a watched define or
+                                // its prefix.
+                                let parent = top.get_parent(ast);
+                                let is_getelem_write = parent.is_some_and(|p| {
+                                    p.is_get_elem(ast)
+                                        && p.get_first_child(ast) == Some(top)
+                                        && NodeUtil::is_l_value(ast, p)
+                                });
+                                if is_getelem_write {
+                                    let Some(qname) = top.get_qualified_name(ast) else {
+                                        return false;
+                                    };
+                                    if by_qname.contains_key(&qname)
+                                        || prefix_props.contains_key(&qname)
+                                    {
+                                        return false;
+                                    }
+                                }
+                                let is_write = NodeUtil::is_l_value(ast, top)
+                                    || parent.is_some_and(|p| {
+                                        p.is_del_prop(ast)
+                                            || p.is_inc(ast)
+                                            || p.is_dec(ast)
+                                            || ((p.is_var(ast) || p.is_const(ast) || p.is_let(ast))
+                                                && top.is_name(ast))
+                                    });
+                                if is_write {
+                                    let Some(qname) = top.get_qualified_name(ast) else {
+                                        return false;
+                                    };
+                                    if by_qname.contains_key(&qname) {
+                                        // A second write to a watched define!
+                                        return false;
+                                    }
+                                    if let Some(watched_props) = prefix_props.get(&qname) {
+                                        // Writing to a prefix (e.g. `var $jscomp = $jscomp || {};`).
+                                        let rhs = if parent.is_some_and(|p| {
+                                            p.is_assign(ast) && p.get_first_child(ast) == Some(top)
+                                        }) {
+                                            parent.unwrap().get_last_child(ast)
+                                        } else if top.is_name(ast)
+                                            && parent.is_some_and(|p| {
+                                                p.is_var(ast) || p.is_const(ast) || p.is_let(ast)
+                                            })
+                                        {
+                                            top.get_first_child(ast)
+                                        } else {
+                                            return false;
+                                        };
+                                        if let Some(rhs) = rhs
+                                            && obj_lit_sets_watched_prop(rhs, watched_props)
+                                        {
+                                            return false;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                // Push children in reverse so stack pops in exact pre-order.
+                let mut child = n.get_last_child(ast);
+                while let Some(c) = child {
+                    stack.push(c);
+                    child = c.get_previous(ast);
+                }
+            }
+            true
+        };
+
+        // 1. Scan externs (skipping unchanged bundled externs via `BundledScript`).
+        if externs.is_root(ast) {
+            let mut script = externs.get_first_child(ast);
+            while let Some(s) = script {
+                if s.is_script(ast)
+                    && let Some((facts, suffix)) = ast.parsed_script_record::<BundledScript>(
+                        s,
+                        SnapshotUse::SyntaxAndNonParamNames,
+                    )
+                {
+                    let prefix_misses = (facts.name_hash_mask & root_mask) == 0
+                        || facts
+                            .extern_referenced_names
+                            .is_some_and(|names| !names.iter().any(|&n| root_strs.contains(n)));
+                    if prefix_misses {
+                        let mut st = suffix;
+                        while let Some(stmt) = st {
+                            if !check_subtree(stmt) {
+                                return None;
+                            }
+                            st = stmt.get_next(ast);
+                        }
+                        script = s.get_next(ast);
+                        continue;
+                    }
+                }
+                if !check_subtree(s) {
+                    return None;
+                }
+                script = s.get_next(ast);
+            }
+        } else if !check_subtree(externs) {
+            return None;
+        }
+
+        // 2. Scan code root.
+        if !check_subtree(root) {
+            return None;
+        }
+
+        if ordered_indices.len() != candidates.len() {
+            return None;
+        }
+
+        Some(
+            ordered_indices
+                .into_iter()
+                .map(|idx| {
+                    let c = &candidates[idx];
+                    (c.define_name.clone(), Some(c.value_parent), c.value)
+                })
+                .collect(),
+        )
+    }
 }
 
 impl CompilerPass for ProcessDefines {
@@ -1413,15 +1826,50 @@ impl CompilerPass for ProcessDefines {
         // Rust-only (performance divergence): when no shared namespace is injected, inspect live
         // `@define` JSDoc nodes directly so repos without `@define` skip `GlobalNamespace`
         // completely and repos with a handful of `@define`s (e.g. `$jscomp.*`) only trace those
-        // root names.
+        // root names — or in `Mode::OPTIMIZE`, bypass `GlobalNamespace` altogether via direct scan.
         let mut live_root_defines: Option<Vec<NodeId>> = None;
         let mut skip_namespace_scan = false;
         let mut skip_valid_expr_table = false;
+        let mut verify_direct: Option<Vec<DirectDefineEntry>> = None;
         if self.namespace_supplier.is_none() {
             let (all_live, in_root) = Self::collect_live_define_nodes(compiler, externs, root);
             if all_live.is_empty() {
                 skip_namespace_scan = true;
             } else if let Some(roots) = self.extract_define_watched_roots(compiler, &all_live) {
+                let fast_mode = *FAST_PROCESS_DEFINES_MODE;
+                // Gate the serial direct `&Ast` scan on small/medium programs (< 1M chars); larger
+                // codebases (e.g. `bundles-chunks`, `onlyoffice-cell`) use parallel
+                // `GlobalNamespace::new_filtered_roots_for_defines`.
+                if !self.mode.check()
+                    && fast_mode != FastProcessDefinesMode::Off
+                    && crate::parallel_parse::root_source_chars(&compiler.ast, root) < 1_000_000
+                    && let Some(direct) = self.try_collect_direct_optimize_defines(
+                        compiler, externs, root, &all_live, &roots,
+                    )
+                {
+                    if fast_mode == FastProcessDefinesMode::On {
+                        if self.recognize_closure_defines
+                            && (self.zone_input_pattern.is_some()
+                                || compiler.has_seen_name(WatchedName::ClosureDefines))
+                        {
+                            let mut collector = ClosureDefinesCollector { outer: self };
+                            NodeTraversal::builder()
+                                .set_compiler(compiler)
+                                .set_callback(&mut collector)
+                                .traverse(root);
+                        }
+                        let mut define_names = KNOWN_DEFINES
+                            .iter()
+                            .map(|s| s.to_string())
+                            .collect::<IndexSet<_>>();
+                        define_names.extend(direct.iter().map(|(k, _, _)| k.to_string()));
+                        compiler.set_define_names(define_names);
+                        self.override_defines_entries(compiler, &direct);
+                        self.validate_defines(compiler);
+                        return;
+                    }
+                    verify_direct = Some(direct);
+                }
                 self.namespace = Some(Rc::new(RefCell::new(
                     GlobalNamespace::new_filtered_roots_for_defines(compiler, externs, root, roots),
                 )));
@@ -1434,6 +1882,17 @@ impl CompilerPass for ProcessDefines {
             self.init_namespace(compiler, externs, root);
         }
         self.collect_defines(compiler, root, skip_namespace_scan);
+        if let Some(direct) = verify_direct {
+            let actual: Vec<(JsString, Option<NodeId>, Option<NodeId>)> = self
+                .define_by_define_name
+                .values()
+                .map(|d| (d.define_name.clone(), d.value_parent, d.value))
+                .collect();
+            assert_eq!(
+                direct, actual,
+                "CLOSURE_RS_FAST_PROCESS_DEFINES=verify: direct defines mismatch"
+            );
+        }
         self.report_invalid_define_locations(compiler, root, live_root_defines.as_deref());
         if self.mode.check() && !self.define_by_define_name.is_empty() && !skip_valid_expr_table {
             self.collect_valid_define_value_expressions(compiler);
@@ -1724,6 +2183,76 @@ mod tests {
                 roots.map(|roots| roots.iter().map(ToString::to_string).collect());
             let expected = expected.map(|names| names.into_iter().map(String::from).collect());
             assert_eq!(roots, expected, "{source}");
+        }
+    }
+
+    #[test]
+    fn direct_optimize_defines_matches_namespace_and_bails_on_edge_cases() {
+        let hit_cases = [
+            "var $jscomp = $jscomp || {}; /** @define {boolean} */ $jscomp.ASSUME_ES5 = false; $jscomp.global[k] = 1;",
+            "/** @define {number} */ var A = 1; /** @define {boolean} */ var B = true; console.log(A, B);",
+        ];
+        for source in hit_cases {
+            let mut compiler = Compiler::new();
+            let input = Arc::new(SourceFile::from_code("input.js", source));
+            compiler.init(&[], &[input], CompilerOptions::new());
+            compiler.parse_inputs();
+            let root = compiler.get_js_root().unwrap();
+            let externs = compiler.get_externs_root().unwrap();
+            let mut pass = Builder::new(&compiler)
+                .set_mode(Mode::OPTIMIZE)
+                .build(&mut compiler);
+            let (all_live, _) = ProcessDefines::collect_live_define_nodes(&compiler, externs, root);
+            let roots = pass
+                .extract_define_watched_roots(&compiler, &all_live)
+                .expect("watched roots");
+            let direct = pass
+                .try_collect_direct_optimize_defines(&compiler, externs, root, &all_live, &roots)
+                .expect("direct path should hit");
+            pass.namespace = Some(Rc::new(RefCell::new(
+                GlobalNamespace::new_filtered_roots_for_defines(
+                    &mut compiler,
+                    externs,
+                    root,
+                    roots,
+                ),
+            )));
+            pass.collect_defines(&mut compiler, root, false);
+            let actual: Vec<_> = pass
+                .define_by_define_name
+                .values()
+                .map(|d| (d.define_name.clone(), d.value_parent, d.value))
+                .collect();
+            assert_eq!(direct, actual, "{source}");
+        }
+
+        let bail_cases = [
+            "/** @define {boolean} */ var FLAG = false; function f(FLAG) { return FLAG; }",
+            "/** @define {boolean} */ var FLAG = false; FLAG = true;",
+            "/** @define {boolean} */ var FLAG = false; with (obj) { FLAG; }",
+            "var ns = {}; /** @define {boolean} */ ns.FLAG = false; ns['FLAG'] = true;",
+        ];
+        for source in bail_cases {
+            let mut compiler = Compiler::new();
+            let input = Arc::new(SourceFile::from_code("input.js", source));
+            compiler.init(&[], &[input], CompilerOptions::new());
+            compiler.parse_inputs();
+            let root = compiler.get_js_root().unwrap();
+            let externs = compiler.get_externs_root().unwrap();
+            let pass = Builder::new(&compiler)
+                .set_mode(Mode::OPTIMIZE)
+                .build(&mut compiler);
+            let (all_live, _) = ProcessDefines::collect_live_define_nodes(&compiler, externs, root);
+            let roots = pass
+                .extract_define_watched_roots(&compiler, &all_live)
+                .expect("watched roots");
+            assert!(
+                pass.try_collect_direct_optimize_defines(
+                    &compiler, externs, root, &all_live, &roots
+                )
+                .is_none(),
+                "expected bail for: {source}"
+            );
         }
     }
 }

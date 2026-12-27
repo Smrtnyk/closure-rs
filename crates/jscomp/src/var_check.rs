@@ -35,6 +35,7 @@ use crate::parallel_parse::{
     run_scoped_indexed,
 };
 use crate::scope::ScopeId;
+use crate::source_file::bundled_externs::ScriptNames;
 use crate::source_file::bundled_script::BundledScript;
 use crate::syntactic_scope_creator::{RedeclarationHandler, SyntacticScopeCreator};
 use crate::type_validator::TypeValidator;
@@ -671,8 +672,13 @@ impl VarCheck {
 
         let mut scope_creator = self.create_scope_creator();
 
-        // 1. Run `NameRefInExternsCheck` serially on `externs` (already skips bundled externs).
-        {
+        // 1. Run `NameRefInExternsCheck` serially on `externs` — skipping `NodeTraversal` and
+        // throwaway `externs` `SyntacticScope` creation when every extern script is an unchanged
+        // bundled extern whose `global_property_roots` are all declared by bundled externs.
+        let skipped_name_ref_externs =
+            !verify && try_check_bundled_extern_name_refs(&compiler.ast, externs);
+        if !skipped_name_ref_externs {
+            let err_before = compiler.get_error_count();
             let mut name_ref_in_externs_check = NameRefInExternsCheck {
                 undefined_names_from_externs: &mut self.undefined_names_from_externs,
             };
@@ -681,6 +687,13 @@ impl VarCheck {
                 .set_callback(&mut name_ref_in_externs_check)
                 .set_scope_creator(&mut scope_creator)
                 .traverse(externs);
+            if verify && try_check_bundled_extern_name_refs(&compiler.ast, externs) {
+                assert!(
+                    self.undefined_names_from_externs.is_empty()
+                        && compiler.get_error_count() == err_before,
+                    "CLOSURE_RS_VARCHECK_PARALLEL=verify: bundled NameRefInExternsCheck skip missed diagnostics"
+                );
+            }
         }
 
         // 2. Build `global_scope` serially over `global_root` (runs `RedeclarationCheckHandler`
@@ -688,13 +701,67 @@ impl VarCheck {
         let global_scope = scope_creator.create_scope(compiler, global_root, None);
 
         // 3. Traverse `externs` serially under `global_scope` (suppressing `REQUIRED_SYMBOLS`
-        // until after `root` finishes).
+        // until after `root` finishes), bypassing `NodeTraversal` per-script setup for unchanged
+        // bundled externs whose referenced names are all declared in `global_scope`.
         self.skip_required_symbols_on_exit = true;
-        NodeTraversal::builder()
-            .set_compiler(compiler)
-            .set_callback(&mut *self)
-            .set_scope_creator(&mut scope_creator)
-            .traverse_with_scope(externs, global_scope);
+        if !verify
+            && *crate::variable_reference_check::SKIP_BUNDLED_EXTERNS
+            && externs.is_root(compiler)
+            && compiler
+                .get_options()
+                .get_synthetic_block_start_marker()
+                .is_none()
+        {
+            let window_declared = global_scope
+                .get_var(compiler, JsString::from("window"))
+                .is_some();
+            let mut ext_child = externs.get_first_child(compiler);
+            while let Some(script) = ext_child {
+                ext_child = script.get_next(compiler);
+                if script.is_script(compiler)
+                    && let Some(record) = compiler
+                        .parsed_script_record_with_generated::<BundledScript>(
+                            script,
+                            SnapshotUse::SyntaxAndNonParamNames,
+                        )
+                    && record.data.has_plain_statements()
+                {
+                    let all_declared =
+                        if let Some(names) = ScriptNames::of(compiler, script, record.data) {
+                            names
+                                .reference_name_refs()
+                                .all(|n| global_scope.get_var(compiler, n.clone()).is_some())
+                        } else if let Some(mut ref_names) = record.data.referenced_names() {
+                            ref_names.all(|n| global_scope.get_var(compiler, n).is_some())
+                        } else {
+                            false
+                        };
+                    if all_declared && (record.generated.is_none() || window_declared) {
+                        let mut st = record.rest;
+                        while let Some(s) = st {
+                            st = s.get_next(compiler);
+                            NodeTraversal::builder()
+                                .set_compiler(compiler)
+                                .set_callback(&mut *self)
+                                .set_scope_creator(&mut scope_creator)
+                                .traverse_with_scope(s, global_scope);
+                        }
+                        continue;
+                    }
+                }
+                NodeTraversal::builder()
+                    .set_compiler(compiler)
+                    .set_callback(&mut *self)
+                    .set_scope_creator(&mut scope_creator)
+                    .traverse_with_scope(script, global_scope);
+            }
+        } else {
+            NodeTraversal::builder()
+                .set_compiler(compiler)
+                .set_callback(&mut *self)
+                .set_scope_creator(&mut scope_creator)
+                .traverse_with_scope(externs, global_scope);
+        }
         self.skip_required_symbols_on_exit = false;
 
         // 4. Snapshot read-only global variable table from `global_scope` (after `externs` may
@@ -705,7 +772,10 @@ impl VarCheck {
             let is_weak_implicit_goog = v.is_implicit_goog_namespace(compiler)
                 && v.get_implicit_goog_namespace_strength(compiler) == SourceKind::WEAK;
             let input = v.input_ref(compiler).cloned();
-            let chunk = input.as_ref().and_then(CompilerInput::get_chunk);
+            let chunk = input
+                .as_ref()
+                .filter(|inp| !inp.is_extern())
+                .and_then(CompilerInput::get_chunk);
             global_vars.insert(
                 name,
                 GlobalVarMeta {
@@ -1572,6 +1642,305 @@ fn push_normal_script_units(
     true
 }
 
+/// Rust-only (performance divergence): collects global variable names directly from `&Ast`
+/// without creating a `SyntacticScope` or rebuilding `SyntacticScopeCache` (mirroring
+/// `SyntacticScopeCreator::scan_vars` for global scope). Returns `None` on constructs that can
+/// declare implicit `goog` namespaces (e.g. `MODULE_BODY`, `goog.provide`, `goog.loadModule`) or
+/// unexpected root shapes so the caller falls back to `SyntacticScopeCreator`.
+fn collect_global_var_names_direct(
+    ast: &Ast,
+    global_root: NodeId,
+    externs: NodeId,
+    root: NodeId,
+) -> Option<LookupSet<JsString>> {
+    if !global_root.is_root(ast) || global_root.get_child_count(ast) != 2 {
+        return None;
+    }
+    let check_goog = ast.has_seen_name(closure_rhino::node::WatchedName::Goog);
+    let mut vars = LookupSet::<JsString>::with_capacity(2048);
+
+    fn declare_lhs(ast: &Ast, n: NodeId, vars: &mut LookupSet<JsString>) {
+        if n.has_one_child(ast)
+            && let Some(first) = n.get_first_child(ast)
+            && first.is_name(ast)
+        {
+            vars.insert(first.get_string(ast));
+        } else {
+            NodeUtil::visit_lhs_nodes_in_node_readonly(ast, n, &mut |lhs| {
+                vars.insert(lhs.get_string(ast));
+            });
+        }
+    }
+
+    fn scan_node(
+        ast: &Ast,
+        n: NodeId,
+        in_block_scope: bool,
+        check_goog: bool,
+        vars: &mut LookupSet<JsString>,
+    ) -> bool {
+        match n.get_token(ast) {
+            Token::VAR => {
+                declare_lhs(ast, n, vars);
+                return true;
+            }
+            Token::LET | Token::CONST => {
+                if in_block_scope {
+                    declare_lhs(ast, n, vars);
+                }
+                return true;
+            }
+            Token::IMPORT => {
+                declare_lhs(ast, n, vars);
+                return true;
+            }
+            Token::EXPORT => {
+                let Some(decl) = n.get_first_child(ast) else {
+                    return false;
+                };
+                return scan_node(ast, decl, in_block_scope, check_goog, vars);
+            }
+            Token::FUNCTION => {
+                if NodeUtil::is_function_expression(ast, n) || !in_block_scope {
+                    return true;
+                }
+                if let Some(fn_name) = n.get_first_child(ast)
+                    && fn_name.is_name(ast)
+                    && !fn_name.get_string_ref(ast).is_empty()
+                {
+                    vars.insert(fn_name.get_string(ast));
+                }
+                return true;
+            }
+            Token::CLASS => {
+                if NodeUtil::is_class_expression(ast, n) || !in_block_scope {
+                    return true;
+                }
+                if let Some(class_name) = n.get_first_child(ast)
+                    && class_name.is_name(ast)
+                    && !class_name.get_string_ref(ast).is_empty()
+                {
+                    vars.insert(class_name.get_string(ast));
+                }
+                return true;
+            }
+            Token::CATCH => {
+                if !n.has_two_children(ast) {
+                    return false;
+                }
+                if in_block_scope {
+                    declare_lhs(ast, n, vars);
+                }
+                let block = n.get_second_child(ast).unwrap();
+                return scan_node(ast, block, in_block_scope, check_goog, vars);
+            }
+            Token::MODULE_BODY => return false,
+            Token::EXPR_RESULT => {
+                if check_goog
+                    && n.get_parent(ast).is_some_and(|p| p.is_script(ast))
+                    && (NodeUtil::is_goog_provide_call(ast, n)
+                        || n.get_first_child(ast)
+                            .is_some_and(|call| NodeUtil::is_bundled_goog_module_call(ast, call)))
+                {
+                    return false;
+                }
+                return true;
+            }
+            Token::BLOCK
+            | Token::FOR
+            | Token::FOR_IN
+            | Token::FOR_OF
+            | Token::FOR_AWAIT_OF
+            | Token::SWITCH_BODY => {
+                let entering_new_block = NodeUtil::creates_block_scope(ast, n);
+                if NodeUtil::is_shallow_statement_tree(ast, Some(n)) {
+                    let child_block_scope = if entering_new_block {
+                        false
+                    } else {
+                        in_block_scope
+                    };
+                    let mut c = n.get_first_child(ast);
+                    while let Some(cur) = c {
+                        if !scan_node(ast, cur, child_block_scope, check_goog, vars) {
+                            return false;
+                        }
+                        c = cur.get_next(ast);
+                    }
+                }
+                return true;
+            }
+            Token::DO
+            | Token::WHILE
+            | Token::WITH
+            | Token::IF
+            | Token::LABEL
+            | Token::TRY
+            | Token::SWITCH
+            | Token::CASE
+            | Token::DEFAULT_CASE
+            | Token::ROOT
+            | Token::SCRIPT => {}
+            _ => return true,
+        }
+        let mut c = n.get_first_child(ast);
+        while let Some(cur) = c {
+            if !scan_node(ast, cur, in_block_scope, check_goog, vars) {
+                return false;
+            }
+            c = cur.get_next(ast);
+        }
+        true
+    }
+
+    // Scan externs using `ScriptNames::globals` for unchanged bundled scripts (`record.generated`
+    // only appends `window.X` EXPR_RESULTs, which declare no global variables).
+    let mut ext_child = externs.get_first_child(ast);
+    while let Some(child) = ext_child {
+        if child.is_script(ast)
+            && let Some(record) = ast.parsed_script_record_with_generated::<BundledScript>(
+                child,
+                SnapshotUse::SyntaxAndNonParamNames,
+            )
+            && let Some(names) = ScriptNames::of(ast, child, record.data)
+        {
+            for name_node in names.globals() {
+                vars.insert(name_node.get_string(ast));
+            }
+            let mut st = record.rest;
+            while let Some(s) = st {
+                if !scan_node(ast, s, true, check_goog, &mut vars) {
+                    return None;
+                }
+                st = s.get_next(ast);
+            }
+        } else if !scan_node(ast, child, true, check_goog, &mut vars) {
+            return None;
+        }
+        ext_child = child.get_next(ast);
+    }
+
+    // Scan code root (skipping function bodies).
+    if !scan_node(ast, root, true, check_goog, &mut vars) {
+        return None;
+    }
+    Some(vars)
+}
+
+/// Rust-only (performance divergence): verifies `NameRefInExternsCheck` without constructing a
+/// throwaway `SyntacticScope` over `externs` when every non-empty extern script is an unchanged
+/// bundled browser extern whose `global_property_roots` (plus any `DeclaredGlobalExternsOnWindow`
+/// `window.X` / `window.X = Y[.Z]*` suffix statements) only reference names declared by the
+/// bundled externs' `declared_var_names`.
+fn try_check_bundled_extern_name_refs(ast: &Ast, externs: NodeId) -> bool {
+    if !externs.is_root(ast) {
+        return false;
+    }
+    let mut declared: LookupSet<&'static str> = LookupSet::with_capacity(2048);
+    let mut roots_to_check: Vec<(&'static [&'static str], bool)> = Vec::with_capacity(128);
+    let mut rest_roots: Vec<NodeId> = Vec::new();
+    let mut needs_window = false;
+    let mut script = externs.get_first_child(ast);
+    while let Some(s) = script {
+        script = s.get_next(ast);
+        if !s.is_script(ast) {
+            return false;
+        }
+        if NodeUtil::is_from_type_summary(ast, s) || s.get_first_child(ast).is_none() {
+            continue;
+        }
+        let Some(record) = ast
+            .parsed_script_record_with_generated::<BundledScript>(s, SnapshotUse::SyntaxAndNames)
+        else {
+            return false;
+        };
+        let (Some(decl_names), Some(roots)) = (
+            record.data.declared_var_names,
+            record.data.global_property_roots,
+        ) else {
+            return false;
+        };
+        let mut st = record.rest;
+        while let Some(stmt) = st {
+            st = stmt.get_next(ast);
+            if !stmt.is_expr_result(ast) || !stmt.has_one_child(ast) {
+                return false;
+            }
+            let expr = stmt.get_first_child(ast).unwrap();
+            if expr.is_get_prop(ast) {
+                if !expr.has_one_child(ast)
+                    || !expr.get_first_child(ast).is_some_and(|c| {
+                        c.is_name(ast) && !c.has_children(ast) && c.get_string_ref(ast) == "window"
+                    })
+                {
+                    return false;
+                }
+                needs_window = true;
+            } else if expr.is_assign(ast) && expr.has_two_children(ast) {
+                let lhs = expr.get_first_child(ast).unwrap();
+                let rhs = expr.get_last_child(ast).unwrap();
+                if !lhs.is_get_prop(ast)
+                    || !lhs.has_one_child(ast)
+                    || !lhs.get_first_child(ast).is_some_and(|c| {
+                        c.is_name(ast) && !c.has_children(ast) && c.get_string_ref(ast) == "window"
+                    })
+                {
+                    return false;
+                }
+                needs_window = true;
+                if rhs.is_name(ast) && !rhs.has_children(ast) {
+                    // `window.X = X;` — `NameRefInExternsCheck` ignores qualified-name RHS.
+                } else if rhs.is_get_prop(ast) {
+                    let mut cur = rhs;
+                    while cur.is_get_prop(ast) {
+                        if !cur.has_one_child(ast) {
+                            return false;
+                        }
+                        cur = cur.get_first_child(ast).unwrap();
+                    }
+                    if !cur.is_name(ast) || cur.has_children(ast) {
+                        return false;
+                    }
+                    rest_roots.push(cur);
+                } else {
+                    return false;
+                }
+            } else {
+                return false;
+            }
+        }
+        for &name in decl_names {
+            declared.insert(name);
+        }
+        if record.generated.is_some() {
+            needs_window = true;
+        }
+        roots_to_check.push((roots, false));
+    }
+    if roots_to_check.is_empty() {
+        return false;
+    }
+    if needs_window && !declared.contains(&"window") {
+        return false;
+    }
+    for (roots, _) in roots_to_check {
+        for &r in roots {
+            if !declared.contains(&r) {
+                return false;
+            }
+        }
+    }
+    for name_node in rest_roots {
+        let name = name_node.get_string_ref(ast);
+        let Ok(name_str) = String::from_utf16(name.as_units()) else {
+            return false;
+        };
+        if !declared.contains(&name_str.as_str()) {
+            return false;
+        }
+    }
+    true
+}
+
 /// Rust-only (performance divergence): verifies `VarCheck` validity-check invariants read-only
 /// on `&Ast` (skipping verified bundled extern prefixes via `BundledScript::extern_referenced_names`
 /// and running across scoped worker threads, splitting giant IIFEs), returning `false` on any
@@ -1589,15 +1958,40 @@ fn try_parallel_validity_check(
     else {
         return false;
     };
-    let mut scope_creator = SyntacticScopeCreator::new();
-    let global_scope = scope_creator.create_scope(compiler, global_root, None);
-    let (global_vars_idx, weak_implicit_goog_idx) = global_scope.collect_global_var_names(compiler);
-    let global_vars: LookupSet<JsString> = global_vars_idx.into_iter().collect();
-    let weak_implicit_goog: LookupSet<JsString> = weak_implicit_goog_idx.into_iter().collect();
+    let direct_vars = collect_global_var_names_direct(&compiler.ast, global_root, externs, root);
+    let (global_vars, weak_implicit_goog) = if !force_parallel_verify
+        && let Some(direct_vars) = direct_vars
+    {
+        (direct_vars, LookupSet::<JsString>::default())
+    } else {
+        let mut scope_creator = SyntacticScopeCreator::new();
+        let global_scope = scope_creator.create_scope(compiler, global_root, None);
+        let (global_vars_idx, weak_implicit_goog_idx) =
+            global_scope.collect_global_var_names(compiler);
+        if force_parallel_verify && let Some(direct_vars) = direct_vars {
+            assert!(
+                direct_vars.len() == global_vars_idx.len()
+                    && global_vars_idx.iter().all(|n| direct_vars.contains(n)),
+                "CLOSURE_RS_VARCHECK_PARALLEL=verify: direct global vars mismatch (direct={}, scope={})",
+                direct_vars.len(),
+                global_vars_idx.len(),
+            );
+            assert!(
+                weak_implicit_goog_idx.is_empty(),
+                "CLOSURE_RS_VARCHECK_PARALLEL=verify: unexpected weak implicit goog namespaces"
+            );
+        }
+        let global_vars: LookupSet<JsString> = global_vars_idx.into_iter().collect();
+        let weak_implicit_goog: LookupSet<JsString> = weak_implicit_goog_idx.into_iter().collect();
+        (global_vars, weak_implicit_goog)
+    };
 
     let mut headers: Vec<Arc<IifeVarCheckHeader>> = Vec::new();
     let mut units: Vec<NormalCheckUnit> = Vec::new();
     let mut stmts: Vec<NodeId> = Vec::new();
+    let window_name = JsString::from("window");
+    let window_declared =
+        global_vars.contains(&window_name) && !weak_implicit_goog.contains(&window_name);
 
     // Collect externs work units, skipping verified bundled extern prefixes.
     let mut extern_child = externs.get_first_child(compiler);
@@ -1607,14 +2001,18 @@ fn try_parallel_validity_check(
                 child,
                 SnapshotUse::SyntaxAndNonParamNames,
             )
-            && let Some(mut ref_names) = record.data.referenced_names()
         {
             let declared =
                 |name: &JsString| global_vars.contains(name) && !weak_implicit_goog.contains(name);
+            let all_declared = if let Some(names) = ScriptNames::of(compiler, child, record.data) {
+                names.reference_name_refs().all(declared)
+            } else if let Some(mut ref_names) = record.data.referenced_names() {
+                ref_names.all(|name| declared(&name))
+            } else {
+                false
+            };
             // The generated statements name `window` and names that the script itself uses.
-            if ref_names.all(|name| declared(&name))
-                && (record.generated.is_none() || declared(&JsString::from("window")))
-            {
+            if all_declared && (record.generated.is_none() || window_declared) {
                 let mut st = record.rest;
                 while let Some(s) = st {
                     units.push(NormalCheckUnit {
@@ -3217,6 +3615,57 @@ impl RedeclarationHandler for RedeclarationCheckHandler {
             // scope modeling.
             let error = JSError::make(compiler, n, &VAR_ARGUMENTS_SHADOWED_ERROR, &[]);
             compiler.report(error);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::compiler::Compiler;
+    use crate::compiler_options::CompilerOptions;
+    use crate::source_file::SourceFile;
+    use std::sync::Arc;
+
+    #[test]
+    fn collect_global_var_names_direct_matches_syntactic_scope() {
+        let extern_src = "var extVar; function extFn() {}";
+        let code_src = r#"
+            var topVar = 1;
+            let topLet = 2;
+            const topConst = 3;
+            function topFn() { var innerVar = 4; }
+            class TopClass {}
+            var anonClass = class {};
+            if (true) {
+                var hoistedVar = 5;
+                let blockLet = 6;
+                const blockConst = 7;
+                function blockFn() {}
+            }
+            var {destrA, nested: [destrB]} = obj;
+        "#;
+        let mut compiler = Compiler::new();
+        let ext = Arc::new(SourceFile::from_code("externs.js", extern_src));
+        let input = Arc::new(SourceFile::from_code("input.js", code_src));
+        compiler.init(&[ext], &[input], CompilerOptions::new());
+        compiler.parse_inputs();
+        let externs = compiler.get_externs_root().unwrap();
+        let root = compiler.get_js_root().unwrap();
+        let global_root = externs.get_parent(&compiler).unwrap();
+
+        let direct = collect_global_var_names_direct(&compiler.ast, global_root, externs, root)
+            .expect("direct global var collection");
+        let mut creator = SyntacticScopeCreator::new();
+        let scope = creator.create_scope(&mut compiler, global_root, None);
+        let expected: Vec<JsString> = scope
+            .get_var_iterable(&compiler)
+            .into_iter()
+            .map(|v| v.get_name(&compiler))
+            .collect();
+        assert_eq!(direct.len(), expected.len());
+        for name in &expected {
+            assert!(direct.contains(name), "missing global var {name}");
         }
     }
 }

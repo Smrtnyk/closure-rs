@@ -25,7 +25,7 @@ use crate::compiler_pass::CompilerPass;
 use crate::node_traversal::{Callback, NodeTraversal};
 use crate::node_util::NodeUtil;
 use crate::source_file::{bundled_externs::ScriptNames, bundled_script::BundledScript};
-use closure_rhino::fast_hash::IndexSet;
+use closure_rhino::fast_hash::{IndexSet, LookupMap};
 use closure_rhino::ir::IR;
 use closure_rhino::js_string::JsString;
 use closure_rhino::jsdoc_info::{Builder, JSDocInfo};
@@ -75,11 +75,44 @@ impl ConstructorDocs {
     }
 }
 
+/// Rust-only (performance divergence): caches copied `JSDocInfo`s (with `const`/`duplicate`
+/// suppressions added) by source `Arc<JSDocInfo>` pointer identity so repeated shared bundled
+/// extern docs (e.g. `@const`, `@type`) avoid rebuilding identical `JSDocInfo` objects.
+#[derive(Default)]
+struct WindowDocCache {
+    constructors: ConstructorDocs,
+    copied: LookupMap<usize, (Arc<JSDocInfo>, Option<Arc<JSDocInfo>>)>,
+}
+
+impl WindowDocCache {
+    fn get_non_constructor(
+        &mut self,
+        old: &Arc<JSDocInfo>,
+        is_enum: bool,
+    ) -> Option<Arc<JSDocInfo>> {
+        if !is_enum {
+            let key = Arc::as_ptr(old) as usize;
+            if let Some((_, cached)) = self.copied.get(&key) {
+                return cached.clone();
+            }
+            let mut builder = Builder::copy_from(old);
+            builder.record_suppressions(&WINDOW_EXTERNS_SUPPRESSIONS);
+            let built = builder.build_once();
+            self.copied.insert(key, (Arc::clone(old), built.clone()));
+            return built;
+        }
+        let mut builder = DeclaredGlobalExternsOnWindow::constructor_doc(old);
+        builder.record_enum_parameter_type(old.get_enum_parameter_type());
+        builder.record_suppressions(&WINDOW_EXTERNS_SUPPRESSIONS);
+        builder.build_once()
+    }
+}
+
 /// A compiler pass to normalize externs by declaring global names on the "window" object, if it
 /// is declared in externs. The new declarations are added to the window instance, not to
 /// Window.prototype.
 pub struct DeclaredGlobalExternsOnWindow {
-    nodes: IndexSet<NodeId>,
+    nodes: Vec<NodeId>,
 
     /// Rust-only (performance divergence): the unchanged bundled scripts whose declarations were
     /// found without a walk, each with its part of `nodes`.
@@ -93,7 +126,7 @@ impl DeclaredGlobalExternsOnWindow {
     // port: DeclaredGlobalExternsOnWindow#DeclaredGlobalExternsOnWindow
     pub fn new(_compiler: &AbstractCompiler) -> Self {
         Self {
-            nodes: IndexSet::<_>::default(),
+            nodes: Vec::new(),
             bundled_scripts: Vec::new(),
             window_in_externs: false,
         }
@@ -104,30 +137,41 @@ impl DeclaredGlobalExternsOnWindow {
         if !self.nodes.is_empty() {
             let preserve_detailed_source_info =
                 compiler.get_options().preserves_detailed_source_info();
-            let mut docs = ConstructorDocs::default();
-            let mut add = |compiler: &mut AbstractCompiler, i: usize| {
-                let node = self.nodes[i];
-                let known_shape = Self::add_extern(
-                    compiler,
-                    node,
-                    self.window_in_externs,
-                    preserve_detailed_source_info,
-                    &mut docs,
-                );
-                compiler.report_change_to_enclosing_scope(node);
-                known_shape
-            };
+            let mut docs = WindowDocCache::default();
+            let mut add =
+                |compiler: &mut AbstractCompiler, i: usize, known_script: Option<NodeId>| {
+                    let node = self.nodes[i];
+                    let known_shape = Self::add_extern(
+                        compiler,
+                        node,
+                        self.window_in_externs,
+                        preserve_detailed_source_info,
+                        &mut docs,
+                    );
+                    if let Some(script) = known_script {
+                        let parent = node.get_parent(compiler).unwrap();
+                        let change_scope = if parent.is_function(compiler) {
+                            parent
+                        } else {
+                            script
+                        };
+                        compiler.report_change_to_change_scope(change_scope);
+                    } else {
+                        compiler.report_change_to_enclosing_scope(node);
+                    }
+                    known_shape
+                };
             let mut next = 0;
             for (script, part) in &self.bundled_scripts {
                 for i in next..part.start {
-                    add(compiler, i);
+                    add(compiler, i, None);
                 }
                 next = part.end;
                 let first_node = compiler.ast.node_count();
                 let last_statement = script.get_last_child(compiler);
                 let mut known_shapes = self.window_in_externs;
                 for i in part.clone() {
-                    known_shapes &= add(compiler, i);
+                    known_shapes &= add(compiler, i, Some(*script));
                 }
                 // Rust-only (performance divergence): later passes know these statements from the
                 // unchanged declarations of the script (`NodeTraversal::bundled_script`).
@@ -141,7 +185,7 @@ impl DeclaredGlobalExternsOnWindow {
                 }
             }
             for i in next..self.nodes.len() {
-                add(compiler, i);
+                add(compiler, i, None);
             }
         }
     }
@@ -154,24 +198,28 @@ impl DeclaredGlobalExternsOnWindow {
         node: NodeId,
         define_on_window: bool,
         preserve_detailed_source_info: bool,
-        docs: &mut ConstructorDocs,
+        docs: &mut WindowDocCache,
     ) -> bool {
         let mut known_shape = true;
-        let old_jsdoc_info = NodeUtil::get_best_jsdoc_info(ast, node);
-        let is_constructor = old_jsdoc_info
-            .as_ref()
-            .is_some_and(|doc| doc.is_constructor_or_interface());
-        let is_enum = old_jsdoc_info
-            .as_ref()
-            .is_some_and(|doc| doc.has_enum_parameter_type());
+        let old_jsdoc_node = NodeUtil::get_best_jsdoc_info_node(ast, node);
+        let (has_jsdoc, is_constructor, is_enum, has_const) = old_jsdoc_node
+            .and_then(|n| n.get_jsdoc_info_ref(ast))
+            .map_or((false, false, false, false), |doc| {
+                (
+                    true,
+                    doc.is_constructor_or_interface(),
+                    doc.has_enum_parameter_type(),
+                    doc.has_const_annotation(),
+                )
+            });
 
         let mut value = NewValue::None;
         if is_constructor || is_enum {
             value = NewValue::Name;
-        } else if let Some(old_jsdoc_info) = &old_jsdoc_info {
+        } else if has_jsdoc {
             if NodeUtil::is_namespace_decl(ast, node) {
                 value = NewValue::Name;
-            } else if old_jsdoc_info.has_const_annotation()
+            } else if has_const
                 // Type-aliasing definition
                 && let Some(rhs) = NodeUtil::get_r_value_of_l_value(ast, node)
                 && rhs.is_qualified_name(ast)
@@ -213,23 +261,14 @@ impl DeclaredGlobalExternsOnWindow {
             |(_, expression)| expression,
         );
 
-        if let Some(old_jsdoc_info) = old_jsdoc_info {
+        if let Some(old_jsdoc_info) = old_jsdoc_node.and_then(|n| n.get_jsdoc_info_ref(ast)) {
             // Rust-only (performance divergence): the new JSDoc of a constructor or interface
-            // depends on three annotations, so its (immutable) JSDocInfo is shared.
+            // depends on three annotations, so its (immutable) JSDocInfo is shared; other repeated
+            // docs are cached by source `Arc<JSDocInfo>` identity.
             let jsdoc_info = if is_constructor && !is_enum {
-                docs.get(&old_jsdoc_info)
+                docs.constructors.get(old_jsdoc_info)
             } else {
-                let mut builder = if is_enum {
-                    let mut builder = Self::constructor_doc(&old_jsdoc_info);
-                    builder.record_enum_parameter_type(old_jsdoc_info.get_enum_parameter_type());
-                    builder
-                } else {
-                    Builder::copy_from(&old_jsdoc_info)
-                };
-                // TODO(blickly): Remove these suppressions when all externs declarations on window
-                // are gone.
-                builder.record_suppressions(&WINDOW_EXTERNS_SUPPRESSIONS);
-                builder.build_once()
+                docs.get_non_constructor(old_jsdoc_info, is_enum)
             };
             new_node.set_jsdoc_info(ast, jsdoc_info);
         }
@@ -282,7 +321,7 @@ impl DeclaredGlobalExternsOnWindow {
                 if name.get_parent(ast).is_some_and(|p| p.is_var(ast)) {
                     self.add_var(ast, name);
                 } else {
-                    self.nodes.insert(name);
+                    self.nodes.push(name);
                 }
             }
             self.bundled_scripts.push((script, start..self.nodes.len()));
@@ -298,7 +337,7 @@ impl DeclaredGlobalExternsOnWindow {
         } else if s != "location" {
             // Skip 'location' since there is an existing definition
             // for window.location which conflicts with the "var location" one.
-            self.nodes.insert(name);
+            self.nodes.push(name);
         }
     }
 
@@ -318,7 +357,7 @@ impl DeclaredGlobalExternsOnWindow {
             }
         }
         if n.is_function(ast) {
-            self.nodes.insert(n.get_first_child(ast).unwrap());
+            self.nodes.push(n.get_first_child(ast).unwrap());
         } else if n.is_var(ast) {
             let mut c = n.get_first_child(ast);
             while let Some(cur) = c {
@@ -333,6 +372,8 @@ impl CompilerPass for DeclaredGlobalExternsOnWindow {
     // port: DeclaredGlobalExternsOnWindow#process
     fn process(&mut self, compiler: &mut AbstractCompiler, externs: NodeId, _root: NodeId) {
         if externs.is_root(compiler) {
+            self.nodes.reserve(2048);
+            self.bundled_scripts.reserve(128);
             let mut child = externs.get_first_child(compiler);
             while let Some(script) = child {
                 self.collect_script(compiler, script, externs);
@@ -359,7 +400,7 @@ impl Callback for DeclaredGlobalExternsOnWindow {
     // port: DeclaredGlobalExternsOnWindow#visit
     fn visit(&mut self, t: &mut NodeTraversal<'_>, n: NodeId, _parent: Option<NodeId>) {
         if n.is_function(t) {
-            self.nodes.insert(n.get_first_child(t).unwrap());
+            self.nodes.push(n.get_first_child(t).unwrap());
         } else if n.is_var(t) {
             let mut c = n.get_first_child(t);
             while let Some(cur) = c {
@@ -371,10 +412,85 @@ impl Callback for DeclaredGlobalExternsOnWindow {
                 // Skip 'location' since there is an existing definition
                 // for window.location which conflicts with the "var location" one.
                 if cur.get_string_ref(t) != "location" {
-                    self.nodes.insert(cur);
+                    self.nodes.push(cur);
                 }
                 c = cur.get_next(t);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::compiler::Compiler;
+    use crate::compiler_options::CompilerOptions;
+    use crate::source_file::SourceFile;
+    use closure_rhino::node::Prop;
+
+    #[test]
+    fn window_doc_cache_and_change_scope_preserve_semantics() {
+        let ext_src = r#"
+            var window;
+            /** @const {number} */ var A;
+            /** @const {number} */ var B;
+            /** @constructor */ function Ctor() {}
+            /** @enum {number} */ var E = {X: 1};
+            function plainFn() {}
+        "#;
+        let mut compiler = Compiler::new();
+        let ext = Arc::new(SourceFile::from_code("externs.js", ext_src));
+        compiler.init(&[ext], &[], CompilerOptions::new());
+        compiler.parse_inputs();
+        let externs = compiler.get_externs_root().unwrap();
+        let root = compiler.get_js_root().unwrap();
+
+        // Share the exact same Arc<JSDocInfo> on A and B to exercise WindowDocCache hit path.
+        let script = externs.get_first_child(&compiler).unwrap();
+        let var_a = script.get_second_child(&compiler).unwrap();
+        let var_b = var_a.get_next(&compiler).unwrap();
+        let shared_doc = var_a.get_jsdoc_info(&compiler).unwrap();
+        var_b.set_jsdoc_info(&mut compiler, Some(Arc::clone(&shared_doc)));
+
+        let mut pass = DeclaredGlobalExternsOnWindow::new(&compiler);
+        pass.process(&mut compiler, externs, root);
+
+        // Verify `plainFn` (FUNCTION node) received CHANGE_TIME on itself (for typed_externs).
+        let mut child = script.get_first_child(&compiler);
+        let mut found_fn = false;
+        let mut found_window_a = false;
+        let mut found_window_b = false;
+        while let Some(st) = child {
+            if st.is_function(&compiler)
+                && st
+                    .get_first_child(&compiler)
+                    .is_some_and(|n| n.get_string_ref(&compiler) == "plainFn")
+            {
+                assert!(st.get_change_time(&compiler) > 0);
+                found_fn = true;
+            }
+            if st.is_expr_result(&compiler)
+                && let Some(expr) = st.get_first_child(&compiler)
+                && expr.is_get_prop(&compiler)
+            {
+                let prop = expr.get_string_ref(&compiler);
+                if prop == "A" || prop == "B" {
+                    let doc = expr.get_jsdoc_info(&compiler).expect("copied jsdoc");
+                    assert!(doc.get_suppressions().contains(&JsString::from("const")));
+                    assert!(
+                        doc.get_suppressions()
+                            .contains(&JsString::from("duplicate"))
+                    );
+                    if prop == "A" {
+                        found_window_a = true;
+                    } else {
+                        found_window_b = true;
+                    }
+                }
+            }
+            child = st.get_next(&compiler);
+        }
+        assert!(found_fn && found_window_a && found_window_b);
+        assert!(script.get_int_prop(&compiler, Prop::CHANGE_TIME) > 0);
     }
 }
