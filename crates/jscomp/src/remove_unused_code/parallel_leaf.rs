@@ -33,14 +33,16 @@
 //! `RemoveUnusedCode::verify_same_summary`.
 
 use super::{
-    CleanRun, FLAG_CHECK_LOCAL_VALUE, FLAG_CHECK_RESULT_BIT, LeafFunctionSummary, MAX_FLAG_CHECKS,
-    MAX_LEAF_OUTER_VARS, MAX_LEAF_POLYFILL_REFS, MIN_STAGED_FN_CHARS, NESTED_LEAF_RECORDING,
-    OUTER_MARK_NOT_REMOVABLE, OUTER_REQUIRES_NO_FN_CLASS, OUTER_REQUIRES_NON_REMOVABLE,
-    PROP_EXTERN_BIT, PROTOTYPE_JS_STR, RemoveUnusedCode, STAGED_MODE, STAGED_OUTER_IDX_MASK_PUB,
-    StagedMode, StagedRecorder, SummarySlot, expr_reads_call_flags, expr_reads_new_flags,
-    is_assignment_to_prototype, is_dot_prototype, is_jscomp_create_data_property_call,
-    is_jscomp_polyfill, is_name_dot_prototype, is_object_define_properties_second_argument,
-    maybe_unwrap_qname_or_default_value_node, prop_access_bloom_bits,
+    CleanRun, DeadPropKind, FLAG_CHECK_LOCAL_VALUE, FLAG_CHECK_RESULT_BIT, LeafDeadProps,
+    LeafFunctionSummary, MAX_FLAG_CHECKS, MAX_LEAF_OUTER_VARS, MAX_LEAF_POLYFILL_REFS,
+    MIN_STAGED_FN_CHARS, NESTED_LEAF_RECORDING, OUTER_MARK_NOT_REMOVABLE, OUTER_META_MASK,
+    OUTER_REQUIRES_LOCAL_LITERAL, OUTER_REQUIRES_NO_FN_CLASS, OUTER_REQUIRES_NON_REMOVABLE,
+    OUTER_UNCOND_MARK, PROP_EXTERN_BIT, PROTOTYPE_JS_STR, RemoveUnusedCode, STAGED_MODE,
+    STAGED_OUTER_IDX_MASK_PUB, StagedMode, StagedRecorder, SummarySlot, expr_reads_call_flags,
+    expr_reads_new_flags, is_assignment_to_prototype, is_dot_prototype,
+    is_jscomp_create_data_property_call, is_jscomp_polyfill, is_name_dot_prototype,
+    is_object_define_properties_second_argument, maybe_unwrap_qname_or_default_value_node,
+    prop_access_bloom_bits,
 };
 use crate::{
     abstract_compiler::AbstractCompiler,
@@ -80,6 +82,12 @@ fn is_noop_leaf_token(tok: Token) -> bool {
             | Token::NULL
             | Token::EMPTY
             | Token::BIGINT
+            | Token::REGEXP
+            | Token::BREAK
+            | Token::CONTINUE
+            | Token::DEBUGGER
+            | Token::SUPER
+            | Token::NEW_TARGET
     )
 }
 
@@ -164,7 +172,11 @@ impl SmallIdSet {
     #[inline]
     fn clear(&mut self) {
         self.vec.clear();
-        self.set.clear();
+        if self.set.len() > 256 {
+            self.set = LookupSet::default();
+        } else if !self.set.is_empty() {
+            self.set.clear();
+        }
     }
 
     #[inline]
@@ -211,6 +223,8 @@ struct PinnedIdSet {
     vec: Vec<u32>,
     direct_bits: u64,
     direct_extra: LookupSet<u32>,
+    uncond_bits: u64,
+    uncond_extra: LookupSet<u32>,
     set: LookupMap<u32, usize>,
 }
 
@@ -219,8 +233,22 @@ impl PinnedIdSet {
     fn clear(&mut self) {
         self.vec.clear();
         self.direct_bits = 0;
-        self.direct_extra.clear();
-        self.set.clear();
+        if self.direct_extra.len() > 256 {
+            self.direct_extra = LookupSet::default();
+        } else if !self.direct_extra.is_empty() {
+            self.direct_extra.clear();
+        }
+        self.uncond_bits = 0;
+        if self.uncond_extra.len() > 256 {
+            self.uncond_extra = LookupSet::default();
+        } else if !self.uncond_extra.is_empty() {
+            self.uncond_extra.clear();
+        }
+        if self.set.capacity() > 256 {
+            self.set = LookupMap::default();
+        } else if !self.set.is_empty() {
+            self.set.clear();
+        }
     }
 
     #[inline]
@@ -238,11 +266,32 @@ impl PinnedIdSet {
     }
 
     #[inline]
-    fn insert(&mut self, id: u32, is_direct: bool) {
+    fn mark_uncond_idx(&mut self, idx: usize, id: u32) {
+        if idx < 64 {
+            self.uncond_bits |= 1u64 << idx;
+        } else {
+            self.uncond_extra.insert(id);
+        }
+    }
+
+    #[inline]
+    fn is_uncond_at(&self, idx: usize, id: u32) -> bool {
+        if idx < 64 {
+            (self.uncond_bits & (1u64 << idx)) != 0
+        } else {
+            self.uncond_extra.contains(&id)
+        }
+    }
+
+    #[inline]
+    fn insert(&mut self, id: u32, is_direct: bool, is_uncond: bool) {
         if !self.set.is_empty() {
             if let Some(&idx) = self.set.get(&id) {
                 if is_direct {
                     self.mark_direct_idx(idx, id);
+                }
+                if is_uncond {
+                    self.mark_uncond_idx(idx, id);
                 }
                 return;
             }
@@ -252,12 +301,18 @@ impl PinnedIdSet {
             if is_direct {
                 self.mark_direct_idx(idx, id);
             }
+            if is_uncond {
+                self.mark_uncond_idx(idx, id);
+            }
             return;
         }
         for (idx, &existing) in self.vec.iter().enumerate() {
             if existing == id {
                 if is_direct {
                     self.direct_bits |= 1u64 << idx;
+                }
+                if is_uncond {
+                    self.uncond_bits |= 1u64 << idx;
                 }
                 return;
             }
@@ -273,6 +328,9 @@ impl PinnedIdSet {
         self.vec.push(id);
         if is_direct {
             self.direct_bits |= 1u64 << idx;
+        }
+        if is_uncond {
+            self.uncond_bits |= 1u64 << idx;
         }
     }
 
@@ -290,11 +348,6 @@ impl PinnedIdSet {
                 .position(|&x| x == id)
                 .is_some_and(|idx| (self.direct_bits & (1u64 << idx)) != 0)
         }
-    }
-
-    #[inline]
-    fn to_boxed_slice(&self) -> Box<[u32]> {
-        self.vec.as_slice().into()
     }
 }
 
@@ -336,6 +389,7 @@ struct PrecomputedLeaf {
 struct PrecomputedBatch {
     leaves: Vec<PrecomputedLeaf>,
     new_props: IndexSet<JsString>,
+    failed_big: Vec<(NodeId, DeepFunctionStamp)>,
 }
 
 #[derive(Clone, Copy)]
@@ -410,14 +464,21 @@ impl SimPending {
     }
 }
 
+const SIM_GATE_OUTER_REQ_BIT: u32 = 1 << 31;
+const SIM_GATE_PROP_GATED_BIT: u32 = 1 << 30;
+const SIM_GATE_COND_MASK: u32 = SIM_GATE_OUTER_REQ_BIT | SIM_GATE_PROP_GATED_BIT;
+const SIM_GATE_MASK: u32 = !SIM_GATE_COND_MASK;
+
 #[derive(Clone, Copy)]
 struct DeferredLocalProp {
     /// Property ID (or `u32::MAX` for extern/exported/untracked -> unconditional).
     prop_id: u32,
     is_indep: bool,
     cont_node: Option<NodeId>,
+    dead_node: NodeId,
     scope_idx: usize,
     created_gate: u32,
+    created_cond: u32,
     is_named_prop_on_var: bool,
 }
 
@@ -450,8 +511,11 @@ struct LocalVar {
     is_benign_unused_param: bool,
     had_named_prop_assign: bool,
     marked_gate: u32,
+    marked_cond: u32,
     non_local_gate: u32,
+    non_local_cond: u32,
     req_local_gate: u32,
+    req_local_cond: u32,
     fn_class_gate: u32,
     continuations: SimPending,
     deferred_props: PendingLocalProps,
@@ -494,7 +558,11 @@ impl<'a> LocalScope<'a> {
         self.parent = parent;
         self.hash_mask = 0;
         self.vars.clear();
-        self.map.clear();
+        if self.map.capacity() > 256 {
+            self.map = LookupMap::default();
+        } else if !self.map.is_empty() {
+            self.map.clear();
+        }
     }
 
     #[inline]
@@ -556,14 +624,20 @@ struct LeafSimScratch<'a> {
     outer_vars_map: LookupMap<&'a JsString, u16>,
     pinned_props: PinnedIdSet,
     required_pinned_props: SmallIdSet,
+    leaf_dead_sites: Vec<(u32, DeadPropKind, NodeId)>,
+    unsafe_dead_props: SmallIdSet,
+    dead_prop_req_pinned: SmallIdSet,
+    dead_prop_req_outers: Vec<u16>,
+    dead_prop_req_polyfills: u128,
     worklist: SimWorkQueue,
     flag_checks: Vec<(NodeId, u8)>,
     polyfill_ref_nodes: Vec<(NodeId, u128)>,
     /// Small unsummarized nested functions directly in `fbody_scope` deferred onto `StagedFallbacks`
     /// for outermost `>= MIN_STAGED_FN_CHARS` functions.
     fallback_fns: Vec<NodeId>,
-    fallback_fns_visited: usize,
-    fallback_local_refs: Vec<usize>,
+    fallback_events_pending: Vec<(u32, usize)>,
+    fallback_local_refs: Vec<(usize, usize)>,
+    fallback_assign_fn_locals: Vec<(usize, usize)>,
     // Carry the token already read by the literal screen. It fits in the
     // padding of (NodeId, usize) on 64-bit targets.
     scan: Vec<(NodeId, Token, usize)>,
@@ -589,12 +663,18 @@ impl<'a> Default for LeafSimScratch<'a> {
             outer_vars_map: LookupMap::default(),
             pinned_props: PinnedIdSet::default(),
             required_pinned_props: SmallIdSet::default(),
+            leaf_dead_sites: Vec::new(),
+            unsafe_dead_props: SmallIdSet::default(),
+            dead_prop_req_pinned: SmallIdSet::default(),
+            dead_prop_req_outers: Vec::new(),
+            dead_prop_req_polyfills: 0,
             worklist: SimWorkQueue::with_capacity(16),
             flag_checks: Vec::new(),
             polyfill_ref_nodes: Vec::new(),
             fallback_fns: Vec::new(),
-            fallback_fns_visited: 0,
+            fallback_events_pending: Vec::new(),
             fallback_local_refs: Vec::new(),
+            fallback_assign_fn_locals: Vec::new(),
             scan: Vec::with_capacity(32),
             prop_cache: LookupMap::default(),
             staged_recorder: None,
@@ -624,17 +704,31 @@ impl<'a> LeafSimScratch<'a> {
         self.param_defaults.clear();
         self.next_scope = 1;
         self.scopes[0].reset(None);
-        self.block_scopes.clear();
+        if self.block_scopes.capacity() > 256 {
+            self.block_scopes = LookupMap::default();
+        } else if !self.block_scopes.is_empty() {
+            self.block_scopes.clear();
+        }
         self.outer_vars.clear();
-        self.outer_vars_map.clear();
+        if self.outer_vars_map.capacity() > 256 {
+            self.outer_vars_map = LookupMap::default();
+        } else if !self.outer_vars_map.is_empty() {
+            self.outer_vars_map.clear();
+        }
         self.pinned_props.clear();
         self.required_pinned_props.clear();
+        self.leaf_dead_sites.clear();
+        self.unsafe_dead_props.clear();
+        self.dead_prop_req_pinned.clear();
+        self.dead_prop_req_outers.clear();
+        self.dead_prop_req_polyfills = 0;
         self.worklist.clear();
         self.flag_checks.clear();
         self.polyfill_ref_nodes.clear();
         self.fallback_fns.clear();
-        self.fallback_fns_visited = 0;
+        self.fallback_events_pending.clear();
         self.fallback_local_refs.clear();
+        self.fallback_assign_fn_locals.clear();
         self.scan.clear();
     }
 }
@@ -659,14 +753,17 @@ fn commit_precomputed_batches(
     if total_leaves == 0 {
         return;
     }
-    compiler
-        .remove_unused_code_cache
-        .summaries
-        .reserve(total_leaves);
+    let initial_empty = compiler.remove_unused_code_cache.summaries.is_empty();
+    if initial_empty {
+        compiler
+            .remove_unused_code_cache
+            .summaries
+            .reserve(total_leaves);
+    }
     let verify_staged = *STAGED_MODE == StagedMode::Verify;
     let mut remapped: Vec<u32> = Vec::new();
     for batch in batches {
-        if batch.leaves.is_empty() {
+        if batch.leaves.is_empty() && batch.failed_big.is_empty() {
             continue;
         }
         remapped.clear();
@@ -682,9 +779,26 @@ fn commit_precomputed_batches(
                 let s = Arc::make_mut(&mut leaf.summary);
                 resolve_prop_ids_in_place(&mut s.pinned_props, &remapped);
                 resolve_prop_ids_in_place(&mut s.required_pinned_props, &remapped);
+                if let Some(ldp) = s.leaf_dead_props.as_deref_mut() {
+                    for (pid, _, _) in &mut ldp.sites {
+                        if (*pid & NEW_PROP_BIT) != 0 {
+                            *pid = remapped[(*pid & !NEW_PROP_BIT) as usize];
+                        }
+                    }
+                    resolve_prop_ids_in_place(&mut ldp.unsafe_props, &remapped);
+                }
                 if let Some(staged) = s.staged.as_deref_mut() {
                     resolve_prop_ids_in_place(&mut staged.req_props, &remapped);
                     resolve_prop_ids_in_place(&mut staged.pinned_props, &remapped);
+                    if let Some(dp) = staged.dead_props.as_deref_mut() {
+                        for site in &mut dp.sites {
+                            if (site.prop_id & NEW_PROP_BIT) != 0 {
+                                site.prop_id = remapped[(site.prop_id & !NEW_PROP_BIT) as usize];
+                            }
+                        }
+                        resolve_prop_ids_in_place(&mut dp.unsafe_props, &remapped);
+                        resolve_prop_ids_in_place(&mut dp.require_pinned, &remapped);
+                    }
                 }
             }
             if verify_staged && let Some(staged) = leaf.summary.staged.as_deref() {
@@ -695,10 +809,46 @@ fn commit_precomputed_batches(
                     staged,
                 );
             }
-            compiler
-                .remove_unused_code_cache
-                .summaries
-                .insert(leaf.function, SummarySlot::new(leaf.summary, valid_epoch));
+            if initial_empty {
+                compiler
+                    .remove_unused_code_cache
+                    .summaries
+                    .insert(leaf.function, SummarySlot::new(leaf.summary, valid_epoch));
+            } else {
+                compiler
+                    .remove_unused_code_cache
+                    .failed_big_prefill
+                    .remove(&leaf.function);
+                compiler
+                    .remove_unused_code_cache
+                    .aborted_leaf_fns
+                    .remove(&leaf.function);
+                let mut sum_opt = Some(leaf.summary);
+                compiler
+                    .remove_unused_code_cache
+                    .summaries
+                    .entry(leaf.function)
+                    .and_modify(|slot| {
+                        let summary = sum_opt.take().unwrap();
+                        if slot.resolved.is_some() && slot.summary.outer_vars != summary.outer_vars
+                        {
+                            slot.resolved = None;
+                        }
+                        slot.summary = summary;
+                        slot.validated_epoch = valid_epoch;
+                    })
+                    .or_insert_with(|| SummarySlot::new(sum_opt.take().unwrap(), valid_epoch));
+            }
+        }
+        if !batch.failed_big.is_empty()
+            && let Some(fl) = compiler.remove_unused_code_cache.prefill_flags
+        {
+            for (f, st) in batch.failed_big {
+                compiler
+                    .remove_unused_code_cache
+                    .failed_big_prefill
+                    .insert(f, (st, fl));
+            }
         }
     }
 }
@@ -734,12 +884,12 @@ impl RemoveUnusedCode {
         };
         let accessor_dropped =
             std::mem::take(&mut compiler.remove_unused_code_cache.accessor_dropped);
-        let unstaged_big_fns = if self.cache_run_count > 0 && *STAGED_MODE != StagedMode::Off {
+        let want_big_staged = self.cache_run_count > 0 && *STAGED_MODE != StagedMode::Off;
+        let unstaged_big_fns = if want_big_staged {
             std::mem::take(&mut compiler.remove_unused_code_cache.unstaged_big_fns)
         } else {
             Vec::new()
         };
-        let want_big_staged = self.cache_run_count > 0 && *STAGED_MODE != StagedMode::Off;
 
         // On later runs with the same flags, collect only the changed FUNCTION nodes directly from
         // `SyntacticScopeCache::nodes_changed_since` (plus any functions dropped for accessor
@@ -764,6 +914,9 @@ impl RemoveUnusedCode {
                     let ast: &Ast = compiler;
                     let scope_cache = &compiler.syntactic_scope_cache;
                     let summaries = &compiler.remove_unused_code_cache.summaries;
+                    let failed_big = &compiler.remove_unused_code_cache.failed_big_prefill;
+                    let check_failed_big = want_big_staged
+                        && compiler.remove_unused_code_cache.prev_fn_class_populated;
                     for &n in &sn {
                         if n.is_script(ast)
                             && n.get_parent(ast) == Some(root)
@@ -772,6 +925,7 @@ impl RemoveUnusedCode {
                             changed_scripts.push(n);
                         }
                     }
+                    let mut last_seen_fn: Option<NodeId> = None;
                     'nodes: for n in sn
                         .into_iter()
                         .chain(fn_nodes)
@@ -787,12 +941,16 @@ impl RemoveUnusedCode {
                                 break;
                             }
                             if c.is_function(ast) {
+                                if enclosing.is_empty() && last_seen_fn == Some(c) {
+                                    continue 'nodes;
+                                }
                                 if let Some(&known) = fn_depth.get(&c) {
                                     if known == u8::MAX {
                                         under_root = false;
                                         break;
                                     }
                                     if enclosing.is_empty() {
+                                        last_seen_fn = Some(c);
                                         continue 'nodes;
                                     }
                                     under_root = true;
@@ -813,6 +971,7 @@ impl RemoveUnusedCode {
                         if enclosing.is_empty() {
                             continue;
                         }
+                        last_seen_fn = Some(enclosing[0]);
                         let mut depth = 0u8;
                         for &f in &enclosing {
                             let prev_entry = fn_depth.get_mut(&f);
@@ -826,7 +985,6 @@ impl RemoveUnusedCode {
                             fn_depth.insert(f, depth);
                             let stamp = scope_cache.recorded_deep_stamp(f);
                             let parent = f.get_parent(ast);
-                            let nvu = Self::function_name_value_used_ast(ast, f);
                             let mut already_valid = false;
                             let mut check_flags_only = false;
                             let force_staged_rebuild = want_big_staged && unstaged_set.contains(&f);
@@ -834,7 +992,9 @@ impl RemoveUnusedCode {
                                 let s = &slot.summary;
                                 if s.flags == flags
                                     && s.parent == parent
-                                    && s.name_value_used == nvu
+                                    && (!s.has_name
+                                        || s.name_value_used
+                                            == Self::function_name_value_used_ast(ast, f))
                                     && s.stamp.structural_eq(stamp)
                                 {
                                     if !s.reads_flags || s.stamp == stamp {
@@ -848,6 +1008,10 @@ impl RemoveUnusedCode {
                                 if check_flags_only {
                                     flag_candidates.push((f, stamp));
                                 } else if f.get_length(ast) <= MAX_BIG_FN_CHARS
+                                    && !(check_failed_big
+                                        && failed_big.get(&f).is_some_and(|&(fst, ffl)| {
+                                            ffl == flags && fst == stamp
+                                        }))
                                     && (!self.remove_globals
                                         || !Self::trailing_parameter_is_empty_pattern(ast, f))
                                 {
@@ -898,7 +1062,13 @@ impl RemoveUnusedCode {
                                             ))
                                     {
                                         let stamp = scope_cache.recorded_deep_stamp(node);
-                                        out.push((node, stamp, my_depth));
+                                        if !(check_failed_big
+                                            && failed_big.get(&node).is_some_and(|&(fst, ffl)| {
+                                                ffl == flags && fst == stamp
+                                            }))
+                                        {
+                                            out.push((node, stamp, my_depth));
+                                        }
                                     }
                                     continue;
                                 }
@@ -1094,17 +1264,20 @@ impl RemoveUnusedCode {
                 let ast: &Ast = compiler;
                 let mut capped_chars: usize = 0;
                 let mut uncapped_chars: usize = 0;
+                let mut max_fn_chars: usize = 0;
                 for &(f, _) in changed_waves.as_ref().unwrap().0.iter().flatten() {
                     let len = f.get_length(ast).max(0) as usize;
                     if len <= MAX_BIG_FN_CHARS as usize {
                         uncapped_chars += len;
                         capped_chars += len.min(32_000);
+                        if len > max_fn_chars {
+                            max_fn_chars = len;
+                        }
                     }
                 }
-                if (*total < 32 && uncapped_chars < 1_200_000)
-                    || (*total < 64 && uncapped_chars < 256_000)
-                    || capped_chars < 64_000
-                    || est_nodes < 50_000
+                if est_nodes < 50_000
+                    || (max_fn_chars < 32_000 && (*total < 96 || capped_chars < 220_000))
+                    || (*total < 32 && uncapped_chars < 1_200_000 && max_fn_chars < 64_000)
                 {
                     compiler.remove_unused_code_cache.prefill_flags = Some(flags);
                     compiler.remove_unused_code_cache.prefill_mark = Some(now_mark);
@@ -1172,6 +1345,13 @@ impl RemoveUnusedCode {
                 if fns.is_empty() {
                     continue;
                 }
+                let max_ch = {
+                    let ast: &Ast = compiler;
+                    fns.iter()
+                        .map(|&(f, _)| f.get_length(ast))
+                        .max()
+                        .unwrap_or(0)
+                };
                 let wave_chars: usize = {
                     let ast: &Ast = compiler;
                     // Longest-processing-time-first for balanced worker tails.
@@ -1195,16 +1375,30 @@ impl RemoveUnusedCode {
                         8,
                     )
                 };
-                // Group changed functions into small work-stealing chunks while keeping one
-                // persistent `LeafSimScratch` + `new_props` table per worker thread.
-                let chunk_size = if threads <= 1 {
-                    fns.len()
-                } else if avg_chars >= 16_000 {
-                    1
+                if mode != ParallelPrefillMode::Verify && threads < 2 && max_ch < 32_000 {
+                    continue;
+                }
+                // `fns` is sorted descending by source length: schedule every large function
+                // (`>= 16 KB`) as its own work-stealing unit so giant wrappers spread across all
+                // worker threads instead of piling into `chunks[0]`, then chunk the small tail.
+                let chunks: Vec<&[(NodeId, DeepFunctionStamp)]> = if threads <= 1 {
+                    vec![fns.as_slice()]
                 } else {
-                    (fns.len() / (threads * 4)).clamp(4, 64)
+                    let ast: &Ast = compiler;
+                    let big_end = fns.partition_point(|&(f, _)| f.get_length(ast) >= 16_000);
+                    let tail_len = fns.len() - big_end;
+                    let tail_chunk = (tail_len / (threads * 4)).clamp(4, 64);
+                    let mut out = Vec::with_capacity(big_end + tail_len.div_ceil(tail_chunk));
+                    for i in 0..big_end {
+                        out.push(&fns[i..i + 1]);
+                    }
+                    if big_end < fns.len() {
+                        out.extend(fns[big_end..].chunks(tail_chunk));
+                    }
+                    out
                 };
-                let chunks: Vec<&[(NodeId, DeepFunctionStamp)]> = fns.chunks(chunk_size).collect();
+                let record_failed_big =
+                    want_big_staged && compiler.remove_unused_code_cache.prev_fn_class_populated;
                 let batches: Vec<PrecomputedBatch> = {
                     let ctx = SharedCtx {
                         ast: &compiler.ast,
@@ -1256,8 +1450,15 @@ impl RemoveUnusedCode {
                         "closure-ruc-leaf",
                         threads,
                         &chunks,
-                        || (Vec::new(), IndexSet::default(), LeafSimScratch::default()),
-                        |(leaves, new_props, scratch), _, chunk| {
+                        || {
+                            (
+                                Vec::new(),
+                                IndexSet::default(),
+                                Vec::new(),
+                                LeafSimScratch::default(),
+                            )
+                        },
+                        |(leaves, new_props, failed_big, scratch), _, chunk| {
                             for &(f, st) in *chunk {
                                 if let Some(leaf) = summarize_leaf(
                                     &ctx,
@@ -1272,22 +1473,31 @@ impl RemoveUnusedCode {
                                     Some(&discovered_polyfills),
                                 ) {
                                     leaves.push(leaf);
+                                } else if record_failed_big && f.get_length(ctx.ast) >= 16_000 {
+                                    failed_big.push((f, st));
                                 }
                             }
                         },
-                        |(leaves, new_props, _)| PrecomputedBatch { leaves, new_props },
+                        |(leaves, new_props, failed_big, _)| PrecomputedBatch {
+                            leaves,
+                            new_props,
+                            failed_big,
+                        },
                     )
                 };
                 if saw_nested_polyfill.load(Ordering::Relaxed) {
                     return;
                 }
+                compiler.remove_unused_code_cache.prefill_flags = Some(flags);
                 commit_precomputed_batches(compiler, valid_epoch, batches);
             }
         } else {
             // Full run (Run 1 or flags/environment reset): partition scripts/statements/sub-IIFE
-            // bodies into balanced chunks in parallel.
+            // bodies into balanced chunks in parallel, and record split giant wrapper IIFEs so a
+            // fast bottom-up wave can pre-summarize (and stage) them in parallel on Run 0 too.
             let ast: &Ast = compiler;
             let mut work_units: Vec<WorkUnit> = Vec::new();
+            let mut split_big_fns: Vec<(NodeId, u8)> = Vec::new();
             let mut total_chars = 0usize;
             let mut script = root.get_first_child(ast);
             while let Some(s) = script {
@@ -1298,7 +1508,13 @@ impl RemoveUnusedCode {
                         .get_first_child(ast)
                         .filter(|c| c.is_module_body(ast))
                         .unwrap_or(s);
-                    push_sibling_chunks(ast, container.get_first_child(ast), &mut work_units, 0);
+                    push_sibling_chunks(
+                        ast,
+                        container.get_first_child(ast),
+                        &mut work_units,
+                        &mut split_big_fns,
+                        0,
+                    );
                 } else {
                     work_units.push(WorkUnit {
                         first: s,
@@ -1397,6 +1613,7 @@ impl RemoveUnusedCode {
                         |state| PrecomputedBatch {
                             leaves: state.leaves,
                             new_props: state.new_props,
+                            failed_big: Vec::new(),
                         },
                     )
                 };
@@ -1428,6 +1645,135 @@ impl RemoveUnusedCode {
                 return;
             };
             commit_precomputed_batches(compiler, valid_epoch, batches);
+
+            // Bottom-up parallel wave over the giant wrapper IIFEs that `split_giant_iife_stmt`
+            // opened up on Run 0, building `StagedSummary`s in parallel so clean/stable wrappers
+            // hit staged replay immediately on Run 0 instead of traversing serially in `wl`.
+            if !split_big_fns.is_empty() && *NESTED_LEAF_RECORDING {
+                let max_depth = split_big_fns.iter().map(|&(_, d)| d).max().unwrap_or(0);
+                let mut by_depth: Vec<Vec<(NodeId, DeepFunctionStamp)>> =
+                    vec![Vec::new(); max_depth as usize + 1];
+                {
+                    let ast: &Ast = compiler;
+                    let scope_cache = &compiler.syntactic_scope_cache;
+                    let summaries = &compiler.remove_unused_code_cache.summaries;
+                    for (f, d) in split_big_fns {
+                        if !summaries.contains_key(&f)
+                            && f.get_length(ast) <= MAX_BIG_FN_CHARS
+                            && (!self.remove_globals
+                                || !Self::trailing_parameter_is_empty_pattern(ast, f))
+                        {
+                            let st = scope_cache.recorded_deep_stamp(f);
+                            by_depth[d as usize].push((f, st));
+                        }
+                    }
+                }
+                let saw_nested_polyfill = AtomicBool::new(false);
+                for mut fns in by_depth.into_iter().rev() {
+                    if fns.is_empty() {
+                        continue;
+                    }
+                    let wave_chars: usize = {
+                        let ast: &Ast = compiler;
+                        fns.sort_unstable_by_key(|b| std::cmp::Reverse(b.0.get_length(ast)));
+                        fns.iter()
+                            .map(|&(f, _)| f.get_length(ast).max(0) as usize)
+                            .sum()
+                    };
+                    let w_threads = if mode == ParallelPrefillMode::Verify {
+                        parallel_thread_count(fns.len(), 1, 8).max(1)
+                    } else {
+                        crate::parallel_parse::parallel_thread_count_for_chars(
+                            fns.len(),
+                            1,
+                            wave_chars,
+                            64_000,
+                            8,
+                        )
+                    };
+                    let batches = {
+                        let ctx = SharedCtx {
+                            ast: &compiler.ast,
+                            ast_analyzer: &self.ast_analyzer,
+                            accessor_summary: &accessor_summary,
+                            coding_convention: compiler.get_coding_convention(),
+                            extern_properties: &self.extern_properties,
+                            polyfill_bits: &polyfill_bits,
+                            polyfill_key_mask,
+                            iterator_polyfill_bits: if self.disambiguate_properties {
+                                compiler.remove_unused_code_cache.iterator_polyfill_bits
+                            } else {
+                                0
+                            },
+                            global_polyfill_bits: compiler
+                                .remove_unused_code_cache
+                                .global_polyfill_bits,
+                            polyfill_summary_refs: self.use_polyfill_summary_refs(),
+                            prop_lookup: &compiler.remove_unused_code_cache.prop_lookup,
+                            summaries: &compiler.remove_unused_code_cache.summaries,
+                            prev_fn_class_globals: if compiler
+                                .remove_unused_code_cache
+                                .prev_fn_class_populated
+                            {
+                                &compiler.remove_unused_code_cache.prev_fn_class_globals
+                            } else {
+                                &run0_fn_class_hint
+                            },
+                            flags,
+                            nested_enabled: *NESTED_LEAF_RECORDING,
+                            tracks_removable_properties: self.tracks_removable_properties(),
+                            remove_local_vars: self.remove_local_vars,
+                            remove_globals: self.remove_globals,
+                            remove_unused_prototype_properties: self
+                                .remove_unused_prototype_properties,
+                            remove_unused_this_properties: self.remove_unused_this_properties,
+                            remove_unused_object_define_properties_definitions: self
+                                .remove_unused_object_define_properties_definitions,
+                            remove_unused_polyfills: self.remove_unused_polyfills,
+                            assume_getters_are_pure: self.assume_getters_are_pure,
+                            has_let_const,
+                            max_leaf_chars: MAX_BIG_FN_CHARS,
+                            max_leaf_locals: MAX_BIG_FN_LOCALS,
+                            build_staged: total_chars >= 4_000_000
+                                && *STAGED_MODE != StagedMode::Off,
+                        };
+                        let scope_cache = &compiler.syntactic_scope_cache;
+                        let empty_local: Vec<PrecomputedLeaf> = Vec::new();
+                        let empty_map: LookupMap<NodeId, usize> = LookupMap::default();
+                        run_scoped_with_state(
+                            "closure-ruc-big0",
+                            w_threads,
+                            &fns,
+                            || (Vec::new(), IndexSet::default(), LeafSimScratch::default()),
+                            |(leaves, new_props, scratch), _, &(f, st)| {
+                                if let Some(leaf) = summarize_leaf(
+                                    &ctx,
+                                    scope_cache,
+                                    &empty_local,
+                                    &empty_map,
+                                    new_props,
+                                    scratch,
+                                    f,
+                                    st,
+                                    &saw_nested_polyfill,
+                                    None,
+                                ) {
+                                    leaves.push(leaf);
+                                }
+                            },
+                            |(leaves, new_props, _)| PrecomputedBatch {
+                                leaves,
+                                new_props,
+                                failed_big: Vec::new(),
+                            },
+                        )
+                    };
+                    if saw_nested_polyfill.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    commit_precomputed_batches(compiler, valid_epoch, batches);
+                }
+            }
         }
 
         compiler.remove_unused_code_cache.prefill_flags = Some(flags);
@@ -1705,13 +2051,12 @@ fn leaf_matches_clean_old(
         let mut old_outer: LookupSet<(&JsString, u8)> =
             LookupSet::with_capacity(old.outer_vars.len());
         for &(node, flags) in &old.outer_vars {
-            old_outer.insert((node.get_string_ref(ast), flags));
+            old_outer.insert((node.get_string_ref(ast), flags & !OUTER_META_MASK));
         }
         if old_outer.len() != leaf.outer_vars.len()
-            || !leaf
-                .outer_vars
-                .iter()
-                .all(|&(node, flags)| old_outer.contains(&(node.get_string_ref(ast), flags)))
+            || !leaf.outer_vars.iter().all(|&(node, flags)| {
+                old_outer.contains(&(node.get_string_ref(ast), flags & !OUTER_META_MASK))
+            })
         {
             return false;
         }
@@ -1814,7 +2159,13 @@ fn can_split_giant_iife_stmt(ast: &Ast, stmt: NodeId) -> bool {
     false
 }
 
-fn split_giant_iife_stmt(ast: &Ast, stmt: NodeId, out: &mut Vec<WorkUnit>, depth: u8) {
+fn split_giant_iife_stmt(
+    ast: &Ast,
+    stmt: NodeId,
+    out: &mut Vec<WorkUnit>,
+    split_fns: &mut Vec<(NodeId, u8)>,
+    depth: u8,
+) {
     let Some((call, assign_lhs)) = unwrap_iife_call(ast, stmt) else {
         return;
     };
@@ -1830,8 +2181,9 @@ fn split_giant_iife_stmt(ast: &Ast, stmt: NodeId, out: &mut Vec<WorkUnit>, depth
     let Some(callee) = call.get_first_child(ast) else {
         return;
     };
-    let push_fn_or_split = |f: NodeId, orig: NodeId, out: &mut Vec<WorkUnit>| {
+    let mut push_fn_or_split = |f: NodeId, orig: NodeId, out: &mut Vec<WorkUnit>| {
         if is_splittable_iife_fn(ast, f) {
+            split_fns.push((f, depth));
             let paramlist = f.get_second_child(ast);
             if let Some(pl) = paramlist
                 && pl.has_children(ast)
@@ -1843,7 +2195,7 @@ fn split_giant_iife_stmt(ast: &Ast, stmt: NodeId, out: &mut Vec<WorkUnit>, depth
                 });
             }
             if let Some(body) = f.get_last_child(ast) {
-                push_sibling_chunks(ast, body.get_first_child(ast), out, depth + 1);
+                push_sibling_chunks(ast, body.get_first_child(ast), out, split_fns, depth + 1);
             }
         } else {
             out.push(WorkUnit {
@@ -1877,7 +2229,38 @@ fn split_giant_iife_stmt(ast: &Ast, stmt: NodeId, out: &mut Vec<WorkUnit>, depth
     }
 }
 
-fn push_sibling_chunks(ast: &Ast, first_child: Option<NodeId>, out: &mut Vec<WorkUnit>, depth: u8) {
+fn unwrap_giant_fn_stmt(ast: &Ast, stmt: NodeId) -> Option<(NodeId, Option<NodeId>)> {
+    match stmt.get_token(ast) {
+        Token::FUNCTION if is_splittable_iife_fn(ast, stmt) => Some((stmt, None)),
+        Token::VAR | Token::LET | Token::CONST => {
+            let decl = stmt.get_first_child(ast)?;
+            if decl.get_next(ast).is_some() || !decl.is_name(ast) {
+                return None;
+            }
+            let init = decl.get_first_child(ast)?;
+            (init.is_function(ast) && is_splittable_iife_fn(ast, init)).then_some((init, None))
+        }
+        Token::EXPR_RESULT => {
+            let expr = stmt.get_first_child(ast)?;
+            if !expr.is_assign(ast) {
+                return None;
+            }
+            let lhs = expr.get_first_child(ast)?;
+            let rhs = lhs.get_next(ast)?;
+            (rhs.is_function(ast) && is_splittable_iife_fn(ast, rhs))
+                .then_some((rhs, (!lhs.is_name(ast)).then_some(lhs)))
+        }
+        _ => None,
+    }
+}
+
+fn push_sibling_chunks(
+    ast: &Ast,
+    first_child: Option<NodeId>,
+    out: &mut Vec<WorkUnit>,
+    split_fns: &mut Vec<(NodeId, u8)>,
+    depth: u8,
+) {
     let mut chunk_first: Option<NodeId> = None;
     let mut chunk_count: u32 = 0;
     let mut chunk_weight: usize = 0;
@@ -1900,7 +2283,35 @@ fn push_sibling_chunks(ast: &Ast, first_child: Option<NodeId>, out: &mut Vec<Wor
         let len = stmt.get_length(ast).max(0) as usize;
         if len >= WORK_UNIT_SPLIT_CHARS && depth < 4 && can_split_giant_iife_stmt(ast, stmt) {
             flush(&mut chunk_first, &mut chunk_count, &mut chunk_weight, out);
-            split_giant_iife_stmt(ast, stmt, out, depth);
+            split_giant_iife_stmt(ast, stmt, out, split_fns, depth);
+            cur = stmt.get_next(ast);
+            continue;
+        }
+        if len >= WORK_UNIT_SPLIT_CHARS
+            && depth < 4
+            && let Some((f, extra_lhs)) = unwrap_giant_fn_stmt(ast, stmt)
+        {
+            flush(&mut chunk_first, &mut chunk_count, &mut chunk_weight, out);
+            if let Some(lhs) = extra_lhs {
+                out.push(WorkUnit {
+                    first: lhs,
+                    count: 1,
+                    weight: (lhs.get_length(ast).max(0) as usize).min(u32::MAX as usize) as u32,
+                });
+            }
+            split_fns.push((f, depth));
+            if let Some(pl) = f.get_second_child(ast)
+                && pl.has_children(ast)
+            {
+                out.push(WorkUnit {
+                    first: pl,
+                    count: 1,
+                    weight: (pl.get_length(ast).max(0) as usize).min(u32::MAX as usize) as u32,
+                });
+            }
+            if let Some(body) = f.get_last_child(ast) {
+                push_sibling_chunks(ast, body.get_first_child(ast), out, split_fns, depth + 1);
+            }
             cur = stmt.get_next(ast);
             continue;
         }
@@ -2207,8 +2618,11 @@ impl LocalVar {
             is_benign_unused_param,
             had_named_prop_assign: false,
             marked_gate: 0,
+            marked_cond: 0,
             non_local_gate: 0,
+            non_local_cond: 0,
             req_local_gate: 0,
+            req_local_cond: 0,
             fn_class_gate: 0,
             continuations: SimPending::Empty,
             deferred_props: PendingLocalProps::Empty,
@@ -2228,6 +2642,7 @@ struct LeafSim<'a, 'b, 'c> {
     is_arrow_fn: bool,
     in_body: bool,
     cur_gate: u32,
+    cur_cond: u32,
     use_staged: bool,
     reads_flags: bool,
     flag_checks_overflow: bool,
@@ -2250,7 +2665,27 @@ where
     #[inline]
     fn staged_union_prop(&mut self, gate: u32, prop_id: u32) -> u32 {
         if !self.use_staged {
-            return 0;
+            if self.scratch.staged_recorder.is_some() {
+                return 0;
+            }
+            let Some(req_idx) = self
+                .scratch
+                .required_pinned_props
+                .vec
+                .iter()
+                .rposition(|&id| id == prop_id)
+            else {
+                return SIM_GATE_MASK;
+            };
+            let pg = (req_idx as u32).saturating_add(1);
+            if pg >= SIM_GATE_MASK {
+                return SIM_GATE_MASK;
+            }
+            return if gate == 0 || gate == pg {
+                pg
+            } else {
+                SIM_GATE_MASK
+            };
         }
         let Some(staged) = self.scratch.staged_recorder.as_mut() else {
             return 0;
@@ -2266,7 +2701,16 @@ where
     #[inline]
     fn staged_union_gates(&mut self, g1: u32, g2: u32) -> u32 {
         if !self.use_staged {
-            return 0;
+            if self.scratch.staged_recorder.is_some() {
+                return 0;
+            }
+            return if g1 == 0 {
+                g2
+            } else if g2 == 0 || g1 == g2 {
+                g1
+            } else {
+                SIM_GATE_MASK
+            };
         }
         if g1 == 0 {
             return g2;
@@ -2382,7 +2826,7 @@ where
                 self.ctx.coding_convention,
                 None,
                 node,
-                32,
+                2048,
             )
         {
             let complete = !check_iterator || (self.ctx.iterator_polyfill_bits & bit) == 0;
@@ -2555,7 +2999,10 @@ where
     }
 
     fn record_outer(&mut self, name_node: NodeId, flags: u8) -> bool {
-        if !self.record_outer_raw(name_node, flags) {
+        if self
+            .record_outer_raw(name_node, flags, self.cur_gate, false)
+            .is_none()
+        {
             return false;
         }
         if let Some(bit) = self.global_polyfill_bit(name_node.get_string_ref(self.ctx.ast)) {
@@ -2564,27 +3011,48 @@ where
         true
     }
 
-    fn record_outer_raw(&mut self, name_node: NodeId, flags: u8) -> bool {
+    fn record_outer_raw(
+        &mut self,
+        name_node: NodeId,
+        flags: u8,
+        staged_gate: u32,
+        from_nested: bool,
+    ) -> Option<u16> {
         let name = name_node.get_string_ref(self.ctx.ast);
         if name == &*ARGUMENTS_JS_STR || name == &*EVAL_JS_STR {
-            return false;
+            return None;
         }
         let mark_flag = flags & OUTER_MARK_NOT_REMOVABLE;
+        let flags = if from_nested {
+            if self.cur_cond == 0 {
+                flags
+            } else {
+                flags & !OUTER_META_MASK
+            }
+        } else if self.cur_cond == 0 {
+            if mark_flag != 0 {
+                flags | OUTER_UNCOND_MARK
+            } else {
+                flags
+            }
+        } else {
+            flags & !OUTER_META_MASK
+        };
         if !self.scratch.outer_vars_map.is_empty() {
             if let Some(&idx) = self.scratch.outer_vars_map.get(name) {
                 self.scratch.outer_vars[idx as usize].3 |= flags;
-                self.staged_record_outer(self.cur_gate, idx, mark_flag);
-                return true;
+                self.staged_record_outer(staged_gate, idx, mark_flag);
+                return Some(idx);
             }
             let idx = self.scratch.outer_vars.len();
             if idx >= MAX_LEAF_OUTER_VARS {
-                return false;
+                return None;
             }
             let hash = name.hash_bits_u32();
             self.scratch.outer_vars_map.insert(name, idx as u16);
             self.scratch.outer_vars.push((hash, name, name_node, flags));
-            self.staged_record_outer(self.cur_gate, idx as u16, mark_flag);
-            return true;
+            self.staged_record_outer(staged_gate, idx as u16, mark_flag);
+            return Some(idx as u16);
         }
         let hash = name.hash_bits_u32();
         for (idx, (existing_h, existing, _, existing_flags)) in
@@ -2592,13 +3060,13 @@ where
         {
             if *existing_h == hash && *existing == name {
                 *existing_flags |= flags;
-                self.staged_record_outer(self.cur_gate, idx as u16, mark_flag);
-                return true;
+                self.staged_record_outer(staged_gate, idx as u16, mark_flag);
+                return Some(idx as u16);
             }
         }
         let idx = self.scratch.outer_vars.len();
         if idx >= MAX_LEAF_OUTER_VARS {
-            return false;
+            return None;
         }
         if idx == 16 {
             self.scratch.outer_vars_map.reserve(32);
@@ -2608,8 +3076,8 @@ where
             self.scratch.outer_vars_map.insert(name, idx as u16);
         }
         self.scratch.outer_vars.push((hash, name, name_node, flags));
-        self.staged_record_outer(self.cur_gate, idx as u16, mark_flag);
-        true
+        self.staged_record_outer(staged_gate, idx as u16, mark_flag);
+        Some(idx as u16)
     }
 
     #[inline]
@@ -2617,17 +3085,21 @@ where
         if self.ctx.tracks_removable_properties
             && let Some(id) = self.resolve_non_extern_prop(prop)
         {
+            let is_uncond = self.cur_cond == 0 && (!self.use_staged || self.cur_gate == 0);
             self.scratch
                 .pinned_props
-                .insert(id, self.in_body && self.cur_gate == 0);
+                .insert(id, self.in_body && is_uncond, is_uncond);
             self.staged_record_pinned(self.cur_gate, id);
         }
     }
 
     #[inline]
-    fn pin_prop_id_gated(&mut self, id: u32, gate: u32, is_direct: bool) {
+    fn pin_prop_id_gated(&mut self, id: u32, gate: u32, is_direct: bool, is_uncond: bool) {
         if self.ctx.tracks_removable_properties {
-            self.scratch.pinned_props.insert(id, is_direct && gate == 0);
+            let gate_ok = !self.use_staged || gate == 0;
+            self.scratch
+                .pinned_props
+                .insert(id, is_direct && gate_ok, is_uncond && gate_ok);
             self.staged_record_pinned(gate, id);
         }
     }
@@ -2639,6 +3111,7 @@ where
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     #[inline]
     fn sim_consider_prop(
         &mut self,
@@ -2647,33 +3120,52 @@ where
         cont: Option<NodeId>,
         scope_idx: usize,
         eff_gate: u32,
+        eff_cond: u32,
         is_direct: bool,
+        dead_site: Option<(DeadPropKind, NodeId)>,
     ) {
         if prop_id == u32::MAX {
             if let Some(c) = cont {
                 self.scratch
                     .worklist
-                    .push_back(SimWork::Node(c, scope_idx, eff_gate));
+                    .push_back(SimWork::Node(c, scope_idx, eff_gate | eff_cond));
             }
         } else if is_indep {
             self.require_pinned_prop_id(prop_id);
-            let cont_gate = if eff_gate == 0 && self.scratch.pinned_props.is_direct(prop_id) {
-                0
+            if let Some((kind, node)) = dead_site {
+                if self.use_staged {
+                    if let Some(staged) = self.scratch.staged_recorder.as_mut() {
+                        staged.record_dead_prop(eff_gate, prop_id, kind, node);
+                    }
+                } else if eff_cond == 0 {
+                    self.scratch.leaf_dead_sites.push((prop_id, kind, node));
+                } else {
+                    self.scratch.unsafe_dead_props.insert(prop_id);
+                }
             } else {
-                self.staged_union_prop(eff_gate, prop_id)
-            };
+                self.scratch.unsafe_dead_props.insert(prop_id);
+            }
+            let cont_gate =
+                if self.use_staged && eff_gate == 0 && self.scratch.pinned_props.is_direct(prop_id)
+                {
+                    0
+                } else {
+                    self.staged_union_prop(eff_gate, prop_id)
+                };
             if let Some(c) = cont {
-                self.scratch
-                    .worklist
-                    .push_back(SimWork::Node(c, scope_idx, cont_gate));
+                self.scratch.worklist.push_back(SimWork::Node(
+                    c,
+                    scope_idx,
+                    cont_gate | eff_cond | SIM_GATE_PROP_GATED_BIT,
+                ));
             }
         } else {
             if let Some(c) = cont {
                 self.scratch
                     .worklist
-                    .push_back(SimWork::Node(c, scope_idx, eff_gate));
+                    .push_back(SimWork::Node(c, scope_idx, eff_gate | eff_cond));
             }
-            self.pin_prop_id_gated(prop_id, eff_gate, is_direct);
+            self.pin_prop_id_gated(prop_id, eff_gate, is_direct, eff_cond == 0);
         }
     }
 
@@ -2683,6 +3175,7 @@ where
         if !lv.has_non_local {
             lv.has_non_local = true;
             lv.non_local_gate = self.cur_gate;
+            lv.non_local_cond = self.cur_cond;
         }
     }
 
@@ -2692,6 +3185,7 @@ where
         if !lv.requires_local_literal {
             lv.requires_local_literal = true;
             lv.req_local_gate = self.cur_gate;
+            lv.req_local_cond = self.cur_cond;
         }
     }
 
@@ -2710,12 +3204,13 @@ where
         if lv.is_removable && lv.has_non_local && lv.requires_local_literal {
             let nl = lv.non_local_gate;
             let rl = lv.req_local_gate;
+            let mark_cond = lv.non_local_cond | lv.req_local_cond;
             let mark_gate = self.staged_union_gates(nl, rl);
-            self.mark_local_not_removable(idx, mark_gate);
+            self.mark_local_not_removable(idx, mark_gate, mark_cond);
         }
     }
 
-    fn mark_local_not_removable(&mut self, idx: usize, mark_gate: u32) {
+    fn mark_local_not_removable(&mut self, idx: usize, mark_gate: u32, mark_cond: u32) {
         let (conts, props, has_fn_lit, fn_class_gate) = {
             let lv = &mut self.scratch.locals[idx];
             if !lv.is_removable {
@@ -2723,6 +3218,7 @@ where
             }
             lv.is_removable = false;
             lv.marked_gate = mark_gate;
+            lv.marked_cond = mark_cond;
             (
                 std::mem::take(&mut lv.continuations),
                 std::mem::take(&mut lv.deferred_props),
@@ -2732,20 +3228,25 @@ where
         };
         let push_work = |sim: &mut Self, w: SimWork| match w {
             SimWork::Node(node, sc, cg) => {
-                let g = sim.staged_union_gates(mark_gate, cg);
-                sim.scratch.worklist.push_back(SimWork::Node(node, sc, g));
+                let g = sim.staged_union_gates(mark_gate, cg & SIM_GATE_MASK);
+                let c = mark_cond | (cg & SIM_GATE_COND_MASK);
+                sim.scratch
+                    .worklist
+                    .push_back(SimWork::Node(node, sc, g | c));
             }
             SimWork::FunctionDecl(node, sc, cg) => {
-                let g = sim.staged_union_gates(mark_gate, cg);
+                let g = sim.staged_union_gates(mark_gate, cg & SIM_GATE_MASK);
+                let c = mark_cond | (cg & SIM_GATE_COND_MASK);
                 sim.scratch
                     .worklist
-                    .push_back(SimWork::FunctionDecl(node, sc, g));
+                    .push_back(SimWork::FunctionDecl(node, sc, g | c));
             }
             SimWork::NestedFn(node, sc, cg) => {
-                let g = sim.staged_union_gates(mark_gate, cg);
+                let g = sim.staged_union_gates(mark_gate, cg & SIM_GATE_MASK);
+                let c = mark_cond | (cg & SIM_GATE_COND_MASK);
                 sim.scratch
                     .worklist
-                    .push_back(SimWork::NestedFn(node, sc, g));
+                    .push_back(SimWork::NestedFn(node, sc, g | c));
             }
         };
         match conts {
@@ -2759,6 +3260,7 @@ where
         }
         let apply_prop = |sim: &mut Self, rem: DeferredLocalProp| {
             let eff_gate = sim.staged_union_gates(mark_gate, rem.created_gate);
+            let eff_cond = mark_cond | rem.created_cond;
             let is_static =
                 rem.is_named_prop_on_var && has_fn_lit && sim.ctx.remove_unused_this_properties;
             if is_static && sim.use_staged && fn_class_gate != 0 && fn_class_gate != eff_gate {
@@ -2770,7 +3272,9 @@ where
                 rem.cont_node,
                 rem.scope_idx,
                 eff_gate,
+                eff_cond,
                 sim.in_body,
+                Some((DeadPropKind::Assign, rem.dead_node)),
             );
         };
         match props {
@@ -2794,9 +3298,27 @@ where
             | Token::FALSE
             | Token::NULL
             | Token::THIS
-            | Token::BIGINT => return Some(false),
+            | Token::BIGINT
+            | Token::REGEXP => return Some(false),
             Token::NAME => return Some(node.has_children(ast)),
             Token::FUNCTION => return Some(NodeUtil::is_function_declaration(ast, node)),
+            Token::ARRAYLIT | Token::OBJECTLIT if !node.has_children(ast) => return Some(false),
+            Token::NOT | Token::NEG | Token::POS | Token::BITNOT | Token::VOID | Token::TYPEOF => {
+                if let Some(c) = node.get_first_child(ast)
+                    && matches!(
+                        c.get_token(ast),
+                        Token::NUMBER
+                            | Token::STRINGLIT
+                            | Token::TRUE
+                            | Token::FALSE
+                            | Token::NULL
+                            | Token::THIS
+                            | Token::BIGINT
+                    )
+                {
+                    return Some(false);
+                }
+            }
             _ => {}
         }
         let reads_call = expr_reads_call_flags(ast, node);
@@ -2838,16 +3360,33 @@ where
 
     fn sim_nested_function(&mut self, n: NodeId, scope_idx: usize) -> Option<()> {
         let ast = self.ctx.ast;
-        if !self.scratch.fallback_fns.is_empty() && self.scratch.fallback_fns.contains(&n) {
+        if !self.scratch.fallback_fns.is_empty()
+            && let Some(fb_idx) = self.scratch.fallback_fns.iter().position(|&f| f == n)
+        {
             if scope_idx != 0 || !self.use_staged {
                 return None;
             }
-            let staged = self.scratch.staged_recorder.as_mut()?;
-            staged.record_fallback_fn(self.cur_gate, n);
-            self.scratch.fallback_fns_visited += 1;
+            self.scratch
+                .fallback_events_pending
+                .push((self.cur_gate, fb_idx));
             return Some(());
         }
         let nested = self.lookup_nested_summary(n)?;
+        // Apply unconditional `OUTER_REQUIRES_LOCAL_LITERAL` marks on local variables first: if a
+        // local already holds a non-local value (`var cRef3D = ns.cRef3D`), an unconditional
+        // `x instanceof cRef3D` / `cRef3D.prop = ...` in `nested` immediately triggers it
+        // non-removable before checking whether `nested` must defer.
+        if nested.has_req_non_removable_outer {
+            for &(name_node, outer_flags) in &nested.outer_vars {
+                if (outer_flags & OUTER_REQUIRES_LOCAL_LITERAL) != 0
+                    && let Some(idx) = self.resolve_local(scope_idx, name_node.get_string_ref(ast))
+                {
+                    self.scratch.locals[idx].has_removables = true;
+                    self.set_local_requires_literal(idx);
+                    self.maybe_trigger_local_not_removable(idx);
+                }
+            }
+        }
         // Pre-check `OUTER_REQUIRES_NON_REMOVABLE` locals before mutating any state: if a
         // referenced local is still removable, defer this nested function onto that local's
         // continuations so it replays as soon as the local is marked non-removable.
@@ -2866,31 +3405,54 @@ where
                         self.scratch.locals[idx].has_removables = true;
                         self.scratch.locals[idx]
                             .continuations
-                            .push(SimWork::NestedFn(n, scope_idx, self.cur_gate));
+                            .push(SimWork::NestedFn(
+                                n,
+                                scope_idx,
+                                self.cur_gate | self.cur_cond,
+                            ));
                         return Some(());
                     }
                 }
             }
         }
         let prev_gate = self.cur_gate;
-        let mut hit_gate = prev_gate;
-        if self.use_staged {
-            if !nested.required_pinned_props.is_empty() {
-                hit_gate = self.staged_union_prop_slice(hit_gate, &nested.required_pinned_props);
-            }
-            if nested.has_req_non_removable_outer && self.use_staged {
-                for &(name_node, outer_flags) in &nested.outer_vars {
-                    if (outer_flags & OUTER_REQUIRES_NON_REMOVABLE) != 0
-                        && let Some(idx) =
-                            self.resolve_local(scope_idx, name_node.get_string_ref(ast))
+        let prev_cond = self.cur_cond;
+        let mut entry_gate = prev_gate;
+        let mut entry_cond = prev_cond;
+        if nested.has_req_non_removable_outer {
+            for &(name_node, outer_flags) in &nested.outer_vars {
+                if (outer_flags & OUTER_REQUIRES_NON_REMOVABLE) != 0 {
+                    if let Some(idx) = self.resolve_local(scope_idx, name_node.get_string_ref(ast))
                     {
                         let mg = self.scratch.locals[idx].marked_gate;
-                        hit_gate = self.staged_union_gates(hit_gate, mg);
+                        entry_cond |= self.scratch.locals[idx].marked_cond;
+                        if self.use_staged {
+                            entry_gate = self.staged_union_gates(entry_gate, mg);
+                        }
+                    } else {
+                        entry_cond |= SIM_GATE_OUTER_REQ_BIT;
                     }
                 }
             }
         }
+        let mut hit_gate = entry_gate;
+        let mut hit_cond = entry_cond;
+        if !nested.required_pinned_props.is_empty() {
+            hit_cond |= SIM_GATE_PROP_GATED_BIT;
+            if self.use_staged {
+                hit_gate = self.staged_union_prop_slice(hit_gate, &nested.required_pinned_props);
+            } else if self.scratch.staged_recorder.is_none() {
+                if nested.required_pinned_props.len() == 1 {
+                    let pid = nested.required_pinned_props[0];
+                    self.require_pinned_prop_id(pid);
+                    hit_gate = self.staged_union_prop(hit_gate, pid);
+                } else {
+                    hit_gate = SIM_GATE_MASK;
+                }
+            }
+        }
         self.cur_gate = hit_gate;
+        self.cur_cond = prev_cond;
         if nested.reads_flags {
             if nested.flag_checks_overflow {
                 self.reads_flags = true;
@@ -2911,13 +3473,24 @@ where
             let complete = (nested.polyfill_ref_bits & bit) != 0;
             if !self.record_polyfill_ref(ref_node, bit, complete) {
                 self.cur_gate = prev_gate;
+                self.cur_cond = prev_cond;
                 return None;
             }
             self.staged_record_polyfill_ref(hit_gate, ref_node, bit);
         }
+        let track_staged_dp_reqs = self.use_staged
+            && !nested.required_pinned_props.is_empty()
+            && nested.leaf_dead_props.is_some();
         let prev_in_body = std::mem::replace(&mut self.in_body, false);
         for &(name_node, outer_flags) in &nested.outer_vars {
             let name = name_node.get_string_ref(ast);
+            let is_uncond = (outer_flags & OUTER_UNCOND_MARK) != 0;
+            let ov_gate = if is_uncond && nested.required_used_polyfills == 0 {
+                entry_gate
+            } else {
+                hit_gate
+            };
+            let ov_cond = if is_uncond { prev_cond } else { hit_cond };
             if let Some(idx) = self.resolve_local(scope_idx, name) {
                 if (outer_flags & OUTER_REQUIRES_NO_FN_CLASS) != 0
                     && self.ctx.remove_unused_this_properties
@@ -2925,22 +3498,81 @@ where
                     self.scratch.locals[idx].had_named_prop_assign = true;
                 }
                 if outer_flags & OUTER_MARK_NOT_REMOVABLE != 0 {
-                    self.mark_local_not_removable(idx, hit_gate);
+                    self.mark_local_not_removable(idx, ov_gate, ov_cond);
                 }
-            } else if !self.record_outer_raw(name_node, outer_flags) {
+            } else if let Some(out_idx) =
+                self.record_outer_raw(name_node, outer_flags, ov_gate, true)
+            {
+                if track_staged_dp_reqs
+                    && (outer_flags & OUTER_MARK_NOT_REMOVABLE) != 0
+                    && (!is_uncond || nested.required_used_polyfills != 0)
+                    && !self.scratch.dead_prop_req_outers.contains(&out_idx)
+                {
+                    self.scratch.dead_prop_req_outers.push(out_idx);
+                }
+            } else {
                 self.in_body = prev_in_body;
                 self.cur_gate = prev_gate;
+                self.cur_cond = prev_cond;
                 return None;
             }
         }
         self.in_body = prev_in_body;
-        for &prop_id in &nested.pinned_props {
-            self.pin_prop_id_gated(prop_id, hit_gate, false);
+        let uncond_pin_end = (nested.direct_pinned_len as usize).min(nested.pinned_props.len());
+        let uncond_pin_gate = if nested.required_used_polyfills == 0 {
+            entry_gate
+        } else {
+            hit_gate
+        };
+        let uncond_pin_ok = prev_cond == 0 && nested.required_used_polyfills == 0;
+        for &prop_id in &nested.pinned_props[..uncond_pin_end] {
+            self.pin_prop_id_gated(prop_id, uncond_pin_gate, false, uncond_pin_ok);
         }
-        for &prop_id in &nested.required_pinned_props {
-            self.require_pinned_prop_id(prop_id);
+        for &prop_id in &nested.pinned_props[uncond_pin_end..] {
+            self.pin_prop_id_gated(prop_id, hit_gate, false, false);
+        }
+        if !nested.required_pinned_props.is_empty() {
+            for &prop_id in &nested.required_pinned_props {
+                self.require_pinned_prop_id(prop_id);
+            }
+            if let Some(ldp) = nested.leaf_dead_props.as_deref() {
+                for &up in &ldp.unsafe_props {
+                    self.scratch.unsafe_dead_props.insert(up);
+                }
+                if self.use_staged {
+                    let req_pin_slice = if nested.required_used_polyfills == 0 {
+                        &nested.pinned_props[uncond_pin_end..]
+                    } else {
+                        &nested.pinned_props[..]
+                    };
+                    for &pid in req_pin_slice {
+                        self.scratch.dead_prop_req_pinned.insert(pid);
+                    }
+                    self.scratch.dead_prop_req_polyfills |=
+                        nested.required_used_polyfills | nested.polyfill_replay_bits;
+                    for &(_, bit) in &nested.polyfill_ref_nodes {
+                        self.scratch.dead_prop_req_polyfills |= bit;
+                    }
+                    if let Some(staged) = self.scratch.staged_recorder.as_mut() {
+                        for &(pid, kind, node) in &ldp.sites {
+                            staged.record_dead_prop(entry_gate, pid, kind, node);
+                        }
+                    }
+                } else if entry_cond == 0 {
+                    self.scratch.leaf_dead_sites.extend_from_slice(&ldp.sites);
+                } else {
+                    for &(pid, _, _) in &ldp.sites {
+                        self.scratch.unsafe_dead_props.insert(pid);
+                    }
+                }
+            } else {
+                for &prop_id in &nested.required_pinned_props {
+                    self.scratch.unsafe_dead_props.insert(prop_id);
+                }
+            }
         }
         self.cur_gate = prev_gate;
+        self.cur_cond = prev_cond;
         Some(())
     }
 
@@ -2965,23 +3597,21 @@ where
     fn sim_node_with_token(&mut self, n: NodeId, scope_idx: usize, token: Token) -> Option<()> {
         let ast = self.ctx.ast;
         match token {
-            Token::CLASS
-            | Token::CLASS_MEMBERS
-            | Token::WITH
-            | Token::MODULE_BODY
-            | Token::EXPORT
-            | Token::OBJECT_PATTERN
-            | Token::ARRAY_PATTERN
-            | Token::ITER_REST
-            | Token::OBJECT_REST
+            Token::WITH | Token::MODULE_BODY | Token::EXPORT => None,
+            Token::DESTRUCTURING_LHS
             | Token::DEFAULT_VALUE
-            | Token::GETTER_DEF
+            | Token::ITER_REST
+            | Token::OBJECT_REST => self.sim_children(n, scope_idx),
+            Token::OBJECT_PATTERN => self.sim_object_pattern(n, scope_idx),
+            Token::ARRAY_PATTERN => self.sim_array_pattern(n, scope_idx),
+            Token::CLASS => self.sim_class(n, scope_idx),
+            Token::CLASS_MEMBERS => self.sim_class_members(n, scope_idx),
+            Token::GETTER_DEF
             | Token::SETTER_DEF
             | Token::COMPUTED_PROP
             | Token::MEMBER_FUNCTION_DEF
             | Token::COMPUTED_FIELD_DEF
-            | Token::MEMBER_FIELD_DEF
-            | Token::DESTRUCTURING_LHS => None,
+            | Token::MEMBER_FIELD_DEF => self.sim_children(n, scope_idx),
             Token::FUNCTION => {
                 if NodeUtil::is_function_declaration(ast, n) {
                     let fn_name_node = n.get_first_child(ast).unwrap();
@@ -2995,14 +3625,20 @@ where
                     let lv = &mut self.scratch.locals[idx];
                     lv.has_removables = true;
                     if lv.is_removable {
-                        lv.continuations
-                            .push(SimWork::FunctionDecl(n, scope_idx, self.cur_gate));
+                        lv.continuations.push(SimWork::FunctionDecl(
+                            n,
+                            scope_idx,
+                            self.cur_gate | self.cur_cond,
+                        ));
                     } else {
                         let mg = lv.marked_gate;
+                        let mc = lv.marked_cond;
                         let eff_gate = self.staged_union_gates(self.cur_gate, mg);
-                        self.scratch
-                            .worklist
-                            .push_back(SimWork::FunctionDecl(n, scope_idx, eff_gate));
+                        self.scratch.worklist.push_back(SimWork::FunctionDecl(
+                            n,
+                            scope_idx,
+                            eff_gate | (self.cur_cond | mc),
+                        ));
                     }
                     Some(())
                 } else {
@@ -3022,7 +3658,10 @@ where
                         self.scratch.locals[idx].has_removables = true;
                         self.set_local_requires_literal(idx);
                         self.maybe_trigger_local_not_removable(idx);
-                    } else if !self.record_outer(rhs, OUTER_REQUIRES_NON_REMOVABLE) {
+                    } else if !self.record_outer(
+                        rhs,
+                        OUTER_REQUIRES_NON_REMOVABLE | OUTER_REQUIRES_LOCAL_LITERAL,
+                    ) {
                         return None;
                     }
                     Some(())
@@ -3036,7 +3675,7 @@ where
                 let block = exc.get_next(ast).unwrap();
                 if exc.is_name(ast) {
                     let idx = self.resolve_local(catch_scope, exc.get_string_ref(ast))?;
-                    self.mark_local_not_removable(idx, self.cur_gate);
+                    self.mark_local_not_removable(idx, self.cur_gate, self.cur_cond);
                 }
                 self.sim_node(block, catch_scope)
             }
@@ -3184,17 +3823,20 @@ where
                         return None;
                     }
                     if let Some(idx) = self.resolve_local(for_scope, name) {
-                        self.mark_local_not_removable(idx, self.cur_gate);
+                        self.mark_local_not_removable(idx, self.cur_gate, self.cur_cond);
                     } else if !self.record_outer(target, OUTER_MARK_NOT_REMOVABLE) {
                         return None;
                     }
                 } else if NodeUtil::is_name_declaration(ast, Some(target)) {
                     let decl = target.get_only_child(ast);
-                    if !decl.is_name(ast) || decl.has_children(ast) {
+                    if decl.is_destructuring_lhs(ast) {
+                        self.sim_node(decl, for_scope)?;
+                    } else if !decl.is_name(ast) || decl.has_children(ast) {
                         return None;
+                    } else {
+                        let idx = self.resolve_local(for_scope, decl.get_string_ref(ast))?;
+                        self.mark_local_not_removable(idx, self.cur_gate, self.cur_cond);
                     }
-                    let idx = self.resolve_local(for_scope, decl.get_string_ref(ast))?;
-                    self.mark_local_not_removable(idx, self.cur_gate);
                 } else {
                     self.sim_node(target, for_scope)?;
                 }
@@ -3220,11 +3862,11 @@ where
                         }
                         if self.ctx.remove_local_vars {
                             for idx in self.scratch.param_start..self.scratch.param_end {
-                                self.mark_local_not_removable(idx, self.cur_gate);
+                                self.mark_local_not_removable(idx, self.cur_gate, self.cur_cond);
                             }
                         }
                     } else if let Some(idx) = self.resolve_local(scope_idx, name) {
-                        self.mark_local_not_removable(idx, self.cur_gate);
+                        self.mark_local_not_removable(idx, self.cur_gate, self.cur_cond);
                     } else if !self.record_outer(n, OUTER_MARK_NOT_REMOVABLE) {
                         return None;
                     }
@@ -3263,6 +3905,237 @@ where
         }
     }
 
+    fn sim_object_pattern(&mut self, pattern: NodeId, scope_idx: usize) -> Option<()> {
+        let ast = self.ctx.ast;
+        let mut elem = pattern.get_first_child(ast);
+        while let Some(e) = elem {
+            match e.get_token(ast) {
+                Token::COMPUTED_PROP => {
+                    let target = e.get_second_child(ast).unwrap();
+                    self.sim_indirect_assign(e, target, scope_idx)?;
+                }
+                Token::STRING_KEY => {
+                    let s = e.get_string_ref(ast);
+                    self.note_prop_access(s);
+                    if !e.is_quoted_string_key(ast) {
+                        self.pin_prop(s);
+                    }
+                    self.sim_indirect_assign(e, e.get_only_child(ast), scope_idx)?;
+                }
+                Token::ITER_REST | Token::OBJECT_REST => {
+                    self.sim_indirect_assign(e, e.get_only_child(ast), scope_idx)?;
+                }
+                _ => return None,
+            }
+            elem = e.get_next(ast);
+        }
+        Some(())
+    }
+
+    fn sim_array_pattern(&mut self, pattern: NodeId, scope_idx: usize) -> Option<()> {
+        let ast = self.ctx.ast;
+        let mut elem = pattern.get_first_child(ast);
+        while let Some(e) = elem {
+            match e.get_token(ast) {
+                Token::EMPTY => {}
+                Token::ARRAY_PATTERN
+                | Token::DEFAULT_VALUE
+                | Token::GETELEM
+                | Token::GETPROP
+                | Token::NAME
+                | Token::OBJECT_PATTERN => {
+                    self.sim_indirect_assign(e, e, scope_idx)?;
+                }
+                Token::ITER_REST | Token::OBJECT_REST => {
+                    self.sim_indirect_assign(e, e.get_only_child(ast), scope_idx)?;
+                }
+                _ => return None,
+            }
+            elem = e.get_next(ast);
+        }
+        Some(())
+    }
+
+    fn sim_indirect_assign(
+        &mut self,
+        root: NodeId,
+        mut target: NodeId,
+        scope_idx: usize,
+    ) -> Option<()> {
+        let ast = self.ctx.ast;
+        if target.is_default_value(ast) {
+            target = target.get_first_child(ast).unwrap();
+        }
+        if target.is_get_prop(ast) {
+            let prop = target.get_string_ref(ast);
+            self.note_prop_access(prop);
+            if is_name_dot_prototype(ast, target) {
+                self.note_prop_access(&PROTOTYPE_JS_STR);
+            }
+            self.consider_accessor(target, PropertyAccessKind::SETTER_ONLY);
+        }
+        if self.may_have_side_effects(root)? {
+            self.sim_node(root, scope_idx)
+        } else if target.is_name(ast) {
+            // Only local targets are supported (outer `IndirectAssign` aborts leaf recording).
+            let idx = self.resolve_local(scope_idx, target.get_string_ref(ast))?;
+            self.set_local_non_local(idx);
+            self.scratch.locals[idx].has_removables = true;
+            self.maybe_trigger_local_not_removable(idx);
+            if self.scratch.locals[idx].is_removable {
+                self.scratch.locals[idx].continuations.push(SimWork::Node(
+                    root,
+                    scope_idx,
+                    self.cur_gate | self.cur_cond,
+                ));
+            } else {
+                let mg = self.scratch.locals[idx].marked_gate;
+                let mc = self.scratch.locals[idx].marked_cond;
+                let eff_gate = self.staged_union_gates(self.cur_gate, mg);
+                self.scratch.worklist.push_back(SimWork::Node(
+                    root,
+                    scope_idx,
+                    eff_gate | (self.cur_cond | mc),
+                ));
+            }
+            Some(())
+        } else if is_name_dot_prototype(ast, target)
+            || (target.is_get_prop(ast) && target.get_first_child(ast).unwrap().is_this(ast))
+        {
+            None
+        } else {
+            self.sim_node(root, scope_idx)
+        }
+    }
+
+    fn sim_class(&mut self, class_node: NodeId, scope_idx: usize) -> Option<()> {
+        let ast = self.ctx.ast;
+        let class_name_node = class_node.get_first_child(ast).unwrap();
+        let base_class_expr = class_name_node.get_next(ast).unwrap();
+        let class_body_node = base_class_expr.get_next(ast).unwrap();
+        let class_scope = *self.scratch.block_scopes.get(&class_node)?;
+        if NodeUtil::is_class_declaration(ast, class_node) {
+            if class_node.get_parent(ast).is_some_and(|p| p.is_export(ast)) {
+                return None;
+            }
+            let idx = self.resolve_local(scope_idx, class_name_node.get_string_ref(ast))?;
+            if self.may_have_side_effects(base_class_expr)?
+                || self.may_have_side_effects(class_body_node)?
+            {
+                self.mark_local_not_removable(idx, self.cur_gate, self.cur_cond);
+                self.sim_node(base_class_expr, scope_idx)?;
+                self.sim_class_members(class_body_node, class_scope)
+            } else {
+                if self.scratch.locals[idx].had_named_prop_assign
+                    && self.ctx.remove_unused_this_properties
+                {
+                    return None;
+                }
+                self.set_local_fn_literal(idx);
+                let lv = &mut self.scratch.locals[idx];
+                lv.has_removables = true;
+                if lv.is_removable {
+                    let cg = self.cur_gate | self.cur_cond;
+                    lv.continuations
+                        .push(SimWork::Node(base_class_expr, class_scope, cg));
+                    lv.continuations
+                        .push(SimWork::Node(class_body_node, class_scope, cg));
+                } else {
+                    let mg = lv.marked_gate;
+                    let mc = lv.marked_cond;
+                    let eff_gate = self.staged_union_gates(self.cur_gate, mg);
+                    let eff_cg = eff_gate | (self.cur_cond | mc);
+                    self.scratch.worklist.push_back(SimWork::Node(
+                        base_class_expr,
+                        class_scope,
+                        eff_cg,
+                    ));
+                    self.scratch.worklist.push_back(SimWork::Node(
+                        class_body_node,
+                        class_scope,
+                        eff_cg,
+                    ));
+                }
+                Some(())
+            }
+        } else {
+            if class_name_node.is_name(ast) {
+                let idx = self.resolve_local(class_scope, class_name_node.get_string_ref(ast))?;
+                self.set_local_non_local(idx);
+                self.scratch.locals[idx].has_removables = true;
+                self.maybe_trigger_local_not_removable(idx);
+            }
+            self.sim_node(base_class_expr, scope_idx)?;
+            self.sim_class_members(class_body_node, class_scope)
+        }
+    }
+
+    fn sim_class_members(&mut self, node: NodeId, scope_idx: usize) -> Option<()> {
+        let ast = self.ctx.ast;
+        if !self.ctx.remove_unused_prototype_properties {
+            return self.sim_children(node, scope_idx);
+        }
+        let mut member = node.get_first_child(ast);
+        while let Some(m) = member {
+            match m.get_token(ast) {
+                Token::GETTER_DEF | Token::SETTER_DEF | Token::MEMBER_FUNCTION_DEF => {
+                    let prop = m.get_string_ref(ast);
+                    self.note_prop_access(prop);
+                    let prop_id = self.resolve_prop_for_indep(prop);
+                    let is_indep = if m.is_static_member(ast) {
+                        self.ctx.remove_unused_this_properties
+                    } else {
+                        self.ctx.remove_unused_prototype_properties
+                    };
+                    self.sim_consider_prop(
+                        prop_id,
+                        is_indep,
+                        Some(m),
+                        scope_idx,
+                        self.cur_gate,
+                        self.cur_cond,
+                        self.in_body,
+                        Some((DeadPropKind::ClassOrProtoProp, m)),
+                    );
+                }
+                Token::MEMBER_FIELD_DEF => {
+                    let has_child = m.has_children(ast);
+                    let no_se = !has_child
+                        || !self.may_have_side_effects(m.get_first_child(ast).unwrap())?;
+                    if no_se {
+                        let prop = m.get_string_ref(ast);
+                        self.note_prop_access(prop);
+                        let prop_id = self.resolve_prop_for_indep(prop);
+                        let is_indep = if m.is_static_member(ast) {
+                            self.ctx.remove_unused_this_properties
+                        } else {
+                            self.ctx.remove_unused_prototype_properties
+                        };
+                        self.sim_consider_prop(
+                            prop_id,
+                            is_indep,
+                            has_child.then_some(m),
+                            scope_idx,
+                            self.cur_gate,
+                            self.cur_cond,
+                            self.in_body,
+                            Some((DeadPropKind::ClassOrProtoProp, m)),
+                        );
+                    }
+                    if has_child {
+                        self.sim_children(m, scope_idx)?;
+                    }
+                }
+                Token::COMPUTED_PROP | Token::COMPUTED_FIELD_DEF => {
+                    self.sim_children(m, scope_idx)?;
+                }
+                _ => return None,
+            }
+            member = m.get_next(ast);
+        }
+        Some(())
+    }
+
     fn sim_object_define_properties_call(
         &mut self,
         call_node: NodeId,
@@ -3293,26 +4166,25 @@ where
             let is_rem = self.scratch.locals[idx].is_removable;
             if is_rem {
                 let lv = &mut self.scratch.locals[idx];
-                lv.continuations
-                    .push(SimWork::Node(callee, scope_idx, self.cur_gate));
+                let cg = self.cur_gate | self.cur_cond;
+                lv.continuations.push(SimWork::Node(callee, scope_idx, cg));
                 if !defs_eager {
-                    lv.continuations.push(SimWork::Node(
-                        property_definitions,
-                        scope_idx,
-                        self.cur_gate,
-                    ));
+                    lv.continuations
+                        .push(SimWork::Node(property_definitions, scope_idx, cg));
                 }
             } else {
                 let mg = self.scratch.locals[idx].marked_gate;
+                let mc = self.scratch.locals[idx].marked_cond;
                 let eff_gate = self.staged_union_gates(self.cur_gate, mg);
+                let eff_cg = eff_gate | (self.cur_cond | mc);
                 self.scratch
                     .worklist
-                    .push_back(SimWork::Node(callee, scope_idx, eff_gate));
+                    .push_back(SimWork::Node(callee, scope_idx, eff_cg));
                 if !defs_eager {
                     self.scratch.worklist.push_back(SimWork::Node(
                         property_definitions,
                         scope_idx,
-                        eff_gate,
+                        eff_cg,
                     ));
                 }
             }
@@ -3351,7 +4223,9 @@ where
                         Some(def),
                         scope_idx,
                         self.cur_gate,
+                        self.cur_cond,
                         self.in_body,
+                        Some((DeadPropKind::ObjDefProp, p)),
                     );
                 }
             } else {
@@ -3386,7 +4260,9 @@ where
                         Some(val),
                         scope_idx,
                         self.cur_gate,
+                        self.cur_cond,
                         self.in_body,
+                        Some((DeadPropKind::ClassOrProtoProp, p)),
                     );
                 }
             } else {
@@ -3402,7 +4278,9 @@ where
         let mut child = decl.get_first_child(ast);
         while let Some(c) = child {
             if !c.is_name(ast) {
-                return None;
+                self.sim_node(c, scope_idx)?;
+                child = c.get_next(ast);
+                continue;
             }
             let idx = self.resolve_local(scope_idx, c.get_string_ref(ast))?;
             match c.get_first_child(ast) {
@@ -3411,7 +4289,7 @@ where
                 }
                 Some(val) => {
                     if self.may_have_side_effects(val)? {
-                        self.mark_local_not_removable(idx, self.cur_gate);
+                        self.mark_local_not_removable(idx, self.cur_gate, self.cur_cond);
                         self.sim_node(val, scope_idx)?;
                     } else {
                         let unwrapped = maybe_unwrap_qname_or_default_value_node(ast, c, val);
@@ -3423,7 +4301,7 @@ where
                             );
                         }
                         self.scratch.locals[idx].has_removables = true;
-                        if is_local && unwrapped.is_function(ast) {
+                        if is_local && (unwrapped.is_function(ast) || unwrapped.is_class(ast)) {
                             if self.scratch.locals[idx].had_named_prop_assign
                                 && self.ctx.remove_unused_this_properties
                             {
@@ -3438,14 +4316,17 @@ where
                             self.scratch.locals[idx].continuations.push(SimWork::Node(
                                 val,
                                 scope_idx,
-                                self.cur_gate,
+                                self.cur_gate | self.cur_cond,
                             ));
                         } else {
                             let mg = self.scratch.locals[idx].marked_gate;
+                            let mc = self.scratch.locals[idx].marked_cond;
                             let eff_gate = self.staged_union_gates(self.cur_gate, mg);
-                            self.scratch
-                                .worklist
-                                .push_back(SimWork::Node(val, scope_idx, eff_gate));
+                            self.scratch.worklist.push_back(SimWork::Node(
+                                val,
+                                scope_idx,
+                                eff_gate | (self.cur_cond | mc),
+                            ));
                         }
                     }
                 }
@@ -3459,7 +4340,7 @@ where
         let ast = self.ctx.ast;
         let name_node = stmt.get_only_child(ast);
         if !name_node.is_name(ast) {
-            return None;
+            return self.sim_node(name_node, scope_idx);
         }
         let idx = self.resolve_local(scope_idx, name_node.get_string_ref(ast))?;
         let init = name_node.get_first_child(ast);
@@ -3476,7 +4357,7 @@ where
                 self.record_flag_check(unwrapped, FLAG_CHECK_LOCAL_VALUE | u8::from(is_local));
             }
             if is_local {
-                if unwrapped.is_function(ast) {
+                if unwrapped.is_function(ast) || unwrapped.is_class(ast) {
                     if self.scratch.locals[idx].had_named_prop_assign
                         && self.ctx.remove_unused_this_properties
                     {
@@ -3495,14 +4376,17 @@ where
                 self.scratch.locals[idx].continuations.push(SimWork::Node(
                     val,
                     scope_idx,
-                    self.cur_gate,
+                    self.cur_gate | self.cur_cond,
                 ));
             } else {
                 let mg = self.scratch.locals[idx].marked_gate;
+                let mc = self.scratch.locals[idx].marked_cond;
                 let eff_gate = self.staged_union_gates(self.cur_gate, mg);
-                self.scratch
-                    .worklist
-                    .push_back(SimWork::Node(val, scope_idx, eff_gate));
+                self.scratch.worklist.push_back(SimWork::Node(
+                    val,
+                    scope_idx,
+                    eff_gate | (self.cur_cond | mc),
+                ));
             }
         }
         Some(())
@@ -3527,7 +4411,10 @@ where
                     if expr_reads_new_flags(ast, unwrapped) {
                         self.record_flag_check(unwrapped, FLAG_CHECK_LOCAL_VALUE | u8::from(local));
                     }
-                    (local, local && unwrapped.is_function(ast))
+                    (
+                        local,
+                        local && (unwrapped.is_function(ast) || unwrapped.is_class(ast)),
+                    )
                 };
                 self.scratch.locals[idx].has_removables = true;
                 if is_fn_lit {
@@ -3546,14 +4433,17 @@ where
                         self.scratch.locals[idx].continuations.push(SimWork::Node(
                             rhs,
                             scope_idx,
-                            self.cur_gate,
+                            self.cur_gate | self.cur_cond,
                         ));
                     } else {
                         let mg = self.scratch.locals[idx].marked_gate;
+                        let mc = self.scratch.locals[idx].marked_cond;
                         let eff_gate = self.staged_union_gates(self.cur_gate, mg);
-                        self.scratch
-                            .worklist
-                            .push_back(SimWork::Node(rhs, scope_idx, eff_gate));
+                        self.scratch.worklist.push_back(SimWork::Node(
+                            rhs,
+                            scope_idx,
+                            eff_gate | (self.cur_cond | mc),
+                        ));
                     }
                 }
                 Some(())
@@ -3577,9 +4467,11 @@ where
                 if eager {
                     self.sim_node(rhs, scope_idx)?;
                 } else {
-                    self.scratch
-                        .worklist
-                        .push_back(SimWork::Node(rhs, scope_idx, self.cur_gate));
+                    self.scratch.worklist.push_back(SimWork::Node(
+                        rhs,
+                        scope_idx,
+                        self.cur_gate | self.cur_cond | SIM_GATE_OUTER_REQ_BIT,
+                    ));
                 }
                 Some(())
             }
@@ -3635,12 +4527,15 @@ where
                                     prop_id: proto_id,
                                     is_indep: false,
                                     cont_node: cont,
+                                    dead_node: assign,
                                     scope_idx,
                                     created_gate: self.cur_gate,
+                                    created_cond: self.cur_cond,
                                     is_named_prop_on_var: false,
                                 });
                         } else {
                             let mg = self.scratch.locals[idx].marked_gate;
+                            let mc = self.scratch.locals[idx].marked_cond;
                             let eff_gate = self.staged_union_gates(self.cur_gate, mg);
                             self.sim_consider_prop(
                                 proto_id,
@@ -3648,12 +4543,17 @@ where
                                 cont,
                                 scope_idx,
                                 eff_gate,
+                                self.cur_cond | mc,
                                 self.in_body,
+                                None,
                             );
                         }
                         return Some(());
                     } else {
-                        if !self.record_outer(obj, OUTER_REQUIRES_NON_REMOVABLE) {
+                        if !self.record_outer(
+                            obj,
+                            OUTER_REQUIRES_NON_REMOVABLE | OUTER_REQUIRES_LOCAL_LITERAL,
+                        ) {
                             return None;
                         }
                         if eager {
@@ -3666,7 +4566,9 @@ where
                             cont,
                             scope_idx,
                             self.cur_gate,
+                            self.cur_cond | SIM_GATE_OUTER_REQ_BIT,
                             self.in_body,
+                            None,
                         );
                         return Some(());
                     }
@@ -3691,12 +4593,15 @@ where
                                 prop_id,
                                 is_indep: is_static,
                                 cont_node: cont,
+                                dead_node: assign,
                                 scope_idx,
                                 created_gate: self.cur_gate,
+                                created_cond: self.cur_cond,
                                 is_named_prop_on_var: true,
                             });
                     } else {
                         let mg = self.scratch.locals[idx].marked_gate;
+                        let mc = self.scratch.locals[idx].marked_cond;
                         let fcg = self.scratch.locals[idx].fn_class_gate;
                         let eff_gate = self.staged_union_gates(self.cur_gate, mg);
                         if is_static && self.use_staged && fcg != 0 && fcg != eff_gate {
@@ -3708,7 +4613,9 @@ where
                             cont,
                             scope_idx,
                             eff_gate,
+                            self.cur_cond | mc,
                             self.in_body,
+                            Some((DeadPropKind::Assign, assign)),
                         );
                     }
                     Some(())
@@ -3730,9 +4637,11 @@ where
                         && !is_local_exported
                         && !is_static_outer
                     {
-                        OUTER_REQUIRES_NON_REMOVABLE | OUTER_REQUIRES_NO_FN_CLASS
-                    } else {
                         OUTER_REQUIRES_NON_REMOVABLE
+                            | OUTER_REQUIRES_NO_FN_CLASS
+                            | OUTER_REQUIRES_LOCAL_LITERAL
+                    } else {
+                        OUTER_REQUIRES_NON_REMOVABLE | OUTER_REQUIRES_LOCAL_LITERAL
                     };
                     if !self.record_outer(obj, outer_flags) {
                         return None;
@@ -3746,7 +4655,9 @@ where
                         cont,
                         scope_idx,
                         self.cur_gate,
+                        self.cur_cond | SIM_GATE_OUTER_REQ_BIT,
                         self.in_body && !is_static_outer,
+                        None,
                     );
                     Some(())
                 }
@@ -3773,12 +4684,15 @@ where
                                     prop_id,
                                     is_indep,
                                     cont_node: cont,
+                                    dead_node: assign,
                                     scope_idx,
                                     created_gate: self.cur_gate,
+                                    created_cond: self.cur_cond,
                                     is_named_prop_on_var: false,
                                 });
                         } else {
                             let mg = self.scratch.locals[idx].marked_gate;
+                            let mc = self.scratch.locals[idx].marked_cond;
                             let eff_gate = self.staged_union_gates(self.cur_gate, mg);
                             self.sim_consider_prop(
                                 prop_id,
@@ -3786,11 +4700,16 @@ where
                                 cont,
                                 scope_idx,
                                 eff_gate,
+                                self.cur_cond | mc,
                                 self.in_body,
+                                Some((DeadPropKind::Assign, assign)),
                             );
                         }
                     } else {
-                        if !self.record_outer(obj_expr, OUTER_REQUIRES_NON_REMOVABLE) {
+                        if !self.record_outer(
+                            obj_expr,
+                            OUTER_REQUIRES_NON_REMOVABLE | OUTER_REQUIRES_LOCAL_LITERAL,
+                        ) {
                             return None;
                         }
                         self.sim_consider_prop(
@@ -3799,7 +4718,9 @@ where
                             cont,
                             scope_idx,
                             self.cur_gate,
+                            self.cur_cond | SIM_GATE_OUTER_REQ_BIT,
                             self.in_body && !is_indep,
+                            Some((DeadPropKind::Assign, assign)),
                         );
                     }
                     Some(())
@@ -3809,26 +4730,56 @@ where
                     if obj_eager {
                         self.sim_node(obj_expr, scope_idx)?;
                     }
-                    let cont_gate = if prop_id == u32::MAX {
-                        self.cur_gate
+                    let (cont_gate, cont_cond) = if prop_id == u32::MAX {
+                        (self.cur_gate, self.cur_cond)
                     } else if is_indep {
                         self.require_pinned_prop_id(prop_id);
-                        self.staged_union_prop(self.cur_gate, prop_id)
+                        if self.use_staged {
+                            if let Some(staged) = self.scratch.staged_recorder.as_mut() {
+                                staged.record_dead_prop(
+                                    self.cur_gate,
+                                    prop_id,
+                                    DeadPropKind::AnonProtoAssign,
+                                    assign,
+                                );
+                            }
+                        } else if self.cur_cond == 0 {
+                            self.scratch.leaf_dead_sites.push((
+                                prop_id,
+                                DeadPropKind::AnonProtoAssign,
+                                assign,
+                            ));
+                        } else {
+                            self.scratch.unsafe_dead_props.insert(prop_id);
+                        }
+                        (
+                            self.staged_union_prop(self.cur_gate, prop_id),
+                            self.cur_cond | SIM_GATE_PROP_GATED_BIT,
+                        )
                     } else {
-                        self.cur_gate
+                        (self.cur_gate, self.cur_cond)
                     };
                     if let Some(c) = cont {
-                        self.scratch
-                            .worklist
-                            .push_back(SimWork::Node(c, scope_idx, cont_gate));
+                        self.scratch.worklist.push_back(SimWork::Node(
+                            c,
+                            scope_idx,
+                            cont_gate | cont_cond,
+                        ));
                     }
                     if !obj_eager {
-                        self.scratch
-                            .worklist
-                            .push_back(SimWork::Node(obj_expr, scope_idx, cont_gate));
+                        self.scratch.worklist.push_back(SimWork::Node(
+                            obj_expr,
+                            scope_idx,
+                            cont_gate | cont_cond,
+                        ));
                     }
                     if prop_id != u32::MAX && !is_indep {
-                        self.pin_prop_id_gated(prop_id, self.cur_gate, self.in_body);
+                        self.pin_prop_id_gated(
+                            prop_id,
+                            self.cur_gate,
+                            self.in_body,
+                            self.cur_cond == 0,
+                        );
                     }
                     Some(())
                 }
@@ -3845,7 +4796,9 @@ where
                     (!eager).then_some(rhs),
                     scope_idx,
                     self.cur_gate,
+                    self.cur_cond,
                     self.in_body,
+                    Some((DeadPropKind::Assign, assign)),
                 );
                 Some(())
             } else {
@@ -3879,56 +4832,55 @@ where
                     self.set_local_requires_literal(idx);
                     self.maybe_trigger_local_not_removable(idx);
                     if self.scratch.locals[idx].is_removable {
+                        let cg = self.cur_gate | self.cur_cond;
                         if !key_eager {
-                            self.scratch.locals[idx].continuations.push(SimWork::Node(
-                                key,
-                                scope_idx,
-                                self.cur_gate,
-                            ));
+                            self.scratch.locals[idx]
+                                .continuations
+                                .push(SimWork::Node(key, scope_idx, cg));
                         }
                         if !rhs_eager {
-                            self.scratch.locals[idx].continuations.push(SimWork::Node(
-                                rhs,
-                                scope_idx,
-                                self.cur_gate,
-                            ));
+                            self.scratch.locals[idx]
+                                .continuations
+                                .push(SimWork::Node(rhs, scope_idx, cg));
                         }
                     } else {
                         let mg = self.scratch.locals[idx].marked_gate;
+                        let mc = self.scratch.locals[idx].marked_cond;
                         let eff_gate = self.staged_union_gates(self.cur_gate, mg);
+                        let eff_cg = eff_gate | (self.cur_cond | mc);
                         if !key_eager {
                             self.scratch
                                 .worklist
-                                .push_back(SimWork::Node(key, scope_idx, eff_gate));
+                                .push_back(SimWork::Node(key, scope_idx, eff_cg));
                         }
                         if !rhs_eager {
                             self.scratch
                                 .worklist
-                                .push_back(SimWork::Node(rhs, scope_idx, eff_gate));
+                                .push_back(SimWork::Node(rhs, scope_idx, eff_cg));
                         }
                     }
                     Some(())
                 } else {
-                    if !self.record_outer(var_name_node, OUTER_REQUIRES_NON_REMOVABLE) {
+                    if !self.record_outer(
+                        var_name_node,
+                        OUTER_REQUIRES_NON_REMOVABLE | OUTER_REQUIRES_LOCAL_LITERAL,
+                    ) {
                         return None;
                     }
+                    let cg = self.cur_gate | self.cur_cond | SIM_GATE_OUTER_REQ_BIT;
                     if key_eager {
                         self.sim_node(key, scope_idx)?;
                     } else {
-                        self.scratch.worklist.push_back(SimWork::Node(
-                            key,
-                            scope_idx,
-                            self.cur_gate,
-                        ));
+                        self.scratch
+                            .worklist
+                            .push_back(SimWork::Node(key, scope_idx, cg));
                     }
                     if rhs_eager {
                         self.sim_node(rhs, scope_idx)?;
                     } else {
-                        self.scratch.worklist.push_back(SimWork::Node(
-                            rhs,
-                            scope_idx,
-                            self.cur_gate,
-                        ));
+                        self.scratch
+                            .worklist
+                            .push_back(SimWork::Node(rhs, scope_idx, cg));
                     }
                     Some(())
                 }
@@ -3968,7 +4920,9 @@ where
                     (!eager).then_some(rhs),
                     scope_idx,
                     self.cur_gate,
+                    self.cur_cond,
                     self.in_body,
+                    Some((DeadPropKind::Assign, assign)),
                 );
                 return Some(());
             }
@@ -3998,7 +4952,9 @@ where
                     None,
                     scope_idx,
                     self.cur_gate,
+                    self.cur_cond,
                     self.in_body,
+                    Some((DeadPropKind::IncOrDec, op)),
                 );
                 return Some(());
             }
@@ -4056,17 +5012,48 @@ fn summarize_leaf<'a, 'c>(
 where
     'a: 'c,
 {
+    summarize_leaf_diag(
+        ctx,
+        scope_cache,
+        local_leaves,
+        local_map,
+        batch_new_props,
+        scratch,
+        function,
+        stamp,
+        saw_nested_polyfill,
+        discovered_polyfills,
+    )
+    .ok()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn summarize_leaf_diag<'a, 'c>(
+    ctx: &'a SharedCtx<'a>,
+    scope_cache: &'a SyntacticScopeCache,
+    local_leaves: &'c [PrecomputedLeaf],
+    local_map: &'c LookupMap<NodeId, usize>,
+    batch_new_props: &mut IndexSet<JsString>,
+    scratch: &mut LeafSimScratch<'a>,
+    function: NodeId,
+    stamp: DeepFunctionStamp,
+    saw_nested_polyfill: &'c AtomicBool,
+    discovered_polyfills: Option<&'c DiscoveredPolyfills>,
+) -> Result<PrecomputedLeaf, &'static str>
+where
+    'a: 'c,
+{
     let ast = ctx.ast;
     let (arguments, eval) = (&*ARGUMENTS_JS_STR, &*EVAL_JS_STR);
     let fn_len = function.get_length(ast);
     if fn_len > ctx.max_leaf_chars {
-        return None;
+        return Err("max_leaf_chars");
     }
-    let name_node = function.get_first_child(ast)?;
-    let paramlist = name_node.get_next(ast)?;
-    let body = paramlist.get_next(ast)?;
+    let name_node = function.get_first_child(ast).ok_or("no_name")?;
+    let paramlist = name_node.get_next(ast).ok_or("no_param")?;
+    let body = paramlist.get_next(ast).ok_or("no_body")?;
     if body.get_next(ast).is_some() || !body.is_block(ast) {
-        return None;
+        return Err("non_block_body");
     }
 
     let fn_name_ref = name_node.get_string_ref(ast);
@@ -4089,11 +5076,16 @@ where
                     .get(fn_name_ref)
                     .is_some_and(|&b| (b & ctx.global_polyfill_bits) != 0)))
     {
-        return None;
+        return Err("named_fn_screen");
     }
 
-    let use_staged =
-        ctx.build_staged && fn_len >= MIN_STAGED_FN_CHARS && is_outermost_function(ast, parent);
+    let use_staged = ctx.build_staged
+        && fn_len
+            >= if is_outermost_function(ast, parent) {
+                MIN_STAGED_FN_CHARS
+            } else {
+                250_000
+            };
     scratch.reset_for_function();
     scratch.param_defaults.clear();
     if use_staged {
@@ -4116,6 +5108,7 @@ where
         is_arrow_fn: function.is_arrow_function(ast),
         in_body: true,
         cur_gate: 0,
+        cur_cond: 0,
         use_staged,
         reads_flags: false,
         flag_checks_overflow: false,
@@ -4145,7 +5138,7 @@ where
     let mut param = paramlist.get_first_child(ast);
     while let Some(p) = param {
         if sim.scratch.locals.len() >= max_locals {
-            return None;
+            return Err("param_max_locals");
         }
         let p_tok = p.get_token(ast);
         let (name_param, default_expr, is_simple_name) = match p_tok {
@@ -4153,34 +5146,30 @@ where
             Token::ITER_REST => {
                 let target = p.get_only_child(ast);
                 if !target.is_name(ast) || target.has_children(ast) {
-                    return None;
+                    return Err("param_rest");
                 }
                 (target, None, false)
             }
             Token::DEFAULT_VALUE => {
-                let target = p.get_first_child(ast)?;
-                let def_val = target.get_next(ast)?;
+                let target = p.get_first_child(ast).ok_or("param_def")?;
+                let def_val = target.get_next(ast).ok_or("param_def")?;
                 if !target.is_name(ast)
                     || target.has_children(ast)
                     || def_val.get_next(ast).is_some()
                 {
-                    return None;
-                }
-                let dg = def_val.subtree_tokens(ast);
-                if dg.may_have_function_or_class() || dg.may_have_declaration() {
-                    return None;
+                    return Err("param_def");
                 }
                 (target, Some(def_val), false)
             }
-            _ => return None,
+            _ => return Err("param_destr"),
         };
         let name = name_param.get_string_ref(ast);
         if name == arguments || name == eval || sim.may_match_global_polyfill(name) {
-            return None;
+            return Err("param_special");
         }
         let hash = name.hash_bits_u32();
         if sim.scratch.scopes[0].contains(name, hash) {
-            return None;
+            return Err("param_dup");
         }
         let is_removable = ctx.remove_local_vars && !ctx.coding_convention.is_exported(name, true);
         let is_benign = is_simple_name
@@ -4232,33 +5221,41 @@ where
                     {
                         sim.scratch.fallback_fns.push(n);
                     } else {
-                        return None;
+                        return Err(if !sim.use_staged {
+                            "nested_no_sum_unstaged"
+                        } else if cur_scope != 0 {
+                            "nested_no_sum_blockscope"
+                        } else if n.get_length(ast) > 32_768 {
+                            "nested_no_sum_big"
+                        } else {
+                            "nested_no_sum_fb32"
+                        });
                     }
                 }
                 if NodeUtil::is_function_declaration(ast, n) {
                     if sim.scratch.locals.len() >= max_locals {
-                        return None;
+                        return Err("fndecl_max_locals");
                     }
-                    let fn_parent = n.get_parent(ast)?;
+                    let fn_parent = n.get_parent(ast).ok_or("fndecl_parent")?;
                     let decl_scope = if fn_parent == body {
                         0
                     } else if let Some(&bs) = sim.scratch.block_scopes.get(&fn_parent) {
                         bs
                     } else {
-                        return None;
+                        return Err("fndecl_scope");
                     };
-                    let fn_decl_name = n.get_first_child(ast)?;
+                    let fn_decl_name = n.get_first_child(ast).ok_or("fndecl_name")?;
                     let fn_name = fn_decl_name.get_string_ref(ast);
                     if fn_name.is_empty()
                         || fn_name == arguments
                         || fn_name == eval
                         || sim.may_match_global_polyfill(fn_name)
                     {
-                        return None;
+                        return Err("fndecl_special");
                     }
                     let hash = fn_name.hash_bits_u32();
                     if sim.scratch.scopes[decl_scope].contains(fn_name, hash) {
-                        return None;
+                        return Err("fndecl_dup");
                     }
                     let is_removable =
                         ctx.remove_local_vars && !ctx.coding_convention.is_exported(fn_name, true);
@@ -4273,12 +5270,87 @@ where
                 }
                 continue;
             }
-            Token::CLASS
-            | Token::CLASS_MEMBERS
-            | Token::WITH
-            | Token::MODULE_BODY
-            | Token::EXPORT => {
-                return None;
+            Token::CLASS => {
+                if n.get_parent(ast).is_some_and(|p| p.is_export(ast)) {
+                    return Err("class_export");
+                }
+                let class_name_node = n.get_first_child(ast).ok_or("class_no_name")?;
+                let base_class_expr = class_name_node.get_next(ast).ok_or("class_no_base")?;
+                let class_body_node = base_class_expr.get_next(ast).ok_or("class_no_body")?;
+                let class_scope = sim.scratch.new_block_scope(n, cur_scope);
+                if NodeUtil::is_class_declaration(ast, n) {
+                    let name = class_name_node.get_string_ref(ast);
+                    if name.is_empty()
+                        || name == arguments
+                        || name == eval
+                        || sim.may_match_global_polyfill(name)
+                    {
+                        return Err("class_special");
+                    }
+                    let hash = name.hash_bits_u32();
+                    if sim.scratch.scopes[cur_scope].contains(name, hash) {
+                        return Err("class_dup");
+                    }
+                    if sim.scratch.locals.len() >= max_locals {
+                        return Err("class_max_locals");
+                    }
+                    let is_removable =
+                        ctx.remove_local_vars && !ctx.coding_convention.is_exported(name, true);
+                    let idx = sim.scratch.locals.len();
+                    sim.scratch.locals.push(LocalVar::new(
+                        class_name_node,
+                        is_removable,
+                        false,
+                        false,
+                    ));
+                    sim.scratch.scopes[cur_scope].insert(name, hash, idx);
+                } else if class_name_node.is_name(ast) {
+                    let name = class_name_node.get_string_ref(ast);
+                    if name == arguments || name == eval || sim.may_match_global_polyfill(name) {
+                        return Err("class_special");
+                    }
+                    if sim.scratch.locals.len() >= max_locals {
+                        return Err("class_max_locals");
+                    }
+                    let hash = name.hash_bits_u32();
+                    let is_removable =
+                        ctx.remove_local_vars && !ctx.coding_convention.is_exported(name, true);
+                    let idx = sim.scratch.locals.len();
+                    sim.scratch.locals.push(LocalVar::new(
+                        class_name_node,
+                        is_removable,
+                        true,
+                        false,
+                    ));
+                    sim.scratch.scopes[class_scope].insert(name, hash, idx);
+                }
+                let mut m = class_body_node.get_first_child(ast);
+                while let Some(mem) = m {
+                    if mem.is_block(ast) {
+                        return Err("class_static_block");
+                    }
+                    m = mem.get_next(ast);
+                }
+                let bg = base_class_expr.subtree_tokens(ast);
+                if bg.may_have_declaration() || bg.may_have_function_or_class() {
+                    sim.scratch.scan.push((
+                        base_class_expr,
+                        base_class_expr.get_token(ast),
+                        cur_scope,
+                    ));
+                }
+                let cg = class_body_node.subtree_tokens(ast);
+                if cg.may_have_declaration() || cg.may_have_function_or_class() {
+                    sim.scratch.scan.push((
+                        class_body_node,
+                        class_body_node.get_token(ast),
+                        class_scope,
+                    ));
+                }
+                continue;
+            }
+            Token::WITH | Token::MODULE_BODY | Token::EXPORT => {
+                return Err("pass1_with_or_export");
             }
             Token::VAR | Token::LET | Token::CONST => {
                 // var binds in the function scope. Initializers still use the current
@@ -4286,37 +5358,128 @@ where
                 let scope = if tok == Token::VAR { 0 } else { cur_scope };
                 let mut decl = n.get_first_child(ast);
                 while let Some(d) = decl {
-                    if !d.is_name(ast) {
-                        return None;
-                    }
-                    let name = d.get_string_ref(ast);
-                    if name == arguments || name == eval || sim.may_match_global_polyfill(name) {
-                        return None;
-                    }
-                    let hash = name.hash_bits_u32();
-                    match sim.scratch.scopes[scope].get(name, hash) {
-                        Some(i) if scope == 0 && i < sim.scratch.param_end => return None,
-                        Some(_) => {}
-                        None => {
-                            if sim.scratch.locals.len() >= max_locals {
-                                return None;
+                    if d.is_name(ast) {
+                        let name = d.get_string_ref(ast);
+                        if name == arguments || name == eval || sim.may_match_global_polyfill(name)
+                        {
+                            return Err("var_special");
+                        }
+                        let hash = name.hash_bits_u32();
+                        match sim.scratch.scopes[scope].get(name, hash) {
+                            Some(i) if scope == 0 && i < sim.scratch.param_end => {
+                                return Err("var_shadow_param");
                             }
-                            let is_removable = ctx.remove_local_vars
-                                && !ctx.coding_convention.is_exported(name, true);
-                            let idx = sim.scratch.locals.len();
-                            sim.scratch
-                                .locals
-                                .push(LocalVar::new(d, is_removable, false, false));
-                            sim.scratch.scopes[scope].insert(name, hash, idx);
+                            Some(_) => {}
+                            None => {
+                                if sim.scratch.locals.len() >= max_locals {
+                                    return Err("var_max_locals");
+                                }
+                                let is_removable = ctx.remove_local_vars
+                                    && !ctx.coding_convention.is_exported(name, true);
+                                let idx = sim.scratch.locals.len();
+                                sim.scratch.locals.push(LocalVar::new(
+                                    d,
+                                    is_removable,
+                                    false,
+                                    false,
+                                ));
+                                sim.scratch.scopes[scope].insert(name, hash, idx);
+                            }
                         }
-                    }
-                    if let Some(init) = d.get_first_child(ast) {
-                        let g = init.subtree_tokens(ast);
-                        if g.may_have_declaration() || g.may_have_function_or_class() {
-                            sim.scratch
-                                .scan
-                                .push((init, init.get_token(ast), cur_scope));
+                        if let Some(init) = d.get_first_child(ast) {
+                            let g = init.subtree_tokens(ast);
+                            if g.may_have_declaration() || g.may_have_function_or_class() {
+                                sim.scratch
+                                    .scan
+                                    .push((init, init.get_token(ast), cur_scope));
+                            }
                         }
+                    } else if d.is_destructuring_lhs(ast) {
+                        let pattern = d.get_first_child(ast).ok_or("var_destr")?;
+                        if let Some(init) = pattern.get_next(ast) {
+                            let g = init.subtree_tokens(ast);
+                            if g.may_have_declaration() || g.may_have_function_or_class() {
+                                sim.scratch
+                                    .scan
+                                    .push((init, init.get_token(ast), cur_scope));
+                            }
+                        }
+                        let mut lhs_stack: Vec<NodeId> = vec![pattern];
+                        while let Some(pnode) = lhs_stack.pop() {
+                            match pnode.get_token(ast) {
+                                Token::NAME => {
+                                    let name = pnode.get_string_ref(ast);
+                                    if name == arguments
+                                        || name == eval
+                                        || sim.may_match_global_polyfill(name)
+                                    {
+                                        return Err("var_special");
+                                    }
+                                    let hash = name.hash_bits_u32();
+                                    match sim.scratch.scopes[scope].get(name, hash) {
+                                        Some(i) if scope == 0 && i < sim.scratch.param_end => {
+                                            return Err("var_shadow_param");
+                                        }
+                                        Some(_) => {}
+                                        None => {
+                                            if sim.scratch.locals.len() >= max_locals {
+                                                return Err("var_max_locals");
+                                            }
+                                            let is_removable = ctx.remove_local_vars
+                                                && !ctx.coding_convention.is_exported(name, true);
+                                            let idx = sim.scratch.locals.len();
+                                            sim.scratch.locals.push(LocalVar::new(
+                                                pnode,
+                                                is_removable,
+                                                false,
+                                                false,
+                                            ));
+                                            sim.scratch.scopes[scope].insert(name, hash, idx);
+                                        }
+                                    }
+                                }
+                                Token::EMPTY => {}
+                                Token::OBJECT_PATTERN | Token::ARRAY_PATTERN => {
+                                    let mut ch = pnode.get_first_child(ast);
+                                    while let Some(c) = ch {
+                                        lhs_stack.push(c);
+                                        ch = c.get_next(ast);
+                                    }
+                                }
+                                Token::STRING_KEY | Token::ITER_REST | Token::OBJECT_REST => {
+                                    if let Some(c) = pnode.get_first_child(ast) {
+                                        lhs_stack.push(c);
+                                    }
+                                }
+                                Token::COMPUTED_PROP => {
+                                    let key = pnode.get_first_child(ast).ok_or("var_destr")?;
+                                    let target = key.get_next(ast).ok_or("var_destr")?;
+                                    let kg = key.subtree_tokens(ast);
+                                    if kg.may_have_declaration() || kg.may_have_function_or_class()
+                                    {
+                                        sim.scratch.scan.push((key, key.get_token(ast), cur_scope));
+                                    }
+                                    lhs_stack.push(target);
+                                }
+                                Token::DEFAULT_VALUE => {
+                                    let target = pnode.get_first_child(ast).ok_or("var_destr")?;
+                                    let def_val = target.get_next(ast).ok_or("var_destr")?;
+                                    let dg = def_val.subtree_tokens(ast);
+                                    if dg.may_have_declaration() || dg.may_have_function_or_class()
+                                    {
+                                        sim.scratch.scan.push((
+                                            def_val,
+                                            def_val.get_token(ast),
+                                            cur_scope,
+                                        ));
+                                    }
+                                    lhs_stack.push(target);
+                                }
+                                _ => return Err("var_destr"),
+                            }
+                        }
+                    } else {
+                        return Err("var_destr");
                     }
                     decl = d.get_next(ast);
                 }
@@ -4328,11 +5491,11 @@ where
                 let catch_scope = sim.scratch.new_block_scope(n, cur_scope);
                 if exc.is_name(ast) {
                     if sim.scratch.locals.len() >= max_locals {
-                        return None;
+                        return Err("catch_max_locals");
                     }
                     let name = exc.get_string_ref(ast);
                     if name == arguments || name == eval || sim.may_match_global_polyfill(name) {
-                        return None;
+                        return Err("catch_special");
                     }
                     let hash = name.hash_bits_u32();
                     let is_removable =
@@ -4343,7 +5506,7 @@ where
                         .push(LocalVar::new(exc, is_removable, false, false));
                     sim.scratch.scopes[catch_scope].insert(name, hash, idx);
                 } else if !exc.is_empty(ast) {
-                    return None;
+                    return Err("catch_destr");
                 }
                 let bg = block.subtree_tokens(ast);
                 if bg.may_have_declaration() || bg.may_have_function_or_class() {
@@ -4367,8 +5530,10 @@ where
                 let mut c = n.get_first_child(ast);
                 while let Some(ch) = c {
                     let token = ch.get_token(ast);
-                    if matches!(token, Token::LET | Token::CONST | Token::FUNCTION)
-                        || (token == Token::BLOCK && ch.is_synthetic_block(ast))
+                    if matches!(
+                        token,
+                        Token::LET | Token::CONST | Token::FUNCTION | Token::CLASS
+                    ) || (token == Token::BLOCK && ch.is_synthetic_block(ast))
                     {
                         child_scope = sim.scratch.new_block_scope(n, cur_scope);
                         break;
@@ -4392,7 +5557,7 @@ where
     }
 
     if is_fn_decl && !sim.record_outer(name_node, 0) {
-        return None;
+        return Err("fndecl_record_outer");
     }
 
     // Screen `fallback_fns` once Pass 1 has declared all locals in `scopes[0]`: ensure each
@@ -4409,7 +5574,7 @@ where
             stack.push(fb_fn);
             while let Some(node) = stack.pop() {
                 match node.get_token(ast) {
-                    Token::WITH | Token::MODULE_BODY | Token::EXPORT => return None,
+                    Token::WITH | Token::MODULE_BODY | Token::EXPORT => return Err("fb_syntax"),
                     Token::CALL | Token::OPTCHAIN_CALL if ctx.remove_unused_polyfills => {
                         if let Some(callee) = node.get_first_child(ast)
                             && is_jscomp_polyfill(ast, callee)
@@ -4420,24 +5585,30 @@ where
                                 saw_nested_polyfill,
                                 discovered_polyfills,
                             );
-                            return None;
+                            return Err("fb_polyfill");
                         }
                     }
                     Token::NAME => {
                         let s = node.get_string_ref(ast);
                         if s == eval || (fb_is_arrow && s == arguments) {
-                            return None;
+                            return Err("fb_eval_args");
                         }
                         if let Some(idx) = sim.scratch.scopes[0].get(s, s.hash_bits_u32()) {
                             if ctx.remove_unused_this_properties
                                 && let Some(p) = node.get_parent(ast)
                                 && p.is_assign(ast)
                                 && p.get_first_child(ast) == Some(node)
+                                && let Some(rhs) = node.get_next(ast)
+                                && {
+                                    let u =
+                                        maybe_unwrap_qname_or_default_value_node(ast, node, rhs);
+                                    u.is_function(ast) || u.is_class(ast)
+                                }
                             {
-                                return None;
+                                sim.scratch.fallback_assign_fn_locals.push((fi, idx));
                             }
-                            if !sim.scratch.fallback_local_refs.contains(&idx) {
-                                sim.scratch.fallback_local_refs.push(idx);
+                            if !sim.scratch.fallback_local_refs.contains(&(fi, idx)) {
+                                sim.scratch.fallback_local_refs.push((fi, idx));
                             }
                         }
                     }
@@ -4463,13 +5634,35 @@ where
             stack.clear();
             stack.push(def_val);
             while let Some(n) = stack.pop() {
-                if n.is_name(ast) {
-                    let s = n.get_string_ref(ast);
-                    if let Some(hit_idx) = sim.scratch.scopes[0].get(s, s.hash_bits_u32())
-                        && hit_idx >= param_idx
-                    {
-                        return None;
+                match n.get_token(ast) {
+                    Token::CLASS
+                    | Token::VAR
+                    | Token::LET
+                    | Token::CONST
+                    | Token::WITH
+                    | Token::EXPORT
+                    | Token::MODULE_BODY => return Err("param_def_fn"),
+                    Token::FUNCTION => {
+                        let nested = sim.lookup_nested_summary(n).ok_or("param_def_fn")?;
+                        for &(ov_node, _) in &nested.outer_vars {
+                            let s = ov_node.get_string_ref(ast);
+                            if let Some(hit_idx) = sim.scratch.scopes[0].get(s, s.hash_bits_u32())
+                                && hit_idx >= param_idx
+                            {
+                                return Err("param_def_collision");
+                            }
+                        }
+                        continue;
                     }
+                    Token::NAME => {
+                        let s = n.get_string_ref(ast);
+                        if let Some(hit_idx) = sim.scratch.scopes[0].get(s, s.hash_bits_u32())
+                            && hit_idx >= param_idx
+                        {
+                            return Err("param_def_collision");
+                        }
+                    }
+                    _ => {}
                 }
                 let mut c = n.get_first_child(ast);
                 while let Some(ch) = c {
@@ -4477,12 +5670,14 @@ where
                     c = ch.get_next(ast);
                 }
             }
-            let has_se = sim.may_have_side_effects(param_node)?;
+            let has_se = sim
+                .may_have_side_effects(param_node)
+                .ok_or("param_def_se")?;
             if has_se {
                 // `traverse_indirect_assignment` traverses `DEFAULT_VALUE`, whose `NAME` child
                 // marks the parameter non-removable and traverses `def_val` immediately.
-                sim.mark_local_not_removable(param_idx, 0);
-                sim.sim_node(def_val, 0)?;
+                sim.mark_local_not_removable(param_idx, 0, 0);
+                sim.sim_node(def_val, 0).ok_or("param_def_sim")?;
             } else if sim.scratch.locals[param_idx].is_removable {
                 sim.scratch.locals[param_idx]
                     .continuations
@@ -4493,22 +5688,26 @@ where
         }
     }
 
-    sim.sim_children(body, 0)?;
+    sim.sim_children(body, 0).ok_or("sim_body")?;
     sim.in_body = false;
     while let Some(work) = sim.scratch.worklist.pop_front() {
         match work {
-            SimWork::Node(node, scope_idx, gate) => {
-                sim.cur_gate = gate;
-                sim.sim_node(node, scope_idx)?;
+            SimWork::Node(node, scope_idx, raw_gate) => {
+                sim.cur_gate = raw_gate & SIM_GATE_MASK;
+                sim.cur_cond = raw_gate & SIM_GATE_COND_MASK;
+                sim.sim_node(node, scope_idx).ok_or("sim_wl_node")?;
             }
-            SimWork::FunctionDecl(fn_node, scope_idx, gate)
-            | SimWork::NestedFn(fn_node, scope_idx, gate) => {
-                sim.cur_gate = gate;
-                sim.sim_nested_function(fn_node, scope_idx)?;
+            SimWork::FunctionDecl(fn_node, scope_idx, raw_gate)
+            | SimWork::NestedFn(fn_node, scope_idx, raw_gate) => {
+                sim.cur_gate = raw_gate & SIM_GATE_MASK;
+                sim.cur_cond = raw_gate & SIM_GATE_COND_MASK;
+                sim.sim_nested_function(fn_node, scope_idx)
+                    .ok_or("sim_wl_fn")?;
             }
         }
     }
     sim.cur_gate = 0;
+    sim.cur_cond = 0;
 
     if !sim
         .scratch
@@ -4516,25 +5715,74 @@ where
         .iter()
         .all(|lv| !lv.is_removable || (lv.is_benign_unused_param && !lv.has_removables))
     {
-        return None;
+        return Err("local_removable");
     }
 
     let has_fallback_fns = !sim.scratch.fallback_fns.is_empty();
-    let mut fallback_local_decls: Vec<(NodeId, bool)> = Vec::new();
+    let mut fallback_local_decls: Vec<(u32, NodeId, bool)> = Vec::new();
     if has_fallback_fns {
-        if !sim.use_staged || sim.scratch.fallback_fns_visited != sim.scratch.fallback_fns.len() {
-            return None;
+        if !sim.use_staged
+            || sim.scratch.fallback_events_pending.len() != sim.scratch.fallback_fns.len()
+        {
+            return Err(if !sim.use_staged {
+                "fb_lost_staged"
+            } else {
+                "fb_unvisited"
+            });
         }
-        fallback_local_decls.reserve(sim.scratch.fallback_local_refs.len());
-        for &idx in &sim.scratch.fallback_local_refs {
+        let pending = std::mem::take(&mut sim.scratch.fallback_events_pending);
+        for &(fi, idx) in &sim.scratch.fallback_assign_fn_locals {
             let lv = &sim.scratch.locals[idx];
-            if lv.is_removable
-                || lv.marked_gate != 0
-                || (lv.has_function_literal && lv.fn_class_gate != 0)
+            if (lv.had_named_prop_assign && !lv.has_function_literal)
+                || sim
+                    .scratch
+                    .fallback_local_refs
+                    .iter()
+                    .any(|&(rfi, ridx)| rfi != fi && ridx == idx)
             {
-                return None;
+                return Err("fb_assign_local");
             }
-            fallback_local_decls.push((lv.decl_name, lv.has_function_literal));
+        }
+        let n_refs = sim.scratch.fallback_local_refs.len();
+        for (fb_gate, fi) in pending {
+            let mut eff_gate = fb_gate;
+            for ri in 0..n_refs {
+                let (ref_fi, idx) = sim.scratch.fallback_local_refs[ri];
+                if ref_fi != fi {
+                    continue;
+                }
+                let (is_rem, mg, fcg) = {
+                    let lv = &sim.scratch.locals[idx];
+                    (
+                        lv.is_removable,
+                        lv.marked_gate,
+                        if lv.has_function_literal {
+                            lv.fn_class_gate
+                        } else {
+                            0
+                        },
+                    )
+                };
+                if is_rem {
+                    return Err("fb_local_rem");
+                }
+                eff_gate = sim.staged_union_gates(eff_gate, mg);
+                eff_gate = sim.staged_union_gates(eff_gate, fcg);
+            }
+            if !sim.use_staged {
+                return Err("fb_lost_staged");
+            }
+            let fb_fn = sim.scratch.fallback_fns[fi];
+            if let Some(staged) = sim.scratch.staged_recorder.as_mut() {
+                staged.record_fallback_fn(eff_gate, fb_fn);
+            }
+            for &(ref_fi, idx) in &sim.scratch.fallback_local_refs {
+                if ref_fi != fi {
+                    continue;
+                }
+                let lv = &sim.scratch.locals[idx];
+                fallback_local_decls.push((eff_gate, lv.decl_name, lv.has_function_literal));
+            }
         }
     }
 
@@ -4549,30 +5797,43 @@ where
             .filter(|&id| !sim.scratch.pinned_props.is_direct(id))
             .collect()
     };
-    let pinned_props: Box<[u32]> = if required_pinned_props.is_empty() {
-        sim.scratch.pinned_props.to_boxed_slice()
-    } else {
-        sim.scratch
-            .pinned_props
-            .vec
-            .iter()
-            .enumerate()
-            .filter_map(|(idx, &id)| {
-                let is_direct = if idx < 64 {
-                    (sim.scratch.pinned_props.direct_bits & (1u64 << idx)) != 0
-                } else {
-                    sim.scratch.pinned_props.direct_extra.contains(&id)
-                };
-                (is_direct || !sim.scratch.required_pinned_props.contains(id)).then_some(id)
-            })
-            .collect()
-    };
+    let mut pinned_uncond: Vec<u32> = Vec::with_capacity(sim.scratch.pinned_props.vec.len());
+    let mut pinned_cond: Vec<u32> = Vec::new();
+    let has_req = !required_pinned_props.is_empty();
+    for (idx, &id) in sim.scratch.pinned_props.vec.iter().enumerate() {
+        let is_direct = if idx < 64 {
+            (sim.scratch.pinned_props.direct_bits & (1u64 << idx)) != 0
+        } else {
+            sim.scratch.pinned_props.direct_extra.contains(&id)
+        };
+        if has_req && !is_direct && sim.scratch.required_pinned_props.contains(id) {
+            // Stripped from `pinned_props` because normal summary replay requires every prop in
+            // `required_pinned_props` to already be pinned; mark it unsafe for dead-prop
+            // finalization so a conditional read (e.g. `this.a = () => this.b; this.b = 1;`)
+            // cannot be bypassed when `a` is pinned and `b` is not yet pinned.
+            sim.scratch.unsafe_dead_props.insert(id);
+            continue;
+        }
+        if sim.scratch.pinned_props.is_uncond_at(idx, id) {
+            pinned_uncond.push(id);
+        } else {
+            pinned_cond.push(id);
+        }
+    }
+    let direct_pinned_len = pinned_uncond.len() as u32;
+    pinned_uncond.extend_from_slice(&pinned_cond);
+    let pinned_props: Box<[u32]> = pinned_uncond.into_boxed_slice();
 
     let outer_vars: Box<[(NodeId, u8)]> = sim
         .scratch
         .outer_vars
         .iter()
-        .map(|&(_, _, node, f)| (node, f))
+        .map(|&(_, _, node, mut f)| {
+            if (f & OUTER_UNCOND_MARK) != 0 {
+                f &= !OUTER_REQUIRES_NON_REMOVABLE;
+            }
+            (node, f)
+        })
         .collect();
     let has_req_non_removable_outer = outer_vars
         .iter()
@@ -4582,11 +5843,53 @@ where
         .any(|&(_, f)| (f & OUTER_REQUIRES_NO_FN_CLASS) != 0);
     let staged = if sim.use_staged && (!required_pinned_props.is_empty() || has_fallback_fns) {
         if let Some(sr) = sim.scratch.staged_recorder.as_ref() {
+            // Any property gating a local variable's liveness/attributes, a fallback nested
+            // function, or a polyfill branch cannot be finalized directly when unpinned.
+            for lv in &sim.scratch.locals {
+                for g in [
+                    lv.marked_gate,
+                    lv.non_local_gate,
+                    lv.req_local_gate,
+                    if lv.has_function_literal {
+                        lv.fn_class_gate
+                    } else {
+                        0
+                    },
+                ] {
+                    if g != 0 {
+                        for &pid in sr.gate_req(g) {
+                            sim.scratch.unsafe_dead_props.insert(pid);
+                        }
+                    }
+                }
+            }
+            for &(fg, _) in &sr.fallback_events {
+                if fg != 0 {
+                    for &pid in sr.gate_req(fg) {
+                        sim.scratch.unsafe_dead_props.insert(pid);
+                    }
+                }
+            }
+            for &(pg, bit) in &sr.req_poly_events {
+                if pg != 0 && bit != 0 {
+                    for &pid in sr.gate_req(pg) {
+                        sim.scratch.unsafe_dead_props.insert(pid);
+                    }
+                }
+            }
+            let unsafe_slice = sim.scratch.unsafe_dead_props.vec.as_slice();
+            let req_pinned_slice = sim.scratch.dead_prop_req_pinned.vec.as_slice();
+            let req_outers_slice = sim.scratch.dead_prop_req_outers.as_slice();
             RemoveUnusedCode::build_staged_summary_generic(
                 sr,
                 |idx| (idx <= STAGED_OUTER_IDX_MASK_PUB).then_some(idx),
                 outer_vars.len(),
                 &fallback_local_decls,
+                !required_pinned_props.is_empty(),
+                unsafe_slice,
+                req_pinned_slice,
+                req_outers_slice,
+                sim.scratch.dead_prop_req_polyfills,
             )
         } else {
             None
@@ -4595,8 +5898,59 @@ where
         None
     };
     if has_fallback_fns && staged.is_none() {
-        return None;
+        return Err("fb_staged_build_none");
     }
+    let leaf_dead_props = if staged.is_none()
+        && !has_fallback_fns
+        && !required_pinned_props.is_empty()
+        && sim.scratch.staged_recorder.is_none()
+    {
+        let mut ok = true;
+        for lv in &sim.scratch.locals {
+            for (cond, gate) in [
+                (lv.marked_cond, lv.marked_gate),
+                (lv.non_local_cond, lv.non_local_gate),
+                (lv.req_local_cond, lv.req_local_gate),
+                (
+                    if lv.has_function_literal && lv.fn_class_gate != 0 {
+                        SIM_GATE_PROP_GATED_BIT
+                    } else {
+                        0
+                    },
+                    if lv.has_function_literal {
+                        lv.fn_class_gate
+                    } else {
+                        0
+                    },
+                ),
+            ] {
+                if (cond & SIM_GATE_PROP_GATED_BIT) != 0 {
+                    if gate == 0 || gate >= SIM_GATE_MASK {
+                        ok = false;
+                        break;
+                    }
+                    let req_idx = (gate - 1) as usize;
+                    if let Some(&pid) = sim.scratch.required_pinned_props.vec.get(req_idx) {
+                        sim.scratch.unsafe_dead_props.insert(pid);
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if !ok {
+                break;
+            }
+        }
+        ok.then(|| {
+            Box::new(LeafDeadProps {
+                sites: sim.scratch.leaf_dead_sites.as_slice().into(),
+                unsafe_props: sim.scratch.unsafe_dead_props.to_boxed_slice(),
+            })
+        })
+    } else {
+        None
+    };
 
     let summary = Arc::new(LeafFunctionSummary {
         stamp,
@@ -4613,6 +5967,7 @@ where
         polyfill_conservative: true,
         has_fallback_fns,
         flags: ctx.flags,
+        direct_pinned_len,
         polyfill_mask: sim.polyfill_mask,
         required_used_polyfills: sim.required_used_polyfills,
         polyfill_replay_bits: sim.polyfill_replay_bits,
@@ -4622,9 +5977,10 @@ where
         pinned_props,
         required_pinned_props,
         staged,
+        leaf_dead_props,
     });
 
-    Some(PrecomputedLeaf { function, summary })
+    Ok(PrecomputedLeaf { function, summary })
 }
 
 #[cfg(test)]
