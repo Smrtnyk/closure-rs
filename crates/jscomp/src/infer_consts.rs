@@ -456,6 +456,10 @@ struct InferConstsBehavior {
 }
 
 impl Behavior for InferConstsBehavior {
+    fn allows_pass_over(&self) -> bool {
+        true
+    }
+
     fn infer_consts_leaf_fast_path(&self) -> bool {
         self.leaf_fast_path
     }
@@ -1673,6 +1677,10 @@ impl MissingGlobalsBehavior {
 }
 
 impl Behavior for MissingGlobalsBehavior {
+    fn allows_pass_over(&self) -> bool {
+        true
+    }
+
     fn scope_exits_change_only_their_scopes(&self) -> bool {
         true
     }

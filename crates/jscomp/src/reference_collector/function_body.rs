@@ -118,6 +118,7 @@ pub(super) enum PrecomputePlan {
 #[derive(Default)]
 pub(super) struct PrecomputeOutput {
     pub(super) screened: LookupMap<NodeId, Option<Screened>>,
+    pub(super) clean_cache_validated: bool,
     pub(super) infer_leaves: LookupMap<NodeId, PrecomputedInferConstLeaf>,
     pub(super) infer_leaves_precomputed: bool,
     pub(super) vrc_leaves: LookupMap<NodeId, PrecomputedVrcLeaf>,
@@ -684,6 +685,20 @@ impl FunctionBodySites {
             })
     }
 
+    /// Rust-only (performance divergence): iterates over delegated child nodes (`SiteKind::Delegate`)
+    /// in this cached body without exposing `SiteKind`.
+    #[inline]
+    pub(crate) fn for_each_delegate(&self, mut f: impl FnMut(NodeId)) {
+        if !self.has_delegates {
+            return;
+        }
+        for site in &self.sites {
+            if let SiteKind::Delegate(n) = site.decode() {
+                f(n);
+            }
+        }
+    }
+
     /// Whether a site of spelling `slot` declares it (a `let` or `const`, the only declarations
     /// a body with sites holds outside its own scope).
     pub(crate) fn declares_slot(&self, ast: &Ast, slot: usize) -> bool {
@@ -1218,6 +1233,20 @@ impl FunctionReferenceCache {
         }
     }
 
+    /// Rust-only (performance divergence): borrows the cached `FunctionBodySites` (leaf or
+    /// delegating) of `body` matching `stamp` without cloning `Arc`, for read-only scans such as
+    /// `InlineObjectLiterals::compute_non_deferrable_global_hoisted`.
+    #[inline]
+    pub(crate) fn cached_sites_with_stamp(
+        &self,
+        body: NodeId,
+        stamp: u32,
+    ) -> Option<&FunctionBodySites> {
+        self.bodies.get(&body).and_then(|(old_stamp, sites)| {
+            (*old_stamp == stamp).then_some(sites.as_deref()).flatten()
+        })
+    }
+
     /// Rust-only (performance divergence): borrows the deduplicated `first_names` of a cached
     /// non-delegating (leaf) function body matching `stamp` without cloning `Arc`, for read-only
     /// parallel AST scans such as `MissingGlobalsBehavior::new`.
@@ -1607,37 +1636,55 @@ impl FunctionReferenceCache {
         ) -> Vec<(NodeId, u32)> {
             let root_chars = crate::parallel_parse::root_source_chars(ast, root);
             if *crate::parallel_parse::PARALLEL_ANALYSIS != ParallelAnalysisMode::Off
-                && root_chars >= 250_000
+                && root_chars >= 1_500_000
                 && crate::parallel_parse::parallel_thread_count(usize::MAX, 2, 8) > 1
             {
                 let (units, split_iifes) = split_units_with_iifes(ast, root, skip_externs);
                 let threads = crate::parallel_parse::parallel_thread_count_for_chars(
                     units.len(),
-                    2,
+                    4,
                     root_chars,
-                    250_000,
+                    750_000,
                     8,
                 );
                 if threads > 1 {
+                    let chunk_size = (units.len() / (threads * 8)).clamp(16, 128);
+                    let unit_chunks: Vec<(usize, &[NodeId])> = units
+                        .chunks(chunk_size)
+                        .enumerate()
+                        .map(|(ci, ch)| (ci * chunk_size, ch))
+                        .collect();
                     let batches = crate::parallel_parse::run_scoped_indexed(
                         "closure-reffns-dag",
                         threads,
-                        &units,
-                        |_idx, &unit| {
-                            let mut fns = Vec::new();
-                            let top =
-                                collect_functions_in_post_order(ast, unit, skip_externs, &mut fns);
-                            (!fns.is_empty()).then_some((top, fns))
+                        &unit_chunks,
+                        |_ci, &(base, slice)| {
+                            let mut out = Vec::new();
+                            for (off, &unit) in slice.iter().enumerate() {
+                                let mut fns = Vec::new();
+                                let top = collect_functions_in_post_order(
+                                    ast,
+                                    unit,
+                                    skip_externs,
+                                    &mut fns,
+                                );
+                                if !fns.is_empty() {
+                                    out.push((base + off, top, fns));
+                                }
+                            }
+                            (!out.is_empty()).then_some(out)
                         },
                     );
                     let mut unit_tops: Vec<u32> = vec![0; units.len()];
                     let mut unit_fns: Vec<Vec<(NodeId, u32)>> = vec![Vec::new(); units.len()];
                     let mut total_fns = split_iifes.len();
                     for batch in batches {
-                        for (idx, (top, fns)) in batch {
-                            total_fns += fns.len();
-                            unit_tops[idx] = top;
-                            unit_fns[idx] = fns;
+                        for (_ci, items) in batch {
+                            for (idx, top, fns) in items {
+                                total_fns += fns.len();
+                                unit_tops[idx] = top;
+                                unit_fns[idx] = fns;
+                            }
                         }
                     }
                     let mut all_fns = Vec::with_capacity(total_fns);
@@ -1663,37 +1710,83 @@ impl FunctionReferenceCache {
         /// The functions among `changed` that `cache` does not know as they are now, and those
         /// around them: what a function is depends on all functions in it.
         ///
-        /// Rust-only (performance divergence): deduplicates changed roots, refreshes flag-only
-        /// hits and evicts stale entries in place via `is_miss_or_evict` with zero `drain_changes`
-        /// or `Arc::clone` traffic, and stops climbing at already-visited clean ancestors when
-        /// `kid.is_none()`.
+        /// Rust-only (performance divergence): deduplicates changed roots using dense bitsets on
+        /// large batches, refreshes flag-only hits and evicts stale entries in place via
+        /// `is_miss_or_evict_with_clean` with zero `drain_changes` or `Arc::clone` traffic.
+        /// Previously-hidden children of evicted clean functions are screened lazily in parallel
+        /// inside `TreeScreener::screen` only when their parent is not clean.
         fn changed_functions_and_those_around(
             ast: &Ast,
             stamps: &SyntacticScopeCache,
             kept: &mut CleanSubtreeCache,
             changed: Vec<NodeId>,
         ) -> Items {
-            let mut items = Items::default();
-            let mut seen_start: LookupSet<NodeId> = LookupSet::default();
-            let mut visited_clean: LookupSet<NodeId> = LookupSet::default();
-            for fn_node in changed {
-                if !fn_node.is_function(ast) || !seen_start.insert(fn_node) {
+            let node_count = ast.node_count() as usize;
+            let use_bitset = changed.len() >= 1024;
+            let mut seen_bits = if use_bitset {
+                vec![0u64; (node_count >> 6) + 1]
+            } else {
+                Vec::new()
+            };
+            let mut clean_bits = if use_bitset {
+                vec![0u64; (node_count >> 6) + 1]
+            } else {
+                Vec::new()
+            };
+            let mut seen_set: LookupSet<NodeId> = LookupSet::default();
+            let mut clean_set: LookupSet<NodeId> = LookupSet::default();
+            let mut items = Items::with_capacity(changed.len().min(32_768));
+            for node in changed {
+                if !node.is_function(ast) {
+                    continue;
+                }
+                let newly_seen = if use_bitset {
+                    let idx = node.arena_index();
+                    let w = idx >> 6;
+                    let mask = 1u64 << (idx & 63);
+                    if (seen_bits[w] & mask) != 0 {
+                        false
+                    } else {
+                        seen_bits[w] |= mask;
+                        true
+                    }
+                } else {
+                    seen_set.insert(node)
+                };
+                if !newly_seen {
                     continue;
                 }
                 let mut kid = None;
-                let mut n = fn_node;
+                let mut n = node;
                 // A function that is itself the root of a detached tree is none to screen.
                 while let Some(parent) = n.get_parent(ast) {
                     if n.is_function(ast) {
-                        if kept.is_miss_or_evict(ast, stamps, n) {
+                        let (is_miss, _was_clean) =
+                            kept.is_miss_or_evict_with_clean(ast, stamps, n);
+                        if is_miss {
                             let (index, seen) = items.add_around(n, kid);
                             if seen {
                                 break;
                             }
                             kid = Some(index);
                         } else {
-                            if kid.is_none() && !visited_clean.insert(n) {
-                                break;
+                            if kid.is_none() {
+                                let newly_clean = if use_bitset {
+                                    let idx = n.arena_index();
+                                    let w = idx >> 6;
+                                    let mask = 1u64 << (idx & 63);
+                                    if (clean_bits[w] & mask) != 0 {
+                                        false
+                                    } else {
+                                        clean_bits[w] |= mask;
+                                        true
+                                    }
+                                } else {
+                                    clean_set.insert(n)
+                                };
+                                if !newly_clean {
+                                    break;
+                                }
                             }
                             kid = None;
                         }
@@ -1759,11 +1852,21 @@ impl FunctionReferenceCache {
             let stamps = &compiler.syntactic_scope_cache;
             let bodies = &compiler.function_reference_sites;
             let allow_delegating = *super::DELEGATING_SITES;
-            let waiting: Vec<AtomicU32> =
-                items.iter().map(|item| AtomicU32::new(item.kids)).collect();
-            let done: Vec<OnceLock<DagDone<L>>> = items.iter().map(|_| OnceLock::new()).collect();
 
-            let process_one = |i: u32| -> DagDone<L> {
+            enum DoneStore<'a, L> {
+                Serial(&'a [DagDone<L>]),
+                Parallel(&'a [OnceLock<DagDone<L>>]),
+            }
+            impl<'a, L> DoneStore<'a, L> {
+                #[inline]
+                fn get(&self, idx: usize) -> Option<&'a DagDone<L>> {
+                    match self {
+                        DoneStore::Serial(slice) => slice.get(idx),
+                        DoneStore::Parallel(cells) => cells.get(idx).and_then(OnceLock::get),
+                    }
+                }
+            }
+            let eval_one = |i: u32, store: DoneStore<'_, L>| -> DagDone<L> {
                 let item = &items[i as usize];
                 let fn_node = item.fn_node;
                 let Some(body) = fn_node.get_last_child(ast) else {
@@ -1832,7 +1935,7 @@ impl FunctionReferenceCache {
                                     .map(|&(_, idx)| idx),
                             };
                             let Some(child_leaf) =
-                                kid_idx.and_then(|idx| done[idx].get()?.leaf.as_ref())
+                                kid_idx.and_then(|idx| store.get(idx)?.leaf.as_ref())
                             else {
                                 all_ok = false;
                                 break;
@@ -1851,30 +1954,43 @@ impl FunctionReferenceCache {
                 DagDone { fresh_sites, leaf }
             };
 
-            let work = |_: usize, &leaf: &u32| -> Option<()> {
-                let mut i = leaf;
-                loop {
-                    let res = process_one(i);
-                    let _ = done[i as usize].set(res);
-                    i = items[i as usize].parent;
-                    if i == DAG_NONE || waiting[i as usize].fetch_sub(1, Ordering::AcqRel) != 1 {
-                        return None;
+            let done: Vec<DagDone<L>> = if threads >= 2 {
+                let waiting: Vec<AtomicU32> =
+                    items.iter().map(|item| AtomicU32::new(item.kids)).collect();
+                let done_cells: Vec<OnceLock<DagDone<L>>> =
+                    items.iter().map(|_| OnceLock::new()).collect();
+                let chunk_size = (leaves.len() / (threads * 8)).clamp(16, 64);
+                let chunks: Vec<&[u32]> = leaves.chunks(chunk_size).collect();
+                let work = |_: usize, slice: &&[u32]| -> Option<()> {
+                    for &leaf in *slice {
+                        let mut i = leaf;
+                        loop {
+                            let res = eval_one(i, DoneStore::Parallel(&done_cells));
+                            let _ = done_cells[i as usize].set(res);
+                            i = items[i as usize].parent;
+                            if i == DAG_NONE
+                                || waiting[i as usize].fetch_sub(1, Ordering::AcqRel) != 1
+                            {
+                                break;
+                            }
+                        }
                     }
-                }
-            };
-
-            if threads >= 2 {
-                crate::parallel_parse::run_scoped_indexed(thread_name, threads, &leaves, work);
+                    None
+                };
+                crate::parallel_parse::run_scoped_indexed(thread_name, threads, &chunks, work);
+                done_cells
+                    .into_iter()
+                    .map(|d| d.into_inner().expect("every DAG item is evaluated"))
+                    .collect()
             } else {
-                for &leaf in &leaves {
-                    work(0, &leaf);
+                // `items` is already in bottom-up post-order: evaluate directly with zero atomics.
+                let mut serial_done: Vec<DagDone<L>> = Vec::with_capacity(items.len());
+                for i in 0..items.len() as u32 {
+                    let res = eval_one(i, DoneStore::Serial(&serial_done));
+                    serial_done.push(res);
                 }
-            }
-
-            let done: Vec<DagDone<L>> = done
-                .into_iter()
-                .map(|d| d.into_inner().expect("every DAG item is evaluated"))
-                .collect();
+                serial_done
+            };
             let mut skip_children = vec![false; items.len()];
             let mut keep_leaves = 0usize;
             for i in (0..items.len()).rev() {
@@ -1951,32 +2067,39 @@ impl FunctionReferenceCache {
                         }
                     }
                 }
-                let threads = crate::parallel_parse::parallel_thread_count(dirty.len(), 64, 8);
+                let threads = crate::parallel_parse::parallel_thread_count(dirty.len(), 128, 8);
                 if threads < 2 {
                     return PrecomputeOutput::default();
                 }
                 let ast = &compiler.ast;
                 let allow_delegating = *super::DELEGATING_SITES;
+                let chunks: Vec<&[(NodeId, u32)]> = dirty.chunks(32).collect();
                 let batches = crate::parallel_parse::run_scoped_indexed(
                     "closure-refsites",
                     threads,
-                    &dirty,
-                    |_idx, &(body, stamp)| {
-                        let sites = if allow_delegating {
-                            FunctionBodySites::collect_delegating(ast, body)
-                        } else {
-                            FunctionBodySites::collect(ast, body)
+                    &chunks,
+                    |_idx, slice| {
+                        let mut out = Vec::with_capacity(slice.len());
+                        for &(body, stamp) in *slice {
+                            let sites = if allow_delegating {
+                                FunctionBodySites::collect_delegating(ast, body)
+                            } else {
+                                FunctionBodySites::collect(ast, body)
+                            }
+                            .map(Arc::new);
+                            out.push((body, stamp, sites));
                         }
-                        .map(Arc::new);
-                        Some((body, stamp, sites))
+                        Some(out)
                     },
                 );
                 for batch in batches {
-                    for (_idx, (body, stamp, sites)) in batch {
-                        compiler
-                            .function_reference_sites
-                            .bodies
-                            .insert(body, (stamp, sites));
+                    for (_idx, chunk_out) in batch {
+                        for (body, stamp, sites) in chunk_out {
+                            compiler
+                                .function_reference_sites
+                                .bodies
+                                .insert(body, (stamp, sites));
+                        }
                     }
                 }
                 PrecomputeOutput::default()
@@ -1995,26 +2118,40 @@ impl FunctionReferenceCache {
                 // from this cache's own `last_screen_mark`, so that intervening `SitesOnly` passes
                 // (such as `collapseObjectLiterals`) never steal changed functions.
                 let prev_mark = cache(compiler).last_screen_mark();
+                let prev_node_count = cache(compiler).last_screen_node_count();
                 let evicted_since_mark = cache(compiler).take_evicted_since_mark();
                 let changed_nodes = if !seed_all {
                     prev_mark.and_then(|mark| {
                         let mut structural =
                             SyntacticScopeCache::nodes_changed_since(compiler, &mark, false)?;
-                        if let Some(flags) =
-                            SyntacticScopeCache::nodes_changed_since(compiler, &mark, true)
-                        {
-                            structural.extend(flags);
-                        }
+                        let flags =
+                            SyntacticScopeCache::nodes_changed_since(compiler, &mark, true)?;
+                        structural.extend(flags);
                         structural.extend(evicted_since_mark);
+                        let now_count = compiler.ast.node_count() as usize;
+                        if prev_node_count > 0 && now_count > prev_node_count {
+                            let ast = &compiler.ast;
+                            for idx in prev_node_count..now_count {
+                                let n = NodeId::from_arena_index(idx);
+                                if n.is_function(ast)
+                                    && n.get_parent(ast).is_some()
+                                    && !n.is_from_externs(ast)
+                                {
+                                    structural.push(n);
+                                }
+                            }
+                        }
                         Some(structural)
                     })
                 } else {
                     None
                 };
                 let now_mark = SyntacticScopeCache::change_mark(compiler);
-                cache(compiler).set_last_screen_mark(now_mark);
+                let now_node_count = compiler.ast.node_count() as usize;
+                cache(compiler).set_last_screen_mark(now_mark, now_node_count);
                 SyntacticScopeCache::drain_changes(compiler);
                 let mut kept = std::mem::take(cache(compiler));
+                let incremental_validated = changed_nodes.is_some();
                 let items = match changed_nodes {
                     Some(changed) => changed_functions_and_those_around(
                         &compiler.ast,
@@ -2028,13 +2165,23 @@ impl FunctionReferenceCache {
                         Items::of_post_order(&functions, &split)
                     }
                 };
-                let mut out = PrecomputeOutput::default();
-                // On the compiler thread alone too: a function costs less here than its traversal,
-                // which makes its scopes.
-                let threads = if root_chars < 1_000_000 {
+                let mut out = PrecomputeOutput {
+                    clean_cache_validated: incremental_validated,
+                    ..PrecomputeOutput::default()
+                };
+                // Gate worker threads on actual source volume of the queued items so small ASTs
+                // and tiny incremental batches stay serial with zero thread-spawn overhead.
+                let threads = if root_chars < 1_500_000 || items.len() < 256 {
                     1
                 } else {
-                    crate::parallel_parse::parallel_thread_count(items.len(), 64, 8)
+                    let items_chars = items.top_level_chars(&compiler.ast);
+                    crate::parallel_parse::parallel_thread_count_for_chars(
+                        items.len(),
+                        128,
+                        items_chars,
+                        500_000,
+                        8,
+                    )
                 };
                 let ast_analyzer = InliningBehavior::ast_analyzer_without_types(compiler);
                 let outcome = TreeScreener {
@@ -2051,6 +2198,7 @@ impl FunctionReferenceCache {
                     delegating: *super::DELEGATING_SITES,
                 }
                 .run(&items, threads);
+                kept.reserve_entries(outcome.screened.len());
                 *cache(compiler) = kept;
                 let bodies = &mut compiler.function_reference_sites.bodies;
                 bodies.reserve(outcome.sites.len());
@@ -2074,14 +2222,14 @@ impl FunctionReferenceCache {
                 let mut out = PrecomputeOutput::default();
                 let precomputed = mode == ParallelAnalysisMode::On || verify_force_small;
                 out.infer_leaves_precomputed = precomputed;
-                let threads = if root_chars >= 1_000_000 {
-                    crate::parallel_parse::parallel_thread_count(post_order.len(), 64, 8)
+                let threads = if root_chars < 1_500_000 {
+                    1
                 } else {
                     crate::parallel_parse::parallel_thread_count_for_chars(
                         post_order.len(),
-                        64,
+                        256,
                         root_chars,
-                        250_000,
+                        750_000,
                         8,
                     )
                 };
@@ -2113,14 +2261,14 @@ impl FunctionReferenceCache {
                 let post_order =
                     collect_all_functions_in_post_order_with_iifes(&compiler.ast, root, true);
                 let mut out = PrecomputeOutput::default();
-                let threads = if root_chars >= 1_000_000 {
-                    crate::parallel_parse::parallel_thread_count(post_order.len(), 64, 8)
+                let threads = if root_chars < 1_500_000 {
+                    1
                 } else {
                     crate::parallel_parse::parallel_thread_count_for_chars(
                         post_order.len(),
-                        64,
+                        256,
                         root_chars,
-                        250_000,
+                        750_000,
                         8,
                     )
                 };

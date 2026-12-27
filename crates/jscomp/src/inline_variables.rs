@@ -386,9 +386,6 @@ impl InlineVarsCleanCache {
         match &self.env {
             Some(prev) if prev.structural_matches(&key) => {
                 if !prev.side_effect_matches(&key) {
-                    // Rust-only (performance divergence): retain flag-insensitive clean subtrees
-                    // (`screened_kind == 1 | 2`) across `accessor_summary` / `RegExp` updates so
-                    // `GatherGetterAndSetterProperties` does not force re-screening 50K+ functions.
                     self.clean_leaves.clear();
                     self.clean_locals_only_global_fns
                         .retain(|_, e| !e.flag_sensitive);
@@ -537,23 +534,18 @@ impl CompilerPass for InlineVariables {
             callback.order_free_global_functions();
         }
         CompilerPass::process(&mut callback, compiler, externs, root);
-        compiler.inline_vars_clean_cache.expert_counts[expert_mode_idx] =
-            Some(callback.into_behavior().experts.len());
+        let beh = callback.into_behavior();
+        compiler.inline_vars_clean_cache.expert_counts[expert_mode_idx] = Some(beh.experts.len());
     }
 }
 
 /// Responsible for analyzing a variable to determine if it can be inlined.
 ///
-/// Java's abstract `VarExpert` with its two canonical anonymous instances and
-/// `StandardVarExpert` (here an index into the behavior's expert arena).
+/// Java's `StandardVarExpert` (here an index into the behavior's expert arena); negative cases
+/// (`NO_INLINE_SELF_OR_ALIASES_EXPERT`, `NO_INLINE_SELF_ALIASES_OK_EXPERT`) are returned directly
+/// as `InlineVarAnalysis` by `try_fast_negative_analysis`.
 #[derive(Debug, Clone, Copy)]
-enum VarExpert {
-    /// `NO_INLINE_SELF_OR_ALIASES_EXPERT`
-    NoInlineSelfOrAliases,
-    /// `NO_INLINE_SELF_ALIASES_OK_EXPERT`
-    NoInlineSelfAliasesOk,
-    Standard(usize),
-}
+struct VarExpert(usize);
 
 /// The result of analyzing a variable to see if it can be inlined.
 #[derive(Debug, Clone, Copy)]
@@ -772,6 +764,10 @@ pub(crate) struct InliningBehavior {
 }
 
 impl Behavior for InliningBehavior {
+    fn allows_pass_over(&self) -> bool {
+        true
+    }
+
     fn needs_variable(&mut self, compiler: &AbstractCompiler, var: VarId) -> bool {
         match *SKIP_EXTERN_MODE {
             SkipExternMode::On => !self.should_skip_extern_or_exported(compiler, var),
@@ -1445,6 +1441,9 @@ impl InliningBehavior {
             self.vars_in_this_scope_may_be_modified_using_arguments(compiler, scope, reference_map);
         let mut vars = std::mem::take(&mut self.scope_vars);
         scope.collect_declared_vars(compiler, &mut vars);
+        let experts_start = self.experts.len();
+        let retry_handlers_before = self.var_to_alias_retry_handlers_map.len();
+        let mut pushed_retry_handler = false;
         // Rust-only (performance divergence): room for an analysis per var of the scope, so that
         // the tables are not copied each time they double in a large (global) scope; only
         // capacity changes.
@@ -1452,6 +1451,7 @@ impl InliningBehavior {
             .reserve(vars.len());
         for &v in &vars {
             if track_checked_decls
+                && !self.current_scope_did_inline
                 && !self.exit_report.flag_sensitive
                 && let Some(name_node) = v.get_node(compiler)
                 && !name_node
@@ -1466,44 +1466,64 @@ impl InliningBehavior {
                     self.checked_decls_scratch.clear();
                 }
             }
-            let reference_info = reference_map.shared_references(v);
+            let refs_opt = reference_map.get_references(v);
             if !nested_outer_dep
                 && let Some(fn_scope) = nested_fn_scope
-                && let Some(refs) = reference_info.as_deref()
+                && let Some(refs) = refs_opt
                 && Self::has_name_assignment_from_outside(compiler, scope, fn_scope, refs)
             {
                 nested_outer_dep = true;
             }
             if !had_outer_dep {
                 if let Some((_, _, fn_scope)) = track_body
-                    && let Some(refs) = reference_info.as_deref()
+                    && let Some(refs) = refs_opt
                     && Self::has_outer_name_assignment(compiler, scope, fn_scope, refs)
                 {
                     had_outer_dep = true;
                 } else if let Some(pending) = &pending_for_fn
-                    && let Some(refs) = reference_info.as_deref()
+                    && let Some(refs) = refs_opt
                     && Self::has_outer_name_assignment(compiler, pending.body_scope, scope, refs)
                 {
                     had_outer_dep = true;
                 }
             }
-            let expert = self.create_var_expert(
-                compiler,
-                v,
-                reference_info,
-                may_be_a_parameter_modified_via_arguments,
-            );
-            if *SKIP_EXTERN_MODE == SkipExternMode::Verify
-                && self.should_skip_extern_or_exported(compiler, v)
-            {
-                assert!(
-                    matches!(expert, VarExpert::NoInlineSelfOrAliases),
-                    "CLOSURE_RS_INLINE_VARS_SKIP_EXTERN=verify: skipped var {} produced {:?} instead of NoInlineSelfOrAliases",
-                    v.to_string(compiler),
-                    expert
+            let (expert_opt, analysis) = if let Some(fast_analysis) = self
+                .try_fast_negative_analysis(
+                    compiler,
+                    v,
+                    refs_opt,
+                    may_be_a_parameter_modified_via_arguments,
+                ) {
+                if *SKIP_EXTERN_MODE == SkipExternMode::Verify
+                    && self.should_skip_extern_or_exported(compiler, v)
+                {
+                    assert!(
+                        matches!(fast_analysis, InlineVarAnalysis::NoInlineSelfOrAliases),
+                        "CLOSURE_RS_INLINE_VARS_SKIP_EXTERN=verify: skipped var {} produced {:?} instead of NoInlineSelfOrAliases",
+                        v.to_string(compiler),
+                        fast_analysis
+                    );
+                }
+                (None, fast_analysis)
+            } else {
+                if *SKIP_EXTERN_MODE == SkipExternMode::Verify
+                    && self.should_skip_extern_or_exported(compiler, v)
+                {
+                    panic!(
+                        "CLOSURE_RS_INLINE_VARS_SKIP_EXTERN=verify: skipped var {} reached StandardVarExpert",
+                        v.to_string(compiler),
+                    );
+                }
+                let reference_info = reference_map.shared_references(v);
+                let expert = self.create_var_expert_checked(
+                    compiler,
+                    v,
+                    reference_info.expect("refs_opt was Some"),
+                    may_be_a_parameter_modified_via_arguments,
                 );
-            }
-            let analysis = self.analyze(compiler, expert);
+                let analysis = self.analyze(compiler, expert);
+                (Some(expert), analysis)
+            };
             if *SKIP_EXTERN_MODE == SkipExternMode::Verify
                 && self.verify_read_saturated.contains(&v)
             {
@@ -1516,7 +1536,8 @@ impl InliningBehavior {
             }
             if analysis.should_wait_for_aliased_var() {
                 // We need to wait for the aliased variable to be handled.
-                let retry_handler = AliasInlineRetryHandler::new(v, expert);
+                let retry_handler =
+                    AliasInlineRetryHandler::new(v, expert_opt.expect("VarIsAlias has expert"));
                 let aliased_var = analysis.get_aliased_var();
                 if aliased_var.is_global(compiler) {
                     if let Some(frame) = self.global_fn_stack.last_mut() {
@@ -1559,6 +1580,7 @@ impl InliningBehavior {
                     );
                 } else {
                     // wait for completion of the aliased Var
+                    pushed_retry_handler = true;
                     self.var_to_alias_retry_handlers_map
                         .entry(VarKey::of(compiler, aliased_var))
                         .or_default()
@@ -1577,6 +1599,15 @@ impl InliningBehavior {
             }
         }
         self.scope_vars = vars;
+        // Rust-only (performance divergence): if this scope neither registered a new waiting alias
+        // nor retained any outer-scope alias handlers referencing newly created experts, release
+        // this scope's temporary `StandardVarExpert`s immediately so `self.experts` stays L1-warm
+        // and does not retain `Rc<ReferenceCollection>`s for tens of thousands of completed scopes.
+        if !pushed_retry_handler
+            && self.var_to_alias_retry_handlers_map.len() <= retry_handlers_before
+        {
+            self.experts.truncate(experts_start);
+        }
 
         if let Some(fn_scope) = nested_fn_scope
             && (self.current_scope_did_inline || nested_outer_dep)
@@ -1765,19 +1796,11 @@ impl InliningBehavior {
 
     /// Called to conduct the initial analysis.
     // port: InlineVariables.VarExpert#analyze
-    // port: InlineVariables.NO_INLINE_SELF_OR_ALIASES_EXPERT#analyze
-    // port: InlineVariables.NO_INLINE_SELF_ALIASES_OK_EXPERT#analyze
     fn analyze(&mut self, compiler: &mut AbstractCompiler, expert: VarExpert) -> InlineVarAnalysis {
-        match expert {
-            VarExpert::NoInlineSelfOrAliases => InlineVarAnalysis::NoInlineSelfOrAliases,
-            VarExpert::NoInlineSelfAliasesOk => InlineVarAnalysis::NoInlineSelfAliasesOk,
-            VarExpert::Standard(index) => {
-                let mut expert = self.experts[index].borrow_mut();
-                let analysis = expert.analyze(compiler);
-                expert.report_alias_lookup(&mut self.exit_report);
-                analysis
-            }
-        }
+        let mut expert = self.experts[expert.0].borrow_mut();
+        let analysis = expert.analyze(compiler);
+        expert.report_alias_lookup(&mut self.exit_report);
+        analysis
     }
 
     /// Called for a Var that is an alias after the original variable is handled.
@@ -1789,59 +1812,31 @@ impl InliningBehavior {
         aliased_var: VarId,
         aliased_var_analysis: InlineVarAnalysis,
     ) -> InlineVarAnalysis {
-        match expert {
-            VarExpert::Standard(index) => {
-                let analysis = self.experts[index]
-                    .borrow_mut()
-                    .reanalyze_after_aliased_var(
-                        compiler,
-                        aliased_var,
-                        aliased_var_analysis,
-                        &self.experts,
-                    );
-                self.experts[index]
-                    .borrow_mut()
-                    .report_alias_lookup(&mut self.exit_report);
-                analysis
-            }
-            VarExpert::NoInlineSelfOrAliases | VarExpert::NoInlineSelfAliasesOk => {
-                panic!("not waiting for an aliased variable")
-            }
-        }
+        let analysis = self.experts[expert.0]
+            .borrow_mut()
+            .reanalyze_after_aliased_var(
+                compiler,
+                aliased_var,
+                aliased_var_analysis,
+                &self.experts,
+            );
+        self.experts[expert.0]
+            .borrow_mut()
+            .report_alias_lookup(&mut self.exit_report);
+        analysis
     }
 
-    /// Creates a VarExpert object appropriate for the given variable.
-    // port: InlineVariables.InliningBehavior#createVarExpert
-    fn create_var_expert(
+    /// Rust-only (performance divergence): memoized `(is_exported, is_property_rename_function)`
+    /// lookup shared by `try_fast_negative_analysis` and `create_var_expert`.
+    #[inline]
+    fn check_convention_export_and_prop_rename(
         &mut self,
-        compiler: &mut AbstractCompiler,
+        compiler: &AbstractCompiler,
         v: VarId,
-        reference_info: Option<Rc<ReferenceCollection>>,
-        may_be_a_parameter_modified_via_arguments: bool,
-    ) -> VarExpert {
-        let Some(reference_info) = reference_info else {
-            // If we couldn't collect any reference info, don't try to inline and assume it's
-            // unsafe to inline aliases of this variable, too.
-            return VarExpert::NoInlineSelfOrAliases;
-        };
-
-        let is_declared_or_inferred_constant = v.is_declared_or_inferred_const(compiler);
-        if !is_declared_or_inferred_constant && self.mode == Mode::CONSTANTS_ONLY {
-            // If we're only inlining constants, then we shouldn't inline an alias.
-            return VarExpert::NoInlineSelfOrAliases;
-        }
-
-        if v.is_extern(compiler) {
-            // TODO(bradfordcsmith): Extern variables are generally unsafe to inline.
-            return VarExpert::NoInlineSelfOrAliases;
-        }
-
+    ) -> (bool, bool) {
         let is_local = v.is_local(compiler);
         let name_node = check_not_null!(v.get_name_node(compiler));
-        // Rust-only (performance divergence): memoize `is_exported` (when pure) and
-        // `is_property_rename_function` per unique `Token::NAME` spelling to avoid per-var
-        // `JsString` clones and virtual `CodingConvention` dispatch across ~100k local vars.
-        let (is_exported, is_prop_rename) = if name_node.is_name(compiler) {
+        if name_node.is_name(compiler) {
             let spelling = &v.var_data(compiler).name;
             if let Some(&bits) = self.name_convention_cache.get(spelling) {
                 let exported = if self.export_tests_are_pure {
@@ -1874,26 +1869,160 @@ impl InliningBehavior {
                 cc.is_exported(&v.var_data(compiler).name, is_local),
                 cc.is_property_rename_function(compiler, name_node),
             )
+        }
+    }
+
+    /// Rust-only (performance divergence): fast negative analysis on a borrowed
+    /// `&ReferenceCollection` before cloning `Rc<ReferenceCollection>` or allocating a
+    /// `StandardVarExpert`. Returns `Some(analysis)` only when `create_var_expert` + `analyze`
+    /// produce an identical (or observationally equivalent) negative analysis with identical
+    /// `exit_report` flags.
+    fn try_fast_negative_analysis(
+        &mut self,
+        compiler: &AbstractCompiler,
+        v: VarId,
+        refs_opt: Option<&ReferenceCollection>,
+        may_be_a_parameter_modified_via_arguments: bool,
+    ) -> Option<InlineVarAnalysis> {
+        let Some(refs) = refs_opt else {
+            return Some(InlineVarAnalysis::NoInlineSelfOrAliases);
         };
-
+        let is_const = v.is_declared_or_inferred_const(compiler);
+        if !is_const && self.mode == Mode::CONSTANTS_ONLY {
+            return Some(InlineVarAnalysis::NoInlineSelfOrAliases);
+        }
+        if v.is_extern(compiler) {
+            return Some(InlineVarAnalysis::NoInlineSelfOrAliases);
+        }
+        let (is_exported, is_prop_rename) =
+            self.check_convention_export_and_prop_rename(compiler, v);
         if is_exported {
-            // If the variable is exported, it might be assigned a new value by code we cannot
-            // see, so aliases to it are creating snapshots of its state.
-            // We cannot inline this variable or its aliases.
-            return VarExpert::NoInlineSelfOrAliases;
+            return Some(InlineVarAnalysis::NoInlineSelfOrAliases);
         }
-
         if is_prop_rename {
-            // It's not terribly likely that anything creates an alias of our special property
-            // rename function, but its value never changes, so it should be safe to inline
-            // aliases to it.
-            return VarExpert::NoInlineSelfAliasesOk;
+            return Some(InlineVarAnalysis::NoInlineSelfAliasesOk);
         }
 
+        // Plain parameter or catch binding (mirrors `StandardVarExpert::analyze`).
+        let first = refs.references[0].get_node();
+        if first.is_name(compiler)
+            && let Some(parent) = first.get_parent(compiler)
+        {
+            if parent.is_param_list(compiler) {
+                if may_be_a_parameter_modified_via_arguments
+                    || self.mode == Mode::CONSTANTS_ONLY
+                    || refs.references[1..]
+                        .iter()
+                        .any(|r| r.is_lvalue(compiler) || r.is_initializing_declaration(compiler))
+                {
+                    return Some(InlineVarAnalysis::NoInlineSelfOrAliases);
+                }
+                return Some(InlineVarAnalysis::NoInlineSelfAliasesOk);
+            }
+            if parent.is_catch(compiler) {
+                if may_be_a_parameter_modified_via_arguments
+                    || self.mode == Mode::CONSTANTS_ONLY
+                    || refs.references[1..]
+                        .iter()
+                        .any(|r| r.is_lvalue(compiler) || r.is_initializing_declaration(compiler))
+                {
+                    return Some(InlineVarAnalysis::NoInlineSelfOrAliases);
+                }
+                return None;
+            }
+        }
+
+        if has_no_inline_annotation(compiler, v) {
+            self.exit_report.flag_sensitive = true;
+            if may_be_a_parameter_modified_via_arguments || self.mode == Mode::CONSTANTS_ONLY {
+                return Some(InlineVarAnalysis::NoInlineSelfOrAliases);
+            }
+            return None;
+        }
+
+        if self.mode == Mode::CONSTANTS_ONLY {
+            let init_val = refs
+                .initializing_constant_index(compiler)
+                .and_then(|i| refs.references[i].get_assigned_value(compiler));
+            if !init_val.is_some_and(|val| NodeUtil::is_immutable_value(compiler, val)) {
+                return Some(InlineVarAnalysis::NoInlineSelfOrAliases);
+            }
+            return None;
+        }
+
+        // `Mode::ALL`: >= 2 assignments can neither be inlined nor safely inline aliases.
+        let has_multiple_assigns = refs
+            .references
+            .iter()
+            .filter(|r| r.is_lvalue(compiler) || r.is_initializing_declaration(compiler))
+            .nth(1)
+            .is_some();
+        if has_multiple_assigns {
+            return Some(InlineVarAnalysis::NoInlineSelfOrAliases);
+        }
+
+        // `Mode::ALL`: single-reference var (zero reads, so nothing can alias it; not inlinable
+        // unless it is an immutable constant or a `NAME` alias).
+        if refs.references.len() == 1 {
+            let init_val = refs.references[0].get_assigned_value(compiler);
+            let could_be_alias = init_val.is_some_and(|val| val.is_name(compiler));
+            let could_be_const_imm =
+                is_const && init_val.is_some_and(|val| NodeUtil::is_immutable_value(compiler, val));
+            if !could_be_alias && !could_be_const_imm {
+                return Some(InlineVarAnalysis::NoInlineSelfOrAliases);
+            }
+            return None;
+        }
+
+        // `Mode::ALL`: single initializing declaration of a non-immutable, non-`this`, non-`NAME`
+        // value with >= 2 reads (or 1 read in a different basic block) can never be inlined. When
+        // its declaration block dominates `v`'s entire hoist scope (global root or top-level of a
+        // function/IIFE), `is_well_defined_assigned_once` is guaranteed true (so aliases are safe
+        // unless `may_be_a_parameter_modified_via_arguments`).
+        let r0 = &refs.references[0];
+        if r0.is_initializing_declaration(compiler)
+            && let Some(val) = r0.get_assigned_value(compiler)
+            && !val.is_name(compiler)
+            && !val.is_this(compiler)
+            && !NodeUtil::is_immutable_value(compiler, val)
+        {
+            let num_reads = refs.references.len() - 1;
+            let cannot_single_inline = num_reads >= 2
+                || !same_basic_block(r0.get_basic_block(), refs.references[1].get_basic_block());
+            if cannot_single_inline {
+                if may_be_a_parameter_modified_via_arguments {
+                    return Some(InlineVarAnalysis::NoInlineSelfOrAliases);
+                }
+                if let Some(b0) = r0.get_basic_block() {
+                    let well_defined_assigned_once = b0.get_parent().is_none()
+                        || (b0.is_function()
+                            && v.get_scope(compiler)
+                                .get_closest_hoist_scope(compiler)
+                                .is_some_and(|hs| b0.get_root() == hs.get_root_node(compiler)));
+                    if well_defined_assigned_once {
+                        return Some(InlineVarAnalysis::NoInlineSelfAliasesOk);
+                    }
+                }
+            }
+        }
+
+        None
+    }
+
+    /// Creates a `StandardVarExpert` after `try_fast_negative_analysis` has already verified
+    /// non-extern, non-exported, non-property-rename, and mode compatibility.
+    // port: InlineVariables.InliningBehavior#createVarExpert
+    fn create_var_expert_checked(
+        &mut self,
+        compiler: &mut AbstractCompiler,
+        v: VarId,
+        reference_info: Rc<ReferenceCollection>,
+        may_be_a_parameter_modified_via_arguments: bool,
+    ) -> VarExpert {
         let init_data = VarExpertInitData {
             v,
             reference_info,
-            is_declared_or_inferred_constant,
+            is_declared_or_inferred_constant: v.is_declared_or_inferred_const(compiler),
             may_be_a_parameter_modified_via_arguments,
         };
 
@@ -1901,7 +2030,7 @@ impl InliningBehavior {
         self.experts.push(RefCell::new(StandardVarExpert::new(
             init_data, self.mode, index,
         )));
-        VarExpert::Standard(index)
+        VarExpert(index)
     }
 
     /// True if `arguments_node` is a use of `arguments` we know won't modify any parameter
@@ -2366,7 +2495,9 @@ impl HandledVarAnalyses {
         self.scope_root = None;
         self.has_other_scope_entries = false;
         self.pending.clear();
-        self.indexed.clear();
+        if !self.indexed.is_empty() {
+            self.indexed.clear();
+        }
     }
 
     #[inline]
@@ -2374,18 +2505,14 @@ impl HandledVarAnalyses {
         self.scope_root = Some(scope_root);
     }
 
-    /// Room for `vars` more analyses. An empty table too small is made anew rather than grown
-    /// (growing copies the whole old block, though nothing in it is kept).
+    /// Room for `vars` more analyses. Only reserves `pending` eagerly; `indexed` is reserved
+    /// lazily in `get()` when a scope actually resolves an alias, avoiding allocating and clearing
+    /// large hash tables on scopes with zero alias lookups.
     fn reserve(&mut self, vars: usize) {
         if self.pending.is_empty() && self.pending.capacity() < vars {
             self.pending = Vec::with_capacity(vars);
         } else {
             self.pending.reserve(vars);
-        }
-        if self.indexed.is_empty() && self.indexed.capacity() < vars {
-            self.indexed = LookupMap::with_capacity(vars);
-        } else {
-            self.indexed.reserve(vars);
         }
     }
 
@@ -2413,9 +2540,17 @@ impl HandledVarAnalyses {
         {
             return None;
         }
-        for (completed, analysis) in self.pending.drain(..) {
-            self.indexed
-                .insert(VarKey::of(compiler, completed), analysis);
+        if !self.pending.is_empty() {
+            let need = self.pending.len();
+            if self.indexed.is_empty() && self.indexed.capacity() < need {
+                self.indexed = LookupMap::with_capacity(need);
+            } else {
+                self.indexed.reserve(need);
+            }
+            for (completed, analysis) in self.pending.drain(..) {
+                self.indexed
+                    .insert(VarKey::of(compiler, completed), analysis);
+            }
         }
         self.indexed.get(&VarKey::of(compiler, var)).copied()
     }
@@ -2710,6 +2845,40 @@ impl StandardVarExpert {
             // If we're in constants-only mode, don't run more aggressive
             // inlining heuristics. See InlineConstantsTest.
             return self.get_negative_inline_var_analysis();
+        }
+
+        // Rust-only (performance divergence): a variable with >= 2 assignments (or a non-constant
+        // not-well-defined variable that cannot single-read inline) can never be inlined and is
+        // never safe to inline aliases of, regardless of what happens to any aliased outer var.
+        // Returning `NoInlineSelfOrAliases` directly avoids an outer-scope alias lookup that would
+        // otherwise dirty enclosing `CleanSubtreeCache` frames and retain retry handlers until the
+        // outer scope exits.
+        if init_value.is_some_and(|val| val.is_name(compiler)) {
+            let has_multiple_assigns = self
+                .references()
+                .iter()
+                .filter(|r| r.is_lvalue(compiler) || r.is_initializing_declaration(compiler))
+                .nth(1)
+                .is_some();
+            if has_multiple_assigns {
+                return InlineVarAnalysis::NoInlineSelfOrAliases;
+            }
+            if !self.is_declared_or_inferred_constant
+                && !self.is_well_defined(compiler)
+                && let Some(init_idx) = initialization
+            {
+                let first_read = if init_idx == self.declaration { 1 } else { 2 };
+                let num_reads = self.references().len().saturating_sub(first_read);
+                if num_reads >= 2
+                    || (num_reads == 1
+                        && !same_basic_block(
+                            self.reference(self.declaration).get_basic_block(),
+                            self.reference(init_idx).get_basic_block(),
+                        ))
+                {
+                    return InlineVarAnalysis::NoInlineSelfOrAliases;
+                }
+            }
         }
 
         let is_alias = initial_value_analysis.is_alias(compiler, self.v);

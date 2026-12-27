@@ -197,6 +197,16 @@ struct ScreenScratch {
     slot_to_local: Vec<u32>,
     refs: Vec<Vec<(NodeId, u32)>>,
     blocks: Vec<u32>,
+    names: Vec<NodeId>,
+    absent: Vec<NodeId>,
+    pending: Vec<NodeId>,
+    free_blocks: Vec<(NodeId, u32)>,
+    free: Vec<(NodeId, u32, u32)>,
+}
+
+thread_local! {
+    static LEAF_SCRATCH: std::cell::Cell<Option<Box<ScreenScratch>>> =
+        const { std::cell::Cell::new(None) };
 }
 
 /// The binding of each spelling of the body of the leaf function `fn_node` (see `may_screen`)
@@ -223,21 +233,47 @@ fn screen(
     }
     let is_arrow = fn_node.is_arrow_function(ast);
     let params = fn_node.get_second_child(ast)?;
-    let mut param_names: Vec<&JsString> = Vec::new();
+    let mut param_inline: [Option<&JsString>; 8] = [None; 8];
+    let mut param_len = 0usize;
+    let mut param_spill: Vec<&JsString> = Vec::new();
     let mut param = params.get_first_child(ast);
     while let Some(p) = param {
         let spelling = param_name(ast, p)?.get_string_ref(ast);
-        if ImplicitVar::of(spelling).is_some() || param_names.contains(&spelling) {
+        if ImplicitVar::of(spelling).is_some() {
             return None;
         }
-        param_names.push(spelling);
+        if param_spill.is_empty() {
+            if param_inline[..param_len].contains(&Some(spelling)) {
+                return None;
+            }
+            if param_len < param_inline.len() {
+                param_inline[param_len] = Some(spelling);
+                param_len += 1;
+            } else {
+                param_spill.reserve(16);
+                for p in param_inline.into_iter().flatten() {
+                    param_spill.push(p);
+                }
+                param_spill.push(spelling);
+            }
+        } else {
+            if param_spill.contains(&spelling) {
+                return None;
+            }
+            param_spill.push(spelling);
+        }
         param = p.get_next(ast);
     }
 
     let mut bindings = Vec::with_capacity(sites.first_names.len());
     for &first in &sites.first_names {
         let spelling = first.get_string_ref(ast);
-        bindings.push(if param_names.contains(&spelling) {
+        let is_param = if param_spill.is_empty() {
+            param_len > 0 && param_inline[..param_len].contains(&Some(spelling))
+        } else {
+            param_spill.contains(&spelling)
+        };
+        bindings.push(if is_param {
             Binding::Param
         } else if let Some(implicit) = ImplicitVar::of(spelling) {
             // A plain function makes its own `arguments`, which a reference names without
@@ -271,11 +307,7 @@ fn screen(
         return Some((bindings, Box::new([]), false));
     }
 
-    thread_local! {
-        static SCRATCH: std::cell::Cell<Option<ScreenScratch>> =
-            const { std::cell::Cell::new(None) };
-    }
-    let mut scratch = SCRATCH.take().unwrap_or_default();
+    let mut scratch = LEAF_SCRATCH.take().unwrap_or_default();
     scratch.slot_to_local.clear();
     scratch.slot_to_local.resize(bindings.len(), u32::MAX);
     let mut screened_decls = Vec::with_capacity(declared_count);
@@ -290,7 +322,7 @@ fn screen(
     if kind == LeafScreen::InlineVariablesConstantsOnly
         && !screened_decls.iter().any(|&(_, is_const)| is_const)
     {
-        SCRATCH.set(Some(scratch));
+        LEAF_SCRATCH.set(Some(scratch));
         return Some((bindings, screened_decls.into_boxed_slice(), false));
     }
     if scratch.refs.len() < declared_count {
@@ -335,34 +367,18 @@ fn screen(
 
     let mut flag_sensitive = false;
     if ok {
-        let body = fn_node.get_last_child(ast);
-        let is_local = |name: NodeId| {
-            let spelling = name.get_string_ref(ast);
-            let slot = sites
-                .first_names
-                .iter()
-                .position(|n| n.get_string_ref(ast) == spelling);
-            match slot.map(|slot| bindings[slot]) {
-                None | Some(Binding::Free) => false,
-                Some(Binding::Param) => true,
-                Some(Binding::Declared(declaration)) => {
-                    let statement = declaration.get_parent(ast);
-                    statement.is_some_and(|s| s.is_var(ast) || s.get_parent(ast) == body)
-                }
-            }
-        };
         ok = screened_decls
             .iter()
             .zip(&scratch.refs)
             .all(|(&(_, is_const), refs)| {
-                is_refused_in(ast, env, is_const, refs, &is_local, &mut flag_sensitive)
+                is_refused_in(ast, env, is_const, refs, &mut flag_sensitive)
             });
     }
 
     if scratch.refs.len() > 64 {
         scratch.refs.truncate(64);
     }
-    SCRATCH.set(Some(scratch));
+    LEAF_SCRATCH.set(Some(scratch));
 
     if !ok {
         return None;
@@ -387,10 +403,11 @@ fn free_sites(
     resolves: Option<&[bool]>,
 ) -> Option<FreeSites> {
     let body = fn_node.get_last_child(ast)?;
-    // Rust-only (performance divergence): slots are dense and already in first
-    // reference order. Map each spelling once, keeping the order of both lists.
-    let mut names = Vec::new();
-    let mut absent = Vec::new();
+    // Rust-only (performance divergence): reuse thread-local scratch buffers so 50K+ leaf
+    // functions do not heap-allocate intermediate Vecs before boxing exact slices.
+    let mut scratch = LEAF_SCRATCH.take().unwrap_or_default();
+    scratch.names.clear();
+    scratch.absent.clear();
     // u32::MAX marks a slot without a resolved free name. Small bodies need
     // no temporary heap allocation for this table.
     let mut local = [u32::MAX; 16];
@@ -401,34 +418,47 @@ fn free_sites(
         spill = vec![u32::MAX; bindings.len()];
         &mut spill[..]
     };
+    let mut failed = false;
     for (slot, (&name, &binding)) in sites.first_names.iter().zip(bindings).enumerate() {
         if binding != Binding::Free {
             continue;
         }
         if resolves.is_some_and(|resolved| !resolved[slot]) {
-            absent.push(name);
+            scratch.absent.push(name);
             continue;
         }
-        let index = u32::try_from(names.len()).ok()?;
+        let Ok(index) = u32::try_from(scratch.names.len()) else {
+            failed = true;
+            break;
+        };
         if index & FREE_SITE_LVALUE_BIT != 0 {
-            return None;
+            failed = true;
+            break;
         }
         remap[slot] = index;
-        names.push(name);
+        scratch.names.push(name);
     }
-    if names.is_empty() {
-        return Some(FreeSites {
-            absent_names: absent.into_boxed_slice(),
+    if failed {
+        LEAF_SCRATCH.set(Some(scratch));
+        return None;
+    }
+    if scratch.names.is_empty() {
+        let out = FreeSites {
+            absent_names: scratch.absent.as_slice().into(),
             ..Default::default()
-        });
+        };
+        LEAF_SCRATCH.set(Some(scratch));
+        return Some(out);
     }
     // The function and body now have at least one free reference. Add each
     // nested block at its first retained reference. The pending stack holds
     // only the innermost blocks that do not yet have one.
-    let mut pending = Vec::new();
-    let mut blocks = vec![(fn_node, BASE), (body, 0)];
+    scratch.pending.clear();
+    scratch.free_blocks.clear();
+    scratch.free_blocks.push((fn_node, BASE));
+    scratch.free_blocks.push((body, 0));
+    scratch.free.clear();
     let mut parent = 1u32;
-    let mut free = Vec::new();
     let mut lvalue_slot_mask = 0u64;
     for site in &sites.sites {
         match site.decode() {
@@ -437,13 +467,19 @@ fn free_sites(
                 if index == u32::MAX {
                     continue;
                 }
-                if !pending.is_empty() {
-                    for &root in &pending {
-                        let i = u32::try_from(blocks.len()).ok()?;
-                        blocks.push((root, parent));
+                if !scratch.pending.is_empty() {
+                    for &root in &scratch.pending {
+                        let Ok(i) = u32::try_from(scratch.free_blocks.len()) else {
+                            failed = true;
+                            break;
+                        };
+                        scratch.free_blocks.push((root, parent));
                         parent = i;
                     }
-                    pending.clear();
+                    if failed {
+                        break;
+                    }
+                    scratch.pending.clear();
                 }
                 let packed_index = if Reference::is_lvalue_node(ast, name) {
                     lvalue_slot_mask |= 1u64 << (index as usize).min(63);
@@ -451,28 +487,33 @@ fn free_sites(
                 } else {
                     index
                 };
-                free.push((name, packed_index, parent));
+                scratch.free.push((name, packed_index, parent));
             }
-            SiteKind::EnterBlock(n) => pending.push(n),
+            SiteKind::EnterBlock(n) => scratch.pending.push(n),
             SiteKind::ExitBlock(_) => {
-                if pending.pop().is_none() {
-                    parent = blocks[parent as usize].1;
+                if scratch.pending.pop().is_none() {
+                    parent = scratch.free_blocks[parent as usize].1;
                 }
             }
             SiteKind::EnterEmptyScope(_, _)
             | SiteKind::ExitEmptyScope
             | SiteKind::EnterScope(_)
             | SiteKind::ExitScope => {}
-            SiteKind::Delegate(_) => return None,
+            SiteKind::Delegate(_) => {
+                failed = true;
+                break;
+            }
         }
     }
-    Some(FreeSites {
-        first_names: names.into_boxed_slice(),
-        blocks: blocks.into_boxed_slice(),
-        sites: free.into_boxed_slice(),
-        absent_names: absent.into_boxed_slice(),
+    let out = (!failed).then(|| FreeSites {
+        first_names: scratch.names.as_slice().into(),
+        blocks: scratch.free_blocks.as_slice().into(),
+        sites: scratch.free.as_slice().into(),
+        absent_names: scratch.absent.as_slice().into(),
         lvalue_slot_mask,
-    })
+    });
+    LEAF_SCRATCH.set(Some(scratch));
+    out
 }
 
 /// Rust-only (performance divergence): whether `StandardVarExpert#analyze` in
@@ -502,7 +543,6 @@ fn is_refused(
     ast_analyzer: Option<&AstAnalyzer>,
     is_constant: bool,
     refs: &[(NodeId, u32)],
-    is_local: &dyn Fn(NodeId) -> bool,
     flag_sensitive: &mut bool,
 ) -> Option<bool> {
     let node = |i: usize| refs[i].0;
@@ -524,10 +564,10 @@ fn is_refused(
         if is_constant && NodeUtil::is_immutable_value(ast, value) {
             return Some(false);
         }
-        // An alias is analyzed when the variable it names is done, as another variable then, unless
-        // it is well defined, which takes that it is assigned once. One of a variable of the
-        // function is analyzed before the scopes of the function are left.
-        if value.is_name(ast) && !(is_assigned_twice(ast, refs) && is_local(value)) {
+        // An alias that is assigned twice can never be inlined and is never safe to inline
+        // aliases of, so `StandardVarExpert::analyze` returns `NoInlineSelfOrAliases` immediately
+        // without looking up `value` (even when `value` is declared outside the function).
+        if value.is_name(ast) && !is_assigned_twice(ast, refs) {
             return Some(false);
         }
     }
@@ -694,18 +734,12 @@ pub(super) fn is_refused_in(
     env: ScreenEnv<'_>,
     is_constant: bool,
     refs: &[(NodeId, u32)],
-    is_local: &dyn Fn(NodeId) -> bool,
     flag_sensitive: &mut bool,
 ) -> bool {
     let refused = match env.kind {
-        LeafScreen::InlineVariables => is_refused(
-            ast,
-            env.ast_analyzer,
-            is_constant,
-            refs,
-            is_local,
-            flag_sensitive,
-        ),
+        LeafScreen::InlineVariables => {
+            is_refused(ast, env.ast_analyzer, is_constant, refs, flag_sensitive)
+        }
         LeafScreen::InlineVariablesConstantsOnly => {
             is_refused_constants_only(ast, is_constant, refs)
         }
@@ -724,36 +758,47 @@ pub(super) fn keep_prescreened(
     fn_node: NodeId,
     enclosing: ScopeId,
     screened: Screened,
+    skip_stamp_check: bool,
     resolved_vars: &mut Vec<VarId>,
 ) -> Option<(Arc<FreeSites>, u8)> {
-    if SyntacticScopeCache::deep_function_stamp(compiler, fn_node) != screened.stamp {
+    if !skip_stamp_check
+        && SyntacticScopeCache::deep_function_stamp(compiler, fn_node) != screened.stamp
+    {
         return None;
     }
+    debug_assert_eq!(
+        SyntacticScopeCache::deep_function_stamp(compiler, fn_node),
+        screened.stamp
+    );
     resolved_vars.clear();
-    let mut absent: Vec<bool> = Vec::new();
-    for (slot, &name) in screened.free.first_names.iter().enumerate() {
-        match enclosing.get_var_of_node(compiler, name) {
-            Some(var) => {
-                resolved_vars.push(var);
-                if !absent.is_empty() {
-                    absent.push(false);
-                }
-            }
-            None => {
-                absent.resize(slot, false);
-                absent.push(true);
-            }
-        }
-    }
-    for &name in &screened.free.absent_names {
-        if enclosing.get_var_of_node(compiler, name).is_some() {
-            return None;
-        }
-    }
-    let free = if absent.is_empty() {
+    let free = if screened.free.first_names.is_empty() && screened.free.absent_names.is_empty() {
         screened.free
     } else {
-        screened.free.without(&absent)
+        let mut absent: Vec<bool> = Vec::new();
+        for (slot, &name) in screened.free.first_names.iter().enumerate() {
+            match enclosing.get_var_of_node(compiler, name) {
+                Some(var) => {
+                    resolved_vars.push(var);
+                    if !absent.is_empty() {
+                        absent.push(false);
+                    }
+                }
+                None => {
+                    absent.resize(slot, false);
+                    absent.push(true);
+                }
+            }
+        }
+        for &name in &screened.free.absent_names {
+            if enclosing.get_var_of_node(compiler, name).is_some() {
+                return None;
+            }
+        }
+        if absent.is_empty() {
+            screened.free
+        } else {
+            screened.free.without(&absent)
+        }
     };
     debug_assert_eq!(resolved_vars.len(), free.first_names.len());
     let screened_kind = CleanSubtreeCache::screened_kind(screened.flag_sensitive, &screened.decls);
