@@ -50,10 +50,81 @@ use crate::{
     type_string_builder::{TypeStringBuilder, TypeStringItem},
 };
 use closure_rhino::{js_string::JsString, node::Ast};
+use std::ops::Deref;
+use std::sync::Arc;
+
+const INLINE_PARAM_CAP: usize = 4;
+
+/// Rust-only (performance divergence): stack-inlined parameter storage for up to 4 parameters
+/// (covering ~98% of JS functions without heap allocation), spilling larger parameter lists to
+/// `Arc<[Parameter]>` so cloning to release `&mut JSTypeRegistry` never allocates.
+#[derive(Clone, Debug)]
+pub enum ParameterList {
+    Inline {
+        buf: [Parameter; INLINE_PARAM_CAP],
+        len: u8,
+    },
+    Heap(Arc<[Parameter]>),
+}
+
+impl ParameterList {
+    #[inline]
+    pub fn from_vec(params: Vec<Parameter>) -> Self {
+        if params.len() <= INLINE_PARAM_CAP {
+            let mut buf = [Parameter::create(TypeId(0), false, false); INLINE_PARAM_CAP];
+            buf[..params.len()].copy_from_slice(&params);
+            Self::Inline {
+                buf,
+                len: params.len() as u8,
+            }
+        } else {
+            Self::Heap(Arc::from(params))
+        }
+    }
+
+    #[inline]
+    pub fn from_iter_len(len: usize, mut next: impl FnMut() -> Parameter) -> Self {
+        if len <= INLINE_PARAM_CAP {
+            let mut buf = [Parameter::create(TypeId(0), false, false); INLINE_PARAM_CAP];
+            for slot in &mut buf[..len] {
+                *slot = next();
+            }
+            Self::Inline {
+                buf,
+                len: len as u8,
+            }
+        } else {
+            let mut v = Vec::with_capacity(len);
+            for _ in 0..len {
+                v.push(next());
+            }
+            Self::Heap(Arc::from(v))
+        }
+    }
+
+    #[inline]
+    pub fn single(param: Parameter) -> Self {
+        let mut buf = [Parameter::create(TypeId(0), false, false); INLINE_PARAM_CAP];
+        buf[0] = param;
+        Self::Inline { buf, len: 1 }
+    }
+}
+
+impl Deref for ParameterList {
+    type Target = [Parameter];
+
+    #[inline]
+    fn deref(&self) -> &[Parameter] {
+        match self {
+            Self::Inline { buf, len } => &buf[..usize::from(*len)],
+            Self::Heap(arc) => arc,
+        }
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct ArrowTypeData {
-    pub(crate) parameter_list: Vec<Parameter>,
+    pub(crate) parameter_list: ParameterList,
     pub(crate) return_type: TypeId,
     pub(crate) return_type_inferred: bool,
 }
@@ -68,8 +139,10 @@ impl ArrowType {
         return_type_inferred: bool,
     ) -> TypeId {
         let unknown = reg.get_native_type(JSTypeNative::UNKNOWN_TYPE);
-        let parameter_list =
-            parameters.unwrap_or_else(|| vec![Parameter::create(unknown, false, true)]);
+        let parameter_list = match parameters {
+            Some(params) => ParameterList::from_vec(params),
+            None => ParameterList::single(Parameter::create(unknown, false, true)),
+        };
         let return_type = return_type.unwrap_or(unknown);
         let t = reg.alloc(
             JSTypeKind::Arrow(ArrowTypeData {
@@ -103,7 +176,7 @@ pub fn get_type_class(_t: TypeId, _reg: &JSTypeRegistry) -> JSTypeClass {
 pub fn recursion_unsafe_hash_code(t: TypeId, reg: &JSTypeRegistry) -> i32 {
     let d = data(t, reg);
     let mut hash_code = d.return_type.hash_code(reg);
-    for param in &d.parameter_list {
+    for param in d.parameter_list.iter() {
         hash_code = hash_code
             .wrapping_mul(31)
             .wrapping_add(param.get_jstype().hash_code(reg));
@@ -116,6 +189,11 @@ pub fn get_return_type(t: TypeId, reg: &JSTypeRegistry) -> TypeId {
 }
 // port: ArrowType#getParameterList
 pub fn get_parameter_list(t: TypeId, reg: &JSTypeRegistry) -> Vec<Parameter> {
+    data(t, reg).parameter_list.to_vec()
+}
+/// Rust-only (performance divergence): clones the compact `ParameterList` without heap allocation.
+#[inline]
+pub fn get_parameter_list_inline(t: TypeId, reg: &JSTypeRegistry) -> ParameterList {
     data(t, reg).parameter_list.clone()
 }
 /// Rust-only (performance divergence): borrows the arrow type's parameter list slice directly
@@ -185,14 +263,14 @@ pub fn resolve_internal(
         .return_type
         .resolve_with_reporter(reg, ast, reporter);
     data_mut(t, reg).return_type = return_type;
-    for param in data(t, reg).parameter_list.clone() {
+    for &param in data(t, reg).parameter_list.clone().iter() {
         param.get_jstype().resolve_with_reporter(reg, ast, reporter);
     }
     t
 }
 // port: ArrowType#hasUnknownParamsOrReturn
 pub fn has_unknown_params_or_return(t: TypeId, reg: &mut JSTypeRegistry, ast: &Ast) -> bool {
-    for param in data(t, reg).parameter_list.clone() {
+    for &param in data(t, reg).parameter_list.clone().iter() {
         if param.get_jstype().is_unknown_type(reg, ast) {
             return true;
         }
@@ -210,7 +288,7 @@ pub fn has_any_template_types_internal(t: TypeId, reg: &mut JSTypeRegistry, ast:
 }
 // port: ArrowType#hasTemplatedParameterType
 fn has_templated_parameter_type(t: TypeId, reg: &mut JSTypeRegistry, ast: &Ast) -> bool {
-    for param in data(t, reg).parameter_list.clone() {
+    for &param in data(t, reg).parameter_list.clone().iter() {
         if param.get_jstype().has_any_template_types(reg, ast) {
             return true;
         }

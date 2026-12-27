@@ -760,7 +760,27 @@ impl TypeValidator {
         expected_type: TypeId,
     ) -> bool {
         let in_global_scope = t.in_global_scope();
-        let compiler = t.get_compiler();
+        self.expect_not_null_or_undefined_in_scope(
+            t.get_compiler(),
+            in_global_scope,
+            n,
+            type_,
+            msg,
+            expected_type,
+        )
+    }
+
+    /// Rust-only (performance divergence): `expect_not_null_or_undefined` taking `in_global_scope`
+    /// directly so direct `TypeCheck` walkers do not need a `NodeTraversal`.
+    pub(crate) fn expect_not_null_or_undefined_in_scope(
+        &self,
+        compiler: &mut AbstractCompiler,
+        in_global_scope: bool,
+        n: NodeId,
+        type_: TypeId,
+        msg: &str,
+        expected_type: TypeId,
+    ) -> bool {
         let (reg, ast) = compiler.get_type_registry_and_ast();
         if !type_.is_no_type(reg)
             && !type_.is_unknown_type(reg, ast)

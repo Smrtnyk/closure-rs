@@ -906,7 +906,7 @@ fn test_union_of_resolved_alternates_is_not_rebuilt_during_resolution() {
     }
     TypeSubject::assert_type(union).is_resolved(&f.base.reg);
     let _expr4 = union.get_alternates(&mut f.base.reg, &f.base.ast);
-    assert!(Arc::ptr_eq(&original_alternates, &_expr4));
+    assert!(original_alternates.same_storage(&_expr4));
 }
 
 // port: UnionTypeTest#testUnionOfResolvedAlternates_isRebuilt_ifAlternatedAddedWhileUnresolved
@@ -957,7 +957,7 @@ fn test_union_with_unresolved_alternate_is_not_rebuilt_if_no_alternate_has_resol
         let first_read = _expr7;
         let _expr8 = union.get_alternates(&mut f.base.reg, &f.base.ast);
         let second_read = _expr8;
-        assert!(Arc::ptr_eq(&second_read, &first_read));
+        assert!(second_read.same_storage(&first_read));
         _expr1.close(&mut f.base.reg, &f.base.ast);
     }
 }
@@ -986,7 +986,7 @@ fn test_union_with_alternate_that_resolves_to_union_is_still_flattened() {
         let _expr8 = union.get_alternates(&mut f.base.reg, &f.base.ast);
         let first_read = _expr8;
         let _expr9 = union.get_alternates(&mut f.base.reg, &f.base.ast);
-        assert!(Arc::ptr_eq(&_expr9, &first_read));
+        assert!(_expr9.same_storage(&first_read));
         _expr1.close(&mut f.base.reg, &f.base.ast);
     }
     TypeSubject::assert_type(union).is_resolved(&f.base.reg);

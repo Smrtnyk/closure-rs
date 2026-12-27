@@ -36,10 +36,11 @@ use crate::{
     node_traversal::{
         Callback, NodeTraversal, ScopedCallback, TypedScopeEntry, WalkBranch, is_plain_token,
     },
+    node_util::NodeUtil,
     reverse_abstract_interpreter::ReverseAbstractInterpreter,
     scope::ScopeId,
     scope_creator::ScopeCreator,
-    source_file::declarations,
+    source_file::{bundled_script::BundledScript, declarations},
     type_inference::{AcyclicInferenceMode, TypeInference, acyclic_inference_mode},
     typed_scope::TypedScope,
     typed_scope_creator::{
@@ -56,7 +57,11 @@ use closure_rhino::{
     node::{NodeId, SnapshotUse},
     token::Token,
 };
-use std::{cell::RefCell, sync::Arc};
+use std::{
+    cell::RefCell,
+    panic::{AssertUnwindSafe, catch_unwind},
+    sync::Arc,
+};
 
 /// Java's `LinkedHashMap<Integer, HashMultiset<Token>>`: (stepCount, Token) -> populationCount.
 type StepCountHistogram = IndexMap<i32, IndexMap<Token, i32>>;
@@ -154,11 +159,24 @@ impl TypeInferencePass {
                     .create_scope(compiler, inference_root, None);
             self.top_scope = Some(top_scope);
 
-            {
-                let mut scope_creator = SharedTypedScopeCreator(&self.scope_creator);
-                // FirstScopeBuildingCallback
-                let mut callback = FirstScopeBuildingCallback {
+            let mut trav_cfg_scopes: Vec<TypedScopeEntry> = Vec::new();
+            if direct_first_scope_enabled() {
+                let mut walker = FirstScopeWalker {
+                    scope_creator: &self.scope_creator,
                     cfg_scopes: &mut cfg_scopes,
+                    deferred_extern_stubs: &mut deferred_extern_stubs,
+                    omit_empty_extern_stub_scopes,
+                    may_contain_synthetic_blocks: compiler
+                        .get_options_opt()
+                        .is_none_or(|o| o.get_synthetic_block_start_marker().is_some()),
+                    current_script: None,
+                    current_node: Some(inference_root),
+                };
+                walker.run(compiler, inference_root, top_scope);
+            } else {
+                let mut scope_creator = SharedTypedScopeCreator(&self.scope_creator);
+                let mut callback = FirstScopeBuildingCallback {
+                    cfg_scopes: &mut trav_cfg_scopes,
                     deferred_extern_stubs: &mut deferred_extern_stubs,
                     omit_empty_extern_stub_scopes,
                 };
@@ -174,14 +192,40 @@ impl TypeInferencePass {
                 .resolve_weak_imports_pre_resolution(compiler);
             // try-with-resources: the closer closes when the block ends.
             crate::typed_scope_creator::close_type_resolver(compiler, closer, top_scope);
+            if !trav_cfg_scopes.is_empty() {
+                self.scope_creator.borrow_mut().finish_and_freeze(compiler);
+                TypeInference::infer_extern_stub_parameter_nodes_batch(
+                    compiler,
+                    &deferred_extern_stubs,
+                );
+                let mut acyclic_scratch = self.use_linear_flow.then(|| {
+                    crate::type_inference::AcyclicInferenceScratch::new(compiler, inference_root)
+                });
+                NodeTraversal::replay_typed_scopes(
+                    compiler,
+                    inference_root,
+                    trav_cfg_scopes,
+                    |compiler, node, scope| {
+                        self.infer_scope(compiler, node, scope, acyclic_scratch.as_mut());
+                    },
+                );
+                let unknown_type: TypeId = compiler
+                    .get_type_registry()
+                    .get_native_type(JSTypeNative::UNKNOWN_TYPE);
+                let all_symbols = self.scope_creator.borrow().get_all_symbols(compiler);
+                for var in all_symbols {
+                    if var.get_type(compiler).is_none() {
+                        var.set_type(compiler, Some(unknown_type));
+                    }
+                }
+                return self.top_scope.unwrap();
+            }
         }
         self.scope_creator.borrow_mut().finish_and_freeze(compiler);
 
         // Rust-only (performance divergence): assign resolved parameter types directly on
         // unchanged bundled extern stubs whose empty function/block TypedScopes were omitted.
-        for stub in deferred_extern_stubs {
-            TypeInference::infer_extern_stub_parameter_nodes_only(compiler, stub);
-        }
+        TypeInference::infer_extern_stub_parameter_nodes_batch(compiler, &deferred_extern_stubs);
 
         let mut acyclic_scratch = self
             .use_linear_flow
@@ -189,14 +233,18 @@ impl TypeInferencePass {
         // port: TypeInferencePass.SecondScopeBuildingCallback#enterScope
         // Rust-only (performance divergence): type resolution leaves the scope roots and AST
         // structure in place. Run the CFGs in their observed preorder after types are frozen.
-        NodeTraversal::replay_typed_scopes(
-            compiler,
-            inference_root,
-            cfg_scopes,
-            |compiler, node, scope| {
+        let mut replay_node: Option<NodeId> = Some(inference_root);
+        let mut replay_script: Option<NodeId> = None;
+        let replay_result = catch_unwind(AssertUnwindSafe(|| {
+            for (node, script, scope) in cfg_scopes {
+                replay_node = Some(node);
+                replay_script = script;
                 self.infer_scope(compiler, node, scope, acyclic_scratch.as_mut());
-            },
-        );
+            }
+        }));
+        if let Err(err) = replay_result {
+            NodeTraversal::throw_unexpected_exception_at(compiler, replay_script, replay_node, err);
+        }
 
         // Normalize TypedVars to have the '?' type instead of null after inference is complete.
         // This currently cannot be done any earlier because it breaks inference of variables
@@ -581,6 +629,11 @@ impl TypeInferencePass {
     }
 }
 
+fn direct_first_scope_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("CLOSURE_RS_DIRECT_FIRST_SCOPE").as_deref() != Ok("off"))
+}
+
 // port: TypeInferencePass.FirstScopeBuildingCallback
 struct FirstScopeBuildingCallback<'a> {
     cfg_scopes: &'a mut Vec<TypedScopeEntry>,
@@ -603,7 +656,6 @@ impl Callback for FirstScopeBuildingCallback<'_> {
         else {
             return true;
         };
-        // Rust-only: these scopes may give the extern types properties, the same in every compile.
         t.get_compiler()
             .get_type_registry()
             .resolution_watch_deferred(Some(EXTERN_SCOPES));
@@ -614,7 +666,6 @@ impl Callback for FirstScopeBuildingCallback<'_> {
             if record == declarations::OTHER {
                 self.walk_branch(t, statement, Some(script));
             } else if record & declarations::HAS_FUNCTION != 0 {
-                // Only the stub and its body introduce scopes in this declaration.
                 let stub = declarations::initializer(t, statement, record).unwrap();
                 if self.omit_empty_extern_stub_scopes
                     && declarations::is_plain_stub_no_scope(record)
@@ -639,13 +690,11 @@ impl Callback for FirstScopeBuildingCallback<'_> {
         false
     }
 
-    /// Only entering a scope does anything.
     #[inline(always)]
     fn passes_over(&self, token: Token, _parent: Token) -> bool {
         is_plain_token(token)
     }
 
-    // port: TypeInferencePass.FirstScopeBuildingCallback#visit
     fn visit(&mut self, _: &mut NodeTraversal<'_>, _: NodeId, _: Option<NodeId>) {}
 
     fn as_scoped_callback(&mut self) -> Option<&mut dyn ScopedCallback> {
@@ -654,7 +703,6 @@ impl Callback for FirstScopeBuildingCallback<'_> {
 }
 
 impl ScopedCallback for FirstScopeBuildingCallback<'_> {
-    // port: TypeInferencePass.FirstScopeBuildingCallback#enterScope
     fn enter_scope(&mut self, t: &mut NodeTraversal<'_>) {
         let scope = t.get_typed_scope();
         let compiler = t.get_compiler();
@@ -664,6 +712,247 @@ impl ScopedCallback for FirstScopeBuildingCallback<'_> {
     }
 
     fn exit_scope(&mut self, _: &mut NodeTraversal<'_>) {}
+}
+
+/// Rust-only (performance divergence): direct monomorphized scope-root DFS replacing
+/// `FirstScopeBuildingCallback` + `NodeTraversal` in `TypeInferencePass::infer_all_scopes`.
+/// Preserves exact preorder scope creation, CFG-root recording, and panic node context.
+// port: TypeInferencePass.FirstScopeBuildingCallback
+struct FirstScopeWalker<'a> {
+    scope_creator: &'a RefCell<TypedScopeCreator>,
+    cfg_scopes: &'a mut Vec<(NodeId, Option<NodeId>, TypedScope)>,
+    deferred_extern_stubs: &'a mut Vec<NodeId>,
+    omit_empty_extern_stub_scopes: bool,
+    may_contain_synthetic_blocks: bool,
+    current_script: Option<NodeId>,
+    current_node: Option<NodeId>,
+}
+
+impl FirstScopeWalker<'_> {
+    fn run(&mut self, compiler: &mut AbstractCompiler, root: NodeId, top_scope: TypedScope) {
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            if top_scope.is_cfg_root_scope(compiler) && !top_scope.is_module_scope(compiler) {
+                self.cfg_scopes.push((root, None, top_scope));
+            }
+            let mut child = root.get_first_child(compiler);
+            while let Some(c) = child {
+                let next = c.get_next(compiler);
+                self.walk_branch(compiler, c, top_scope);
+                child = next;
+            }
+        }));
+        if let Err(err) = result {
+            NodeTraversal::throw_unexpected_exception_at(
+                compiler,
+                self.current_script,
+                self.current_node,
+                err,
+            );
+        }
+    }
+
+    #[inline]
+    fn enter_scope(
+        &mut self,
+        compiler: &mut AbstractCompiler,
+        scope_root: NodeId,
+        entry_node: NodeId,
+        parent_scope: TypedScope,
+    ) -> TypedScope {
+        self.current_node = Some(entry_node);
+        let scope =
+            self.scope_creator
+                .borrow_mut()
+                .create_scope(compiler, scope_root, Some(parent_scope));
+        if scope.is_cfg_root_scope(compiler) && !scope.is_module_scope(compiler) {
+            self.cfg_scopes
+                .push((entry_node, self.current_script, scope));
+        }
+        scope
+    }
+
+    fn walk_branch(
+        &mut self,
+        compiler: &mut AbstractCompiler,
+        n: NodeId,
+        parent_scope: TypedScope,
+    ) {
+        match n.get_token(compiler) {
+            Token::SCRIPT => {
+                self.current_script = Some(n);
+                self.current_node = Some(n);
+                let bundled = (!self.may_contain_synthetic_blocks)
+                    .then(|| {
+                        compiler
+                            .parsed_script_record::<BundledScript>(n, SnapshotUse::SyntaxAndNames)
+                    })
+                    .flatten();
+                if let Some((facts, suffix)) = bundled {
+                    compiler
+                        .get_type_registry()
+                        .resolution_watch_deferred(Some(EXTERN_SCOPES));
+                    let mut child = n.get_first_child(compiler);
+                    for &record in facts.declarations {
+                        let statement = child.expect("recorded extern statement");
+                        child = statement.get_next(compiler);
+                        if record == declarations::OTHER {
+                            self.walk_branch(compiler, statement, parent_scope);
+                        } else if record & declarations::HAS_FUNCTION != 0 {
+                            let stub =
+                                declarations::initializer(compiler, statement, record).unwrap();
+                            if self.omit_empty_extern_stub_scopes
+                                && declarations::is_plain_stub_no_scope(record)
+                                && !stub.get_parent(compiler).is_some_and(|p| {
+                                    matches!(
+                                        p.get_token(compiler),
+                                        Token::FUNCTION | Token::FOR_OF | Token::FOR_AWAIT_OF
+                                    )
+                                })
+                            {
+                                self.deferred_extern_stubs.push(stub);
+                            } else {
+                                self.walk_branch(compiler, stub, parent_scope);
+                            }
+                        }
+                    }
+                    debug_assert_eq!(child, suffix);
+                    compiler.get_type_registry().resolution_watch_deferred(None);
+                    let mut cur = suffix;
+                    while let Some(c) = cur {
+                        let next = c.get_next(compiler);
+                        self.walk_branch(compiler, c, parent_scope);
+                        cur = next;
+                    }
+                } else {
+                    let mut child = n.get_first_child(compiler);
+                    while let Some(c) = child {
+                        let next = c.get_next(compiler);
+                        self.walk_branch(compiler, c, parent_scope);
+                        child = next;
+                    }
+                }
+            }
+            Token::FUNCTION => {
+                let fn_scope = self.enter_scope(compiler, n, n, parent_scope);
+                let fn_name = n.get_first_child(compiler).unwrap();
+                let args = fn_name.get_next(compiler).unwrap();
+                let body = args.get_next(compiler).unwrap();
+                let mut p = args.get_first_child(compiler);
+                while let Some(param) = p {
+                    let next = param.get_next(compiler);
+                    if !param.is_name(compiler) || param.has_children(compiler) {
+                        self.walk_branch(compiler, param, fn_scope);
+                    }
+                    p = next;
+                }
+                self.walk_branch(compiler, body, fn_scope);
+            }
+            Token::MODULE_BODY => {
+                let mod_scope = self.enter_scope(compiler, n, n, parent_scope);
+                let mut child = n.get_first_child(compiler);
+                while let Some(c) = child {
+                    let next = c.get_next(compiler);
+                    self.walk_branch(compiler, c, mod_scope);
+                    child = next;
+                }
+            }
+            Token::CLASS => {
+                let class_name = n.get_first_child(compiler).unwrap();
+                let extends_clause = class_name.get_next(compiler).unwrap();
+                let body = extends_clause.get_next(compiler).unwrap();
+                if !extends_clause.is_empty(compiler) {
+                    self.walk_branch(compiler, extends_clause, parent_scope);
+                }
+                let class_scope = self.enter_scope(compiler, n, n, parent_scope);
+                self.walk_branch(compiler, body, class_scope);
+            }
+            Token::CLASS_MEMBERS => {
+                let mut child = n.get_first_child(compiler);
+                while let Some(c) = child {
+                    let next = c.get_next(compiler);
+                    if c.is_computed_prop(compiler) || c.is_computed_field_def(compiler) {
+                        let key = c.get_first_child(compiler).unwrap();
+                        self.walk_branch(compiler, key, parent_scope);
+                    }
+                    child = next;
+                }
+                let mut child = n.get_first_child(compiler);
+                while let Some(c) = child {
+                    let next = c.get_next(compiler);
+                    match c.get_token(compiler) {
+                        Token::COMPUTED_PROP => {
+                            let val = c.get_last_child(compiler).unwrap();
+                            self.walk_branch(compiler, val, parent_scope);
+                        }
+                        Token::COMPUTED_FIELD_DEF => {
+                            let field_scope = self.enter_scope(compiler, c, n, parent_scope);
+                            if c.has_two_children(compiler) {
+                                let rhs = c.get_last_child(compiler).unwrap();
+                                self.walk_branch(compiler, rhs, field_scope);
+                            }
+                        }
+                        Token::MEMBER_FIELD_DEF => {
+                            let field_scope = self.enter_scope(compiler, c, n, parent_scope);
+                            let mut fc = c.get_first_child(compiler);
+                            while let Some(f) = fc {
+                                let fnext = f.get_next(compiler);
+                                self.walk_branch(compiler, f, field_scope);
+                                fc = fnext;
+                            }
+                        }
+                        Token::BLOCK
+                        | Token::MEMBER_FUNCTION_DEF
+                        | Token::MEMBER_VARIABLE_DEF
+                        | Token::GETTER_DEF
+                        | Token::SETTER_DEF => {
+                            self.walk_branch(compiler, c, parent_scope);
+                        }
+                        other => panic!("Invalid class member: {other}"),
+                    }
+                    child = next;
+                }
+            }
+            Token::BLOCK => {
+                let creates = !(self.may_contain_synthetic_blocks
+                    && n.is_synthetic_block(compiler))
+                    && n.get_parent(compiler).is_some_and(|p| {
+                        !NodeUtil::is_switch_case(compiler, p) && !p.is_catch(compiler)
+                    });
+                let scope = if creates {
+                    self.enter_scope(compiler, n, n, parent_scope)
+                } else {
+                    parent_scope
+                };
+                let mut child = n.get_first_child(compiler);
+                while let Some(c) = child {
+                    let next = c.get_next(compiler);
+                    self.walk_branch(compiler, c, scope);
+                    child = next;
+                }
+            }
+            Token::FOR
+            | Token::FOR_IN
+            | Token::FOR_OF
+            | Token::FOR_AWAIT_OF
+            | Token::SWITCH_BODY => {
+                let scope = self.enter_scope(compiler, n, n, parent_scope);
+                let mut child = n.get_first_child(compiler);
+                while let Some(c) = child {
+                    let next = c.get_next(compiler);
+                    self.walk_branch(compiler, c, scope);
+                    child = next;
+                }
+            }
+            _ => {
+                let mut child = n.get_first_child(compiler);
+                while let Some(c) = child {
+                    let next = c.get_next(compiler);
+                    self.walk_branch(compiler, c, parent_scope);
+                    child = next;
+                }
+            }
+        }
+    }
 }
 
 /// Rust-only: the pass's shared `TypedScopeCreator` as the NodeTraversal's scope creator

@@ -514,9 +514,20 @@ fn apply(
         owners.reserve(count as usize);
         registry.reserve_properties(count as usize);
         let mut owner_cache = None;
-        for _ in 0..count {
+        let mut last_owner: Option<TypeId> = None;
+        let mut same_owner_streak = 0u32;
+        for idx in 0..count {
             let owner = r.ty();
             owners.push(owner);
+            if last_owner == Some(owner) {
+                same_owner_streak += 1;
+                if same_owner_streak == 8 {
+                    registry.reserve_owner_properties(owner, (count - idx) as usize);
+                }
+            } else {
+                last_owner = Some(owner);
+                same_owner_streak = 1;
+            }
             let type_ = r.ty();
             let (name, node) = match r.u() {
                 0 => (r.js(), None),

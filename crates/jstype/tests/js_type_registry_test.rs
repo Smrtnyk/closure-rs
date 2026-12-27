@@ -2393,7 +2393,7 @@ fn alternates_of(
     registry: &mut JSTypeRegistry,
     ast: &Ast,
     type_: TypeId,
-) -> Arc<closure_jstype::union_type::UnionAlternates> {
+) -> closure_jstype::union_type::UnionAlternates {
     type_
         .to_maybe_union_type(registry)
         .unwrap()

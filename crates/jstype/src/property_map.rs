@@ -241,6 +241,9 @@ impl LargePropertyTable {
 pub(crate) enum PropertyTable {
     #[default]
     Empty,
+    /// Rust-only (performance divergence): single-entry table stored inline without an `Arc`
+    /// allocation for the common 1-property object/prototype case.
+    One(JsString, PropertyId),
     Small(Arc<SmallPropertyTable>),
     Large(Arc<LargePropertyTable>),
 }
@@ -266,6 +269,7 @@ impl PropertyTable {
     pub(crate) fn get(&self, name: &JsString) -> Option<PropertyId> {
         match self {
             Self::Empty => None,
+            Self::One(k, v) => (k == name).then_some(*v),
             Self::Small(s) => s.get(name),
             Self::Large(l) => l.get(name),
         }
@@ -274,6 +278,7 @@ impl PropertyTable {
     pub(crate) fn len(&self) -> usize {
         match self {
             Self::Empty => 0,
+            Self::One(_, _) => 1,
             Self::Small(s) => s.len(),
             Self::Large(l) => l.len(),
         }
@@ -282,17 +287,11 @@ impl PropertyTable {
     pub(crate) fn is_empty(&self) -> bool {
         self.len() == 0
     }
-    /// Whether this table has an allocated backing table (matching `Option::is_some` in
-    /// `snapshot.rs`).
-    #[inline]
-    pub(crate) fn is_allocated(&self) -> bool {
-        !matches!(self, Self::Empty)
-    }
     /// Pointer identity of the backing `Arc` for `snapshot.rs` sharing deduplication.
     #[inline]
     pub(crate) fn shared_ptr(&self) -> Option<usize> {
         match self {
-            Self::Empty => None,
+            Self::Empty | Self::One(_, _) => None,
             Self::Small(s) => Some(Arc::as_ptr(s) as usize),
             Self::Large(l) => Some(Arc::as_ptr(l) as usize),
         }
@@ -301,6 +300,7 @@ impl PropertyTable {
     pub(crate) fn same_storage(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Empty, Self::Empty) => true,
+            (Self::One(ak, av), Self::One(bk, bv)) => av == bv && ak == bk,
             (Self::Small(a), Self::Small(b)) => Arc::ptr_eq(a, b),
             (Self::Large(a), Self::Large(b)) => Arc::ptr_eq(a, b),
             _ => false,
@@ -309,9 +309,18 @@ impl PropertyTable {
     fn insert(&mut self, name: JsString, prop: PropertyId) {
         match self {
             Self::Empty => {
-                let mut small = SmallPropertyTable::empty();
-                let _ = small.insert(name, prop);
-                *self = Self::Small(Arc::new(small));
+                *self = Self::One(name, prop);
+            }
+            Self::One(k, v) => {
+                if *k == name {
+                    *v = prop;
+                } else {
+                    let mut small = SmallPropertyTable::empty();
+                    small.entries[0] = Some((k.clone(), *v));
+                    small.entries[1] = Some((name, prop));
+                    small.len = 2;
+                    *self = Self::Small(Arc::new(small));
+                }
             }
             Self::Small(arc) => {
                 let small = Arc::make_mut(arc);
@@ -330,9 +339,18 @@ impl PropertyTable {
     pub(crate) fn shift_insert(&mut self, index: usize, name: JsString, prop: PropertyId) {
         match self {
             Self::Empty => {
-                let mut small = SmallPropertyTable::empty();
-                let _ = small.shift_insert(0, name, prop);
-                *self = Self::Small(Arc::new(small));
+                *self = Self::One(name, prop);
+            }
+            Self::One(k, v) => {
+                if *k == name {
+                    *v = prop;
+                } else {
+                    let mut small = SmallPropertyTable::empty();
+                    small.entries[0] = Some((k.clone(), *v));
+                    small.len = 1;
+                    let _ = small.shift_insert(index, name, prop);
+                    *self = Self::Small(Arc::new(small));
+                }
             }
             Self::Small(arc) => {
                 let small = Arc::make_mut(arc);
@@ -347,13 +365,44 @@ impl PropertyTable {
             }
         }
     }
+    /// Rust-only (performance divergence): ensures `Large` backing with headroom for `extra`
+    /// new properties (used by batch `extern_inference::apply`).
+    pub(crate) fn reserve_additional(&mut self, extra: usize) {
+        if self.len() + extra <= SMALL_PROP_CAP {
+            return;
+        }
+        match self {
+            Self::Empty => {
+                *self = Self::Large(Arc::new(LargePropertyTable::with_capacity(extra)));
+            }
+            Self::One(k, v) => {
+                let mut large = LargePropertyTable::with_capacity(1 + extra);
+                large.insert(k.clone(), *v);
+                *self = Self::Large(Arc::new(large));
+            }
+            Self::Small(arc) => {
+                let large = (**arc).clone().into_large(extra);
+                *self = Self::Large(Arc::new(large));
+            }
+            Self::Large(arc) => {
+                let large = Arc::make_mut(arc);
+                large.map.reserve(extra);
+                large.keys.reserve(extra);
+            }
+        }
+    }
     pub(crate) fn from_snapshot_entries(
         len: usize,
         mut next_entry: impl FnMut() -> (JsString, PropertyId),
     ) -> Self {
         // Rust-only (performance divergence): snapshot entries are serialized from unique map
         // keys, so populate slots directly without per-entry duplicate scans.
-        if len <= SMALL_PROP_CAP {
+        if len == 0 {
+            Self::Empty
+        } else if len == 1 {
+            let (name, prop) = next_entry();
+            Self::One(name, prop)
+        } else if len <= SMALL_PROP_CAP {
             let mut small = SmallPropertyTable::empty();
             for slot in &mut small.entries[..len] {
                 *slot = Some(next_entry());
@@ -374,6 +423,7 @@ impl PropertyTable {
     pub(crate) fn for_each_entry(&self, mut visit: impl FnMut(&JsString, PropertyId)) {
         match self {
             Self::Empty => {}
+            Self::One(k, v) => visit(k, *v),
             Self::Small(s) => {
                 for (k, v) in s.entries[..s.len()].iter().flatten() {
                     visit(k, *v);
@@ -392,6 +442,7 @@ impl PropertyTable {
     pub(crate) fn for_each_key(&self, mut visit: impl FnMut(&JsString)) {
         match self {
             Self::Empty => {}
+            Self::One(k, _) => visit(k),
             Self::Small(s) => {
                 for (k, _) in s.entries[..s.len()].iter().flatten() {
                     visit(k);
@@ -449,6 +500,7 @@ impl PropertyTable {
         }
         match self {
             Self::Empty => {}
+            Self::One(k, _) => push_matched!(k),
             Self::Small(s) => {
                 for (k, _) in s.entries[..s.len()].iter().flatten() {
                     push_matched!(k);
@@ -484,6 +536,11 @@ impl PropertyTable {
         let mut out = Vec::with_capacity(k);
         match self {
             Self::Empty => {}
+            Self::One(name, prop) => {
+                if k == 1 {
+                    out.push((name.clone(), *prop));
+                }
+            }
             Self::Small(s) => {
                 for (name, prop) in s.entries[start..total].iter().flatten() {
                     out.push((name.clone(), *prop));
@@ -504,6 +561,7 @@ impl PropertyTable {
         let mut entries: Vec<(&JsString, PropertyId)> = Vec::with_capacity(self.len());
         match self {
             Self::Empty => return Vec::new(),
+            Self::One(_, v) => return vec![*v],
             Self::Small(s) => {
                 for (k, v) in s.entries[..s.len()].iter().flatten() {
                     entries.push((k, *v));
@@ -735,7 +793,7 @@ impl PropertyMap {
     /// return a non-empty list for `source`, avoiding a second prototype-chain walk and empty `Vec`
     /// allocations on every property miss for normal classes and object literals.
     #[inline]
-    fn may_have_secondary_parents(source: TypeId, reg: &JSTypeRegistry) -> bool {
+    pub(crate) fn may_have_secondary_parents(source: TypeId, reg: &JSTypeRegistry) -> bool {
         match &reg.data(source).kind {
             crate::js_type::JSTypeKind::InstanceObject(d) => {
                 let fd = reg.function_data(d.constructor);
@@ -873,6 +931,7 @@ impl PropertyMap {
             let mut sorted: Vec<&JsString> = Vec::with_capacity(len);
             match &self.properties {
                 PropertyTable::Empty => {}
+                PropertyTable::One(k, _) => sorted.push(k),
                 PropertyTable::Small(s) => {
                     for (k, _) in s.entries[..s.len()].iter().flatten() {
                         sorted.push(k);
@@ -1151,6 +1210,7 @@ impl PropertyMap {
         }
         match &self.properties {
             PropertyTable::Empty => true,
+            PropertyTable::One(_, prop) => pred(*prop),
             PropertyTable::Small(s) => {
                 for (_, prop) in s.entries[..s.len()].iter().flatten() {
                     if !pred(*prop) {

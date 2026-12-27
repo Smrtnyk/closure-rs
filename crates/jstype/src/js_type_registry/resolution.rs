@@ -330,7 +330,7 @@ fn read_fields(r: &mut Reader<'_>, d: &mut JSTypeData) {
         }
         JSTypeKind::Union(d) => {
             if let Some(alternates) = first {
-                d.alternates = Arc::new(UnionAlternates::from_slice(&alternates));
+                d.alternates = UnionAlternates::from_slice(&alternates);
             }
             set(
                 &mut d.alternates_resolved_before_build,

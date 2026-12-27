@@ -92,7 +92,8 @@ use closure_rhino::{
     node::{Ast, NodeId},
     outcome::Outcome,
 };
-use std::{cell::Cell, sync::Arc};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering::Relaxed};
 
 /// Rust-only (performance divergence): 1-byte cached `is_unknown_type` state stored in
 /// `JSTypeData` padding so `TypeId::is_unknown_type` avoids matching `JSTypeKind` and chasing
@@ -105,9 +106,10 @@ pub(crate) struct JSTypeData {
     pub(crate) resolve_result: Option<TypeId>,
     pub(crate) template_type_map: Arc<TemplateTypeMap>,
     pub(crate) loosen_typechecking_due_to_forward_referenced_supertype: bool,
-    pub(crate) hash_code_in_progress: Cell<bool>,
-    pub(crate) in_templated_check_visit: Cell<bool>,
-    pub(crate) template_check_result: Cell<Option<bool>>,
+    pub(crate) hash_code_in_progress: AtomicBool,
+    pub(crate) in_templated_check_visit: AtomicBool,
+    /// `0` = None, `1` = Some(false), `2` = Some(true).
+    pub(crate) template_check_result: AtomicU8,
     /// Cached `is_unknown_type` state (`UNKNOWN_FALSE`, `UNKNOWN_TRUE`, or `UNKNOWN_SLOW`).
     /// Fits in existing struct padding (zero size increase, not part of snapshot wire format).
     pub(crate) unknown_state: u8,
@@ -197,9 +199,9 @@ impl JSTypeData {
             resolve_result: None,
             template_type_map,
             loosen_typechecking_due_to_forward_referenced_supertype: false,
-            hash_code_in_progress: Cell::new(false),
-            in_templated_check_visit: Cell::new(false),
-            template_check_result: Cell::new(None),
+            hash_code_in_progress: AtomicBool::new(false),
+            in_templated_check_visit: AtomicBool::new(false),
+            template_check_result: AtomicU8::new(0),
             unknown_state,
             kind,
         }
@@ -898,7 +900,7 @@ pub trait JSType {
         self,
         reg: &mut JSTypeRegistry,
         ast: &Ast,
-    ) -> Option<Arc<crate::union_type::UnionAlternates>>;
+    ) -> Option<crate::union_type::UnionAlternates>;
     fn restrict_by_not_null_or_undefined(self, reg: &mut JSTypeRegistry, ast: &Ast) -> TypeId;
     fn restrict_by_not_undefined(self, reg: &mut JSTypeRegistry, ast: &Ast) -> TypeId;
     fn restrict_by_not_null(self, reg: &mut JSTypeRegistry, ast: &Ast) -> TypeId;
@@ -1787,17 +1789,23 @@ impl JSType for TypeId {
     }
     // port: JSType#hasAnyTemplateTypes
     fn has_any_template_types(self, reg: &mut JSTypeRegistry, ast: &Ast) -> bool {
-        if let Some(result) = reg.data(self).template_check_result.get() {
-            return result;
+        match reg.data(self).template_check_result.load(Relaxed) {
+            1 => return false,
+            2 => return true,
+            _ => {}
         }
-        if reg.data(self).in_templated_check_visit.get() {
+        if reg.data(self).in_templated_check_visit.load(Relaxed) {
             return false;
         }
-        reg.data(self).in_templated_check_visit.set(true);
+        reg.data(self).in_templated_check_visit.store(true, Relaxed);
         let result = self.has_any_template_types_internal(reg, ast);
-        reg.data(self).in_templated_check_visit.set(false);
+        reg.data(self)
+            .in_templated_check_visit
+            .store(false, Relaxed);
         if self.is_resolved(reg) {
-            reg.data(self).template_check_result.set(Some(result));
+            reg.data(self)
+                .template_check_result
+                .store(if result { 2 } else { 1 }, Relaxed);
         }
         result
     }
@@ -1964,12 +1972,12 @@ impl JSType for TypeId {
     }
     // port: JSType#hashCode
     fn hash_code(self, reg: &JSTypeRegistry) -> i32 {
-        if reg.data(self).hash_code_in_progress.get() {
+        if reg.data(self).hash_code_in_progress.load(Relaxed) {
             return -1;
         }
-        reg.data(self).hash_code_in_progress.set(true);
+        reg.data(self).hash_code_in_progress.store(true, Relaxed);
         let hash_code = self.recursion_unsafe_hash_code(reg);
-        reg.data(self).hash_code_in_progress.set(false);
+        reg.data(self).hash_code_in_progress.store(false, Relaxed);
         hash_code
     }
     // port: JSType#recursionUnsafeHashCode
@@ -2606,7 +2614,7 @@ impl JSType for TypeId {
         self,
         reg: &mut JSTypeRegistry,
         ast: &Ast,
-    ) -> Option<Arc<crate::union_type::UnionAlternates>> {
+    ) -> Option<crate::union_type::UnionAlternates> {
         self.to_maybe_union_type(reg)
             .map(|t| crate::union_type::get_alternates(t, reg, ast))
     }

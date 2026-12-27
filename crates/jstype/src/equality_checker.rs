@@ -333,12 +333,12 @@ impl EqualityChecker {
         left: TypeId,
         right: TypeId,
     ) -> bool {
-        let lp = crate::arrow_type::get_parameter_list(left, reg);
-        let rp = crate::arrow_type::get_parameter_list(right, reg);
+        let lp = crate::arrow_type::get_parameter_list_inline(left, reg);
+        let rp = crate::arrow_type::get_parameter_list_inline(right, reg);
         if lp.len() != rp.len() {
             return false;
         }
-        for (l, r) in lp.iter().zip(rp) {
+        for (l, r) in lp.iter().zip(rp.iter()) {
             if !self.are_equal_caching(reg, ast, Some(l.get_jstype()), Some(r.get_jstype()))
                 || l.is_optional() != r.is_optional()
                 || l.is_variadic() != r.is_variadic()

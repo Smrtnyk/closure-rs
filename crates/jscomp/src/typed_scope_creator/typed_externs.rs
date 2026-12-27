@@ -100,7 +100,7 @@ use std::{
 /// The prepared data (`generate` writes it; a test checks that it is current).
 static DATA: &[u8] = include_bytes!("typed_externs.bin");
 
-const MAGIC: &[u8; 8] = b"CRSTXT06";
+const MAGIC: &[u8; 8] = b"CRSTXT07";
 
 include!(concat!(env!("OUT_DIR"), "/bundled_externs_fingerprint.rs"));
 
@@ -224,13 +224,14 @@ pub(super) struct Data {
     pub(super) inference: &'static [u8],
     pub(super) checks: &'static [u8],
     pub(super) constants: &'static [u8],
+    pub(super) colors: &'static [u8],
     recorded_layout: OnceLock<RecordedLayout>,
 }
 
 /// What the layout section records.
-struct RecordedLayout {
-    names: Vec<Arc<str>>,
-    range_lens: Vec<u32>,
+pub(crate) struct RecordedLayout {
+    pub(crate) names: Vec<Arc<str>>,
+    pub(crate) range_lens: Vec<u32>,
     root_offsets: Vec<u32>,
     block_len: u32,
     prop_digest: u64,
@@ -253,7 +254,7 @@ impl Data {
         }
         let mut rest = &bytes[16..];
         let mut sections = Vec::new();
-        for _ in 0..10 {
+        for _ in 0..11 {
             if rest.len() < 4 {
                 return None;
             }
@@ -275,6 +276,7 @@ impl Data {
             inference: sections[7],
             checks: sections[8],
             constants: sections[9],
+            colors: sections[10],
             recorded_layout: OnceLock::new(),
         })
     }
@@ -329,6 +331,129 @@ impl Data {
         data.extend_from_slice(&(section.len() as u32).to_le_bytes());
         data.extend_from_slice(section);
     }
+}
+
+/// Rust-only (performance divergence): O(1) zero-copy lookup table mapping normalized bundled
+/// extern `TypeId`s to their precomputed `ColorId`s directly out of `typed_externs.bin`.
+#[derive(Clone, Copy)]
+pub(crate) struct ExternColorIds {
+    restored_types: u32,
+    resolved_start: u32,
+    resolved_len: u32,
+    index_table: &'static [u8],
+    color_ids: &'static [u8],
+}
+
+impl ExternColorIds {
+    #[inline]
+    pub(crate) fn get(&self, t: TypeId) -> Option<closure_rhino::jscomp_colors::color_id::ColorId> {
+        let norm_idx = if t.0 < self.restored_types {
+            t.0 as usize
+        } else if t.0 >= self.resolved_start && t.0 - self.resolved_start < self.resolved_len {
+            (self.restored_types + (t.0 - self.resolved_start)) as usize
+        } else {
+            return None;
+        };
+        let pos = norm_idx * 2;
+        if pos + 2 > self.index_table.len() {
+            return None;
+        }
+        let slot = u16::from_le_bytes([self.index_table[pos], self.index_table[pos + 1]]) as usize;
+        if slot == 0 {
+            return None;
+        }
+        let cpos = (slot - 1) * 8;
+        let raw = i64::from_le_bytes(self.color_ids[cpos..cpos + 8].try_into().unwrap());
+        Some(closure_rhino::jscomp_colors::color_id::ColorId::from_unsigned(raw))
+    }
+}
+
+/// Rust-only (performance divergence): returns the O(1) precomputed `ColorId` table when
+/// `registry` has restored bundled externs matching `typed_externs.bin`.
+pub(crate) fn extern_color_ids(registry: &JSTypeRegistry) -> Option<ExternColorIds> {
+    let ids = registry.extern_ids()?;
+    let data = Data::get()?;
+    if data.colors.len() < 4 {
+        return None;
+    }
+    let part1_len = u32::from_le_bytes(data.colors[..4].try_into().ok()?) as usize;
+    let part1 = data.colors.get(4..4 + part1_len)?;
+    if part1.len() < 8 {
+        return None;
+    }
+    let total_types = u32::from_le_bytes(part1[0..4].try_into().ok()?) as usize;
+    let unique_count = u32::from_le_bytes(part1[4..8].try_into().ok()?) as usize;
+    let expected_total = (ids.types + ids.resolved_types.len() as u32) as usize;
+    if total_types != expected_total {
+        return None;
+    }
+    let idx_end = 8 + total_types * 2;
+    let ids_end = idx_end + unique_count * 8;
+    if ids_end != part1.len() {
+        return None;
+    }
+    Some(ExternColorIds {
+        restored_types: ids.types,
+        resolved_start: ids.resolved_types.start,
+        resolved_len: ids.resolved_types.len() as u32,
+        index_table: &part1[8..idx_end],
+        color_ids: &part1[idx_end..ids_end],
+    })
+}
+
+/// Rust-only (performance divergence): precomputed unique property node offsets for the 128
+/// unchanged bundled extern scripts, paired with their recorded `(name, range_len)`.
+pub(crate) struct ExternAstProps {
+    pub(crate) layout: &'static RecordedLayout,
+    part2: &'static [u8],
+}
+
+impl ExternAstProps {
+    /// Populates `properties` with every unique property name from the 128 unchanged bundled
+    /// extern scripts starting at `script_starts[i]`.
+    pub(crate) fn collect_into(
+        &self,
+        ast: &Ast,
+        script_starts: &[u32],
+        properties: &mut closure_rhino::fast_hash::LookupSet<JsString>,
+    ) {
+        self.for_each_name(ast, script_starts, |name| {
+            properties.insert(name.clone());
+        });
+    }
+
+    pub(crate) fn for_each_name(
+        &self,
+        ast: &Ast,
+        script_starts: &[u32],
+        mut visit: impl FnMut(&JsString),
+    ) {
+        let mut r = Reader::new(self.part2);
+        let script_count = r.u() as usize;
+        debug_assert_eq!(script_count, script_starts.len());
+        for &start in script_starts.iter().take(script_count) {
+            let count = r.u() as usize;
+            let mut offset = 0u32;
+            for _ in 0..count {
+                offset += r.u() as u32;
+                let node = NodeId::from_arena_index((start + offset) as usize);
+                visit(node.get_string_ref(ast));
+            }
+        }
+    }
+}
+
+pub(crate) fn extern_ast_props() -> Option<ExternAstProps> {
+    let data = Data::get()?;
+    if data.colors.len() < 4 {
+        return None;
+    }
+    let part1_len = u32::from_le_bytes(data.colors[..4].try_into().ok()?) as usize;
+    let part2 = data.colors.get(4 + part1_len..)?;
+    Some(ExternAstProps {
+        layout: data.recorded_layout(),
+        part2,
+    })
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2764,13 +2889,7 @@ fn check(
     if !registry.snapshot_closure_namespaces_are_legacy() {
         return Err("a non-legacy Closure namespace".into());
     }
-    // The synthetic externs declare names the bundled externs do not (VarCheck declares only
-    // names nothing declares): their places among the global declarations and global this
-    // properties do not depend on which came first.
     check_shared_names(data.shared, &synthetic.names)?;
-    // The state before the segment: verify structurally directly against `data.pre` on the happy
-    // path, falling back to `encode_state(..., Writer::with_labels())` only on mismatch (or in
-    // `CLOSURE_RS_TYPED_EXTERNS=verify` to cross-check exact agreement).
     {
         let fast_ok = verify_pre_state(builder, compiler, layout, synthetic, data.pre);
         if !fast_ok || verify_pre {
@@ -2861,7 +2980,7 @@ fn restore(
     let mut r = {
         let layout = &*layout;
         let ast: &Ast = compiler;
-        Reader::new_with(data.post, &mut |segment, offset| {
+        Reader::new_static_with(data.post, &mut |segment, offset| {
             layout
                 .node_at(segment as usize, offset as u32)
                 .string_payload(ast)

@@ -320,6 +320,9 @@ struct DeferredLoopTail {
     input: FS,
     dirty: bool,
     ran_once: bool,
+    exits: Vec<(FS, bool)>,
+    breaks: Vec<(FS, bool)>,
+    continues: Vec<(FS, bool)>,
 }
 
 /// Rust-only: whether a statement sits at the tail of a `WHILE`/`FOR`/`FOR_IN`/`FOR_OF`/
@@ -329,7 +332,6 @@ struct DeferredLoopTail {
 enum LoopTail {
     None,
     AllowDefer,
-    NoDefer,
 }
 
 /// Rust-only: true if `node` is a bare `break;`, `continue;`, or `return;` (no expression
@@ -397,12 +399,14 @@ fn may_reach_loop_header(ast: &Ast, node: NodeId) -> bool {
                 None => true,
             }
         }
+        Token::SWITCH => classify_acyclic_branch(ast, node, 0, 1, 0, LoopTail::None)
+            .is_none_or(|bf| bf.falls_through || bf.may_continue),
         Token::WHILE
         | Token::DO
         | Token::FOR
         | Token::FOR_IN
         | Token::FOR_OF
-        | Token::FOR_AWAIT_OF => classify_acyclic_branch(ast, node, 0, 1, LoopTail::None)
+        | Token::FOR_AWAIT_OF => classify_acyclic_branch(ast, node, 0, 1, 0, LoopTail::None)
             .is_none_or(|bf| bf.falls_through),
         _ => true,
     }
@@ -414,6 +418,7 @@ fn classify_acyclic_branch(
     node: NodeId,
     depth: usize,
     loop_depth: usize,
+    switch_depth: usize,
     loop_tail: LoopTail,
 ) -> Option<BranchFlow> {
     if depth > MAX_ACYCLIC_DEPTH {
@@ -439,11 +444,12 @@ fn classify_acyclic_branch(
                 may_continue: false,
             })
         }
-        Token::BREAK => (loop_depth > 0 && !node.has_children(ast)).then_some(BranchFlow {
-            falls_through: false,
-            may_break: true,
-            may_continue: false,
-        }),
+        Token::BREAK => ((loop_depth > 0 || switch_depth > 0) && !node.has_children(ast))
+            .then_some(BranchFlow {
+                falls_through: false,
+                may_break: true,
+                may_continue: false,
+            }),
         Token::CONTINUE => (loop_depth > 0 && !node.has_children(ast)).then_some(BranchFlow {
             falls_through: false,
             may_break: false,
@@ -453,7 +459,75 @@ fn classify_acyclic_branch(
             if node.is_synthetic_block(ast) {
                 return None;
             }
-            classify_acyclic_stmt_list(ast, node, depth + 1, loop_depth, loop_tail)
+            classify_acyclic_stmt_list(ast, node, depth + 1, loop_depth, switch_depth, loop_tail)
+        }
+        Token::SWITCH => {
+            if loop_tail != LoopTail::None {
+                return None;
+            }
+            let expr = node.get_first_child(ast)?;
+            let body = expr.get_next(ast)?;
+            if expr.is_try(ast) || !body.is_switch_body(ast) {
+                return None;
+            }
+            let mut has_default = false;
+            let mut prev_falls_through = false;
+            let mut may_break_switch = false;
+            let mut may_continue = false;
+            let mut child = body.get_first_child(ast);
+            while let Some(c) = child {
+                match c.get_token(ast) {
+                    Token::CASE => {
+                        if has_default {
+                            return None;
+                        }
+                        let case_expr = c.get_first_child(ast)?;
+                        let case_block = case_expr.get_next(ast)?;
+                        if case_expr.is_try(ast) || !case_block.is_block(ast) {
+                            return None;
+                        }
+                        let bf = classify_acyclic_branch(
+                            ast,
+                            case_block,
+                            depth + 1,
+                            loop_depth,
+                            switch_depth + 1,
+                            LoopTail::None,
+                        )?;
+                        prev_falls_through = bf.falls_through;
+                        may_break_switch |= bf.may_break;
+                        may_continue |= bf.may_continue;
+                    }
+                    Token::DEFAULT_CASE => {
+                        if has_default {
+                            return None;
+                        }
+                        has_default = true;
+                        let def_block = c.get_first_child(ast)?;
+                        if !def_block.is_block(ast) {
+                            return None;
+                        }
+                        let bf = classify_acyclic_branch(
+                            ast,
+                            def_block,
+                            depth + 1,
+                            loop_depth,
+                            switch_depth + 1,
+                            LoopTail::None,
+                        )?;
+                        prev_falls_through = bf.falls_through;
+                        may_break_switch |= bf.may_break;
+                        may_continue |= bf.may_continue;
+                    }
+                    _ => return None,
+                }
+                child = c.get_next(ast);
+            }
+            Some(BranchFlow {
+                falls_through: !has_default || prev_falls_through || may_break_switch,
+                may_break: false,
+                may_continue,
+            })
         }
         Token::IF => {
             let cond = node.get_first_child(ast)?;
@@ -469,12 +543,18 @@ fn classify_acyclic_branch(
                         then_branch,
                         depth + 1,
                         loop_depth,
+                        switch_depth,
                         LoopTail::None,
                     )?;
                     let e = match else_branch {
-                        Some(eb) => {
-                            classify_acyclic_branch(ast, eb, depth + 1, loop_depth, LoopTail::None)?
-                        }
+                        Some(eb) => classify_acyclic_branch(
+                            ast,
+                            eb,
+                            depth + 1,
+                            loop_depth,
+                            switch_depth,
+                            LoopTail::None,
+                        )?,
                         None => BranchFlow {
                             falls_through: true,
                             may_break: false,
@@ -483,45 +563,29 @@ fn classify_acyclic_branch(
                     };
                     (t, e)
                 }
-                LoopTail::AllowDefer | LoopTail::NoDefer => match else_branch {
+                LoopTail::AllowDefer => match else_branch {
                     None => {
-                        if is_expr_free_jump(ast, then_branch) {
-                            let t = classify_acyclic_branch(
-                                ast,
-                                then_branch,
-                                depth + 1,
-                                loop_depth,
-                                LoopTail::None,
-                            )?;
-                            (
-                                t,
-                                BranchFlow {
-                                    falls_through: true,
-                                    may_break: false,
-                                    may_continue: false,
-                                },
-                            )
-                        } else if loop_tail == LoopTail::AllowDefer {
-                            // Handled by `DeferredTail`: ON_FALSE -> loop header converges before
-                            // executing `then_branch`, matching CFG preorder priority.
-                            let t = classify_acyclic_branch(
-                                ast,
-                                then_branch,
-                                depth + 1,
-                                loop_depth,
-                                LoopTail::NoDefer,
-                            )?;
-                            (
-                                t,
-                                BranchFlow {
-                                    falls_through: true,
-                                    may_break: false,
-                                    may_continue: false,
-                                },
-                            )
+                        let t_tail = if is_expr_free_jump(ast, then_branch) {
+                            LoopTail::None
                         } else {
-                            return None;
-                        }
+                            LoopTail::AllowDefer
+                        };
+                        let t = classify_acyclic_branch(
+                            ast,
+                            then_branch,
+                            depth + 1,
+                            loop_depth,
+                            switch_depth,
+                            t_tail,
+                        )?;
+                        (
+                            t,
+                            BranchFlow {
+                                falls_through: true,
+                                may_break: false,
+                                may_continue: false,
+                            },
+                        )
                     }
                     Some(eb) => {
                         let t = classify_acyclic_branch(
@@ -529,28 +593,18 @@ fn classify_acyclic_branch(
                             then_branch,
                             depth + 1,
                             loop_depth,
-                            LoopTail::NoDefer,
+                            switch_depth,
+                            LoopTail::AllowDefer,
                         )?;
-                        if !t.falls_through && !t.may_continue {
-                            // `then_branch` never reaches the loop header, so it cannot preempt
-                            // `else_branch`.
-                            let e =
-                                classify_acyclic_branch(ast, eb, depth + 1, loop_depth, loop_tail)?;
-                            (t, e)
-                        } else if loop_tail == LoopTail::AllowDefer {
-                            // Handled by `DeferredTail`: `then_branch` -> loop header converges
-                            // before executing `else_branch`, matching CFG preorder priority.
-                            let e = classify_acyclic_branch(
-                                ast,
-                                eb,
-                                depth + 1,
-                                loop_depth,
-                                LoopTail::NoDefer,
-                            )?;
-                            (t, e)
-                        } else {
-                            return None;
-                        }
+                        let e = classify_acyclic_branch(
+                            ast,
+                            eb,
+                            depth + 1,
+                            loop_depth,
+                            switch_depth,
+                            LoopTail::AllowDefer,
+                        )?;
+                        (t, e)
                     }
                 },
             };
@@ -571,6 +625,7 @@ fn classify_acyclic_branch(
                 body,
                 depth + 1,
                 loop_depth + 1,
+                0,
                 LoopTail::AllowDefer,
             )?;
             Some(BranchFlow {
@@ -585,10 +640,8 @@ fn classify_acyclic_branch(
             if cond.is_try(ast) {
                 return None;
             }
-            // In `DO`, `cond` follows `body` in AST preorder, so back-edges to `cond` never
-            // preempt any sibling branch inside `body`.
-            let b = classify_acyclic_branch(ast, body, depth + 1, loop_depth + 1, LoopTail::None)?;
-            // Bail out if the `do` condition is statically unreachable so CFG handles dead `DO`.
+            let b =
+                classify_acyclic_branch(ast, body, depth + 1, loop_depth + 1, 0, LoopTail::None)?;
             if !b.falls_through && !b.may_continue {
                 return None;
             }
@@ -611,6 +664,7 @@ fn classify_acyclic_branch(
                 body,
                 depth + 1,
                 loop_depth + 1,
+                0,
                 LoopTail::AllowDefer,
             )?;
             if !b.falls_through && !b.may_continue && !iter.is_empty(ast) {
@@ -635,6 +689,7 @@ fn classify_acyclic_branch(
                 body,
                 depth + 1,
                 loop_depth + 1,
+                0,
                 LoopTail::AllowDefer,
             )?;
             Some(BranchFlow {
@@ -652,6 +707,7 @@ fn classify_acyclic_stmt_list(
     block: NodeId,
     depth: usize,
     loop_depth: usize,
+    switch_depth: usize,
     loop_tail: LoopTail,
 ) -> Option<BranchFlow> {
     let mut falls_through = true;
@@ -685,7 +741,7 @@ fn classify_acyclic_stmt_list(
         } else {
             LoopTail::None
         };
-        let bf = classify_acyclic_branch(ast, stmt, depth, loop_depth, stmt_tail)?;
+        let bf = classify_acyclic_branch(ast, stmt, depth, loop_depth, switch_depth, stmt_tail)?;
         falls_through = bf.falls_through;
         may_break |= bf.may_break;
         may_continue |= bf.may_continue;
@@ -1107,7 +1163,7 @@ impl<'a> TypeInference<'a> {
             return Some(AcyclicFunctionBody::ArrowExpr(body));
         }
         if body.is_synthetic_block(ast)
-            || classify_acyclic_stmt_list(ast, body, 0, 0, LoopTail::None).is_none()
+            || classify_acyclic_stmt_list(ast, body, 0, 0, 0, LoopTail::None).is_none()
         {
             return None;
         }
@@ -1253,44 +1309,49 @@ impl<'a> TypeInference<'a> {
         }
     }
 
-    /// Rust-only (performance divergence): directly sets parameter AST `JSType`s on an unchanged
-    /// bundled extern plain function stub whose local `TypedScope` was omitted.
-    pub(crate) fn infer_extern_stub_parameter_nodes_only(
+    /// Rust-only (performance divergence): directly sets parameter AST `JSType`s on a batch of
+    /// unchanged bundled extern plain function stubs whose local `TypedScope` was omitted.
+    pub(crate) fn infer_extern_stub_parameter_nodes_batch(
         compiler: &mut AbstractCompiler,
-        function: NodeId,
+        functions: &[NodeId],
     ) {
-        let params = function.get_second_child(compiler).unwrap();
-        let mut node = params.get_first_child(compiler);
-        if node.is_none() {
+        if functions.is_empty() {
             return;
         }
-        let function_type = function.get_jstype(compiler);
-        let (signature, unknown) = {
-            let registry = compiler.get_type_registry();
-            (
-                closure_jstype::js_type::to_maybe_function_type(registry, function_type),
-                registry.get_native_object_type(JSTypeNative::UNKNOWN_TYPE),
-            )
-        };
-        if let Some(signature) = signature {
-            let mut param_idx = 0usize;
-            while let Some(param) = node {
-                let inferred = signature
-                    .get_parameters_ref(compiler.get_type_registry())
-                    .get(param_idx)
-                    .map(closure_jstype::function_type::Parameter::get_jstype)
-                    .or_else(|| param.get_jstype(compiler))
-                    .unwrap_or(unknown);
-                param.set_jstype(compiler, Some(inferred));
-                param_idx += 1;
-                node = param.get_next(compiler);
+        let (registry, ast) = compiler.get_type_registry_and_ast();
+        let unknown = registry.get_native_object_type(JSTypeNative::UNKNOWN_TYPE);
+        for &function in functions {
+            let params = function.get_second_child(ast).unwrap();
+            let mut node = params.get_first_child(ast);
+            if node.is_none() {
+                continue;
             }
-        } else {
-            while let Some(param) = node {
-                if param.get_jstype(compiler).is_none() {
-                    param.set_jstype(compiler, Some(unknown));
+            let function_type = function.get_jstype(ast);
+            if let Some(signature) =
+                closure_jstype::js_type::to_maybe_function_type(registry, function_type)
+            {
+                let sig_params = signature.get_parameters_ref(registry);
+                let mut param_idx = 0usize;
+                while let Some(param) = node {
+                    let existing = param.get_jstype(ast);
+                    let inferred = sig_params
+                        .get(param_idx)
+                        .map(closure_jstype::function_type::Parameter::get_jstype)
+                        .or(existing)
+                        .unwrap_or(unknown);
+                    if existing != Some(inferred) {
+                        param.set_jstype(ast, Some(inferred));
+                    }
+                    param_idx += 1;
+                    node = param.get_next(ast);
                 }
-                node = param.get_next(compiler);
+            } else {
+                while let Some(param) = node {
+                    if param.get_jstype(ast).is_none() {
+                        param.set_jstype(ast, Some(unknown));
+                    }
+                    node = param.get_next(ast);
+                }
             }
         }
     }
@@ -1608,6 +1669,7 @@ impl<'a> InferenceTransfer<'a> {
                 }
                 Token::BLOCK
                 | Token::IF
+                | Token::SWITCH
                 | Token::WHILE
                 | Token::DO
                 | Token::FOR
@@ -1721,6 +1783,103 @@ impl<'a> InferenceTransfer<'a> {
                     exits.push(false_flow);
                 }
             }
+            Token::SWITCH => {
+                let sw_out = if same_scope(&flow, &self.bottom_scope) {
+                    flow
+                } else {
+                    self.flow_through(compiler, stmt, flow)
+                };
+                let body = stmt.get_last_child(compiler).unwrap();
+                let body_out = if same_scope(&sw_out, &self.bottom_scope) {
+                    sw_out
+                } else {
+                    self.flow_through(compiler, body, sw_out)
+                };
+                let mut false_flow = body_out;
+                let mut fallthrough = self.bottom_scope.clone();
+                let mut case_exits: Vec<FS> = Vec::new();
+                let mut switch_breaks: Vec<FS> = Vec::new();
+                let mut child = body.get_first_child(compiler);
+                while let Some(c) = child {
+                    let next = c.get_next(compiler);
+                    match c.get_token(compiler) {
+                        Token::CASE => {
+                            let case_out = if same_scope(&false_flow, &self.bottom_scope) {
+                                false_flow
+                            } else {
+                                self.flow_through(compiler, c, false_flow)
+                            };
+                            let case_expr = c.get_first_child(compiler).unwrap();
+                            let case_block = case_expr.get_next(compiler).unwrap();
+                            let cond_flow = self.traverse(compiler, case_expr, case_out);
+                            let true_flow = self.get_preciser_scope(
+                                compiler,
+                                c,
+                                cond_flow.clone(),
+                                Outcome::TRUE,
+                            );
+                            false_flow =
+                                self.get_preciser_scope(compiler, c, cond_flow, Outcome::FALSE);
+                            let body_in = if same_scope(&fallthrough, &self.bottom_scope) {
+                                true_flow
+                            } else if same_scope(&true_flow, &self.bottom_scope) {
+                                fallthrough
+                            } else {
+                                self.join_two_flows(compiler, &fallthrough, true_flow)
+                            };
+                            case_exits.clear();
+                            self.exec_acyclic_stmt(
+                                compiler,
+                                case_block,
+                                body_in,
+                                &mut case_exits,
+                                &mut switch_breaks,
+                                continues,
+                            );
+                            fallthrough = self.join_flow_vec(compiler, &mut case_exits);
+                        }
+                        Token::DEFAULT_CASE => {
+                            let def_out = if same_scope(&false_flow, &self.bottom_scope) {
+                                false_flow
+                            } else {
+                                self.flow_through(compiler, c, false_flow)
+                            };
+                            let def_block = c.get_first_child(compiler).unwrap();
+                            let body_in = if same_scope(&fallthrough, &self.bottom_scope) {
+                                def_out
+                            } else if same_scope(&def_out, &self.bottom_scope) {
+                                fallthrough
+                            } else {
+                                self.join_two_flows(compiler, &fallthrough, def_out)
+                            };
+                            case_exits.clear();
+                            self.exec_acyclic_stmt(
+                                compiler,
+                                def_block,
+                                body_in,
+                                &mut case_exits,
+                                &mut switch_breaks,
+                                continues,
+                            );
+                            fallthrough = self.join_flow_vec(compiler, &mut case_exits);
+                            false_flow = self.bottom_scope.clone();
+                        }
+                        other => unreachable!("unexpected SWITCH_BODY child {other:?}"),
+                    }
+                    child = next;
+                }
+                for f in switch_breaks {
+                    if !same_scope(&f, &self.bottom_scope) {
+                        exits.push(f);
+                    }
+                }
+                if !same_scope(&fallthrough, &self.bottom_scope) {
+                    exits.push(fallthrough);
+                }
+                if !same_scope(&false_flow, &self.bottom_scope) {
+                    exits.push(false_flow);
+                }
+            }
             Token::WHILE
             | Token::FOR
             | Token::FOR_IN
@@ -1781,35 +1940,68 @@ impl<'a> InferenceTransfer<'a> {
         compiler: &mut AbstractCompiler,
         p1_exits: &[(FS, bool)],
         p1_conts: &[(FS, bool)],
-        p2_exits: &[(FS, bool)],
-        p2_conts: &[(FS, bool)],
+        deferred: &[DeferredLoopTail],
     ) -> FS {
-        let total = p1_exits.len() + p1_conts.len() + p2_exits.len() + p2_conts.len();
+        let mut total = p1_exits.len() + p1_conts.len();
+        for t in deferred {
+            total += t.exits.len() + t.continues.len();
+        }
         match total {
             0 => self.bottom_scope.clone(),
             1 => p1_exits
                 .iter()
                 .chain(p1_conts)
-                .chain(p2_exits)
-                .chain(p2_conts)
+                .chain(
+                    deferred
+                        .iter()
+                        .flat_map(|t| t.exits.iter().chain(t.continues.iter())),
+                )
                 .next()
                 .unwrap()
                 .0
                 .clone(),
             _ => {
                 let mut joiner = FlowScopeJoinOp::new();
-                for (f, _) in p1_exits
-                    .iter()
-                    .chain(p1_conts)
-                    .chain(p2_exits)
-                    .chain(p2_conts)
-                {
+                for (f, _) in p1_exits.iter().chain(p1_conts).chain(
+                    deferred
+                        .iter()
+                        .flat_map(|t| t.exits.iter().chain(t.continues.iter())),
+                ) {
                     joiner.join_linked(compiler, f.clone());
                 }
                 joiner
                     .finish_linked()
                     .unwrap_or_else(|| self.bottom_scope.clone())
             }
+        }
+    }
+
+    #[inline]
+    fn defer_loop_branch(
+        deferred: &mut Vec<DeferredLoopTail>,
+        insert_pos: &mut usize,
+        branch: NodeId,
+        input: FS,
+        ch: bool,
+    ) {
+        if let Some(tail) = deferred.iter_mut().find(|t| t.branch == branch) {
+            tail.input = input;
+            tail.dirty |= ch;
+        } else {
+            let pos = (*insert_pos).min(deferred.len());
+            deferred.insert(
+                pos,
+                DeferredLoopTail {
+                    branch,
+                    input,
+                    dirty: true,
+                    ran_once: false,
+                    exits: Vec::new(),
+                    breaks: Vec::new(),
+                    continues: Vec::new(),
+                },
+            );
+            *insert_pos = pos + 1;
         }
     }
 
@@ -1828,7 +2020,7 @@ impl<'a> InferenceTransfer<'a> {
         breaks: &mut Vec<(FS, bool)>,
         continues: &mut Vec<(FS, bool)>,
         cache: &mut LoopFlowCache,
-        deferred_tail: Option<&mut Option<DeferredLoopTail>>,
+        deferred_tail: Option<(&mut Vec<DeferredLoopTail>, &mut usize)>,
     ) {
         let mut fast_block_scope: Option<TypedScope> = None;
         let (mut cur, mut cur_changed) = if !changed_in && cache.has(block, 0) {
@@ -1927,6 +2119,7 @@ impl<'a> InferenceTransfer<'a> {
                 }
                 Token::BLOCK
                 | Token::IF
+                | Token::SWITCH
                 | Token::WHILE
                 | Token::DO
                 | Token::FOR
@@ -1992,7 +2185,7 @@ impl<'a> InferenceTransfer<'a> {
         breaks: &mut Vec<(FS, bool)>,
         continues: &mut Vec<(FS, bool)>,
         cache: &mut LoopFlowCache,
-        deferred_tail: Option<&mut Option<DeferredLoopTail>>,
+        deferred_tail: Option<(&mut Vec<DeferredLoopTail>, &mut usize)>,
     ) {
         match stmt.get_token(compiler) {
             Token::EXPR_RESULT
@@ -2098,27 +2291,19 @@ impl<'a> InferenceTransfer<'a> {
                     let f_ch = cache.update(compiler, &self.bottom_scope, stmt, 2, &ff);
                     (tf, ff, t_ch, f_ch, out_ch || t_ch || f_ch)
                 };
-                if let Some(slot) = deferred_tail {
+                if let Some((deferred, insert_pos)) = deferred_tail {
                     match else_branch {
                         None if !is_expr_free_jump(compiler, then_branch) => {
                             // Match CFG preorder priority: `ON_FALSE -> loop header` converges
                             // before executing `then_branch`.
                             if !same_scope(&true_flow, &self.bottom_scope) {
-                                match slot {
-                                    Some(tail) => {
-                                        debug_assert_eq!(tail.branch, then_branch);
-                                        tail.input = true_flow;
-                                        tail.dirty |= t_ch;
-                                    }
-                                    None => {
-                                        *slot = Some(DeferredLoopTail {
-                                            branch: then_branch,
-                                            input: true_flow,
-                                            dirty: true,
-                                            ran_once: false,
-                                        });
-                                    }
-                                }
+                                Self::defer_loop_branch(
+                                    deferred,
+                                    insert_pos,
+                                    then_branch,
+                                    true_flow,
+                                    t_ch,
+                                );
                             }
                             if !same_scope(&false_flow, &self.bottom_scope) {
                                 exits.push((false_flow, branch_changed));
@@ -2136,27 +2321,19 @@ impl<'a> InferenceTransfer<'a> {
                                 breaks,
                                 continues,
                                 cache,
-                                None,
+                                Some((deferred, insert_pos)),
                             );
                             if then_reaches_header {
                                 // Match CFG preorder priority: `then_branch -> loop header`
                                 // converges before executing `else_branch`.
                                 if !same_scope(&false_flow, &self.bottom_scope) {
-                                    match slot {
-                                        Some(tail) => {
-                                            debug_assert_eq!(tail.branch, else_branch);
-                                            tail.input = false_flow;
-                                            tail.dirty |= f_ch;
-                                        }
-                                        None => {
-                                            *slot = Some(DeferredLoopTail {
-                                                branch: else_branch,
-                                                input: false_flow,
-                                                dirty: true,
-                                                ran_once: false,
-                                            });
-                                        }
-                                    }
+                                    Self::defer_loop_branch(
+                                        deferred,
+                                        insert_pos,
+                                        else_branch,
+                                        false_flow,
+                                        f_ch,
+                                    );
                                 }
                             } else {
                                 self.exec_loop_stmt(
@@ -2168,7 +2345,7 @@ impl<'a> InferenceTransfer<'a> {
                                     breaks,
                                     continues,
                                     cache,
-                                    Some(slot),
+                                    Some((deferred, insert_pos)),
                                 );
                             }
                             return;
@@ -2201,6 +2378,149 @@ impl<'a> InferenceTransfer<'a> {
                     );
                 } else if !same_scope(&false_flow, &self.bottom_scope) {
                     exits.push((false_flow, branch_changed));
+                }
+            }
+            Token::SWITCH => {
+                let (sw_out, sw_ch) = if !changed_in && cache.has(stmt, 0) {
+                    (cache.get_or_bottom(&self.bottom_scope, stmt, 0), false)
+                } else {
+                    let out = if same_scope(&flow, &self.bottom_scope) {
+                        flow
+                    } else {
+                        self.flow_through(compiler, stmt, flow)
+                    };
+                    let ch = cache.update(compiler, &self.bottom_scope, stmt, 0, &out);
+                    (out, ch)
+                };
+                let body = stmt.get_last_child(compiler).unwrap();
+                let (body_out, body_ch) = if !sw_ch && cache.has(body, 0) {
+                    (cache.get_or_bottom(&self.bottom_scope, body, 0), false)
+                } else {
+                    let out = if same_scope(&sw_out, &self.bottom_scope) {
+                        sw_out
+                    } else {
+                        self.flow_through(compiler, body, sw_out)
+                    };
+                    let ch = cache.update(compiler, &self.bottom_scope, body, 0, &out);
+                    (out, ch)
+                };
+                let mut false_flow = body_out;
+                let mut false_ch = body_ch;
+                let mut fallthrough = self.bottom_scope.clone();
+                let mut fall_ch = false;
+                let mut case_exits: Vec<(FS, bool)> = Vec::new();
+                let mut switch_breaks: Vec<(FS, bool)> = Vec::new();
+                let mut child = body.get_first_child(compiler);
+                while let Some(c) = child {
+                    let next = c.get_next(compiler);
+                    match c.get_token(compiler) {
+                        Token::CASE => {
+                            let case_expr = c.get_first_child(compiler).unwrap();
+                            let case_block = case_expr.get_next(compiler).unwrap();
+                            let (true_flow, next_false, b_ch) = if !false_ch && cache.has(c, 0) {
+                                (
+                                    cache.get_or_bottom(&self.bottom_scope, c, 1),
+                                    cache.get_or_bottom(&self.bottom_scope, c, 2),
+                                    false,
+                                )
+                            } else {
+                                let case_out = if same_scope(&false_flow, &self.bottom_scope) {
+                                    false_flow
+                                } else {
+                                    self.flow_through(compiler, c, false_flow)
+                                };
+                                let out_ch =
+                                    cache.update(compiler, &self.bottom_scope, c, 0, &case_out);
+                                let cond_flow = self.traverse(compiler, case_expr, case_out);
+                                let tf = self.get_preciser_scope(
+                                    compiler,
+                                    c,
+                                    cond_flow.clone(),
+                                    Outcome::TRUE,
+                                );
+                                let ff =
+                                    self.get_preciser_scope(compiler, c, cond_flow, Outcome::FALSE);
+                                let t_ch = cache.update(compiler, &self.bottom_scope, c, 1, &tf);
+                                let f_ch = cache.update(compiler, &self.bottom_scope, c, 2, &ff);
+                                (tf, ff, out_ch || t_ch || f_ch)
+                            };
+                            false_flow = next_false;
+                            false_ch = b_ch;
+                            let body_in = if same_scope(&fallthrough, &self.bottom_scope) {
+                                true_flow
+                            } else if same_scope(&true_flow, &self.bottom_scope) {
+                                fallthrough
+                            } else {
+                                self.join_two_flows(compiler, &fallthrough, true_flow)
+                            };
+                            let body_in_ch = fall_ch || b_ch;
+                            case_exits.clear();
+                            self.exec_loop_stmt(
+                                compiler,
+                                case_block,
+                                body_in,
+                                body_in_ch,
+                                &mut case_exits,
+                                &mut switch_breaks,
+                                continues,
+                                cache,
+                                None,
+                            );
+                            fall_ch = case_exits.iter().any(|(_, c)| *c);
+                            fallthrough = self.join_tagged_flow_vec(compiler, &mut case_exits);
+                        }
+                        Token::DEFAULT_CASE => {
+                            let def_block = c.get_first_child(compiler).unwrap();
+                            let (def_out, def_ch) = if !false_ch && cache.has(c, 0) {
+                                (cache.get_or_bottom(&self.bottom_scope, c, 0), false)
+                            } else {
+                                let out = if same_scope(&false_flow, &self.bottom_scope) {
+                                    false_flow
+                                } else {
+                                    self.flow_through(compiler, c, false_flow)
+                                };
+                                let ch = cache.update(compiler, &self.bottom_scope, c, 0, &out);
+                                (out, ch)
+                            };
+                            let body_in = if same_scope(&fallthrough, &self.bottom_scope) {
+                                def_out
+                            } else if same_scope(&def_out, &self.bottom_scope) {
+                                fallthrough
+                            } else {
+                                self.join_two_flows(compiler, &fallthrough, def_out)
+                            };
+                            let body_in_ch = fall_ch || def_ch;
+                            case_exits.clear();
+                            self.exec_loop_stmt(
+                                compiler,
+                                def_block,
+                                body_in,
+                                body_in_ch,
+                                &mut case_exits,
+                                &mut switch_breaks,
+                                continues,
+                                cache,
+                                None,
+                            );
+                            fall_ch = case_exits.iter().any(|(_, c)| *c);
+                            fallthrough = self.join_tagged_flow_vec(compiler, &mut case_exits);
+                            false_flow = self.bottom_scope.clone();
+                            false_ch = false;
+                        }
+                        other => unreachable!("unexpected SWITCH_BODY child {other:?}"),
+                    }
+                    child = next;
+                }
+                for (f, ch) in switch_breaks {
+                    if !same_scope(&f, &self.bottom_scope) {
+                        exits.push((f, ch));
+                    }
+                }
+                if !same_scope(&fallthrough, &self.bottom_scope) {
+                    exits.push((fallthrough, fall_ch));
+                }
+                if !same_scope(&false_flow, &self.bottom_scope) {
+                    exits.push((false_flow, false_ch));
                 }
             }
             Token::WHILE => {
@@ -2248,14 +2568,11 @@ impl<'a> InferenceTransfer<'a> {
         let mut phase1_exits: Vec<(FS, bool)> = Vec::new();
         let mut phase1_breaks: Vec<(FS, bool)> = Vec::new();
         let mut phase1_continues: Vec<(FS, bool)> = Vec::new();
-        let mut phase2_exits: Vec<(FS, bool)> = Vec::new();
-        let mut phase2_breaks: Vec<(FS, bool)> = Vec::new();
-        let mut phase2_continues: Vec<(FS, bool)> = Vec::new();
-        let mut deferred: Option<DeferredLoopTail> = None;
+        let mut deferred: Vec<DeferredLoopTail> = Vec::new();
         let mut any_exit_changed = false;
         let mut final_false: Option<FS>;
         let mut steps = 0usize;
-        loop {
+        'outer: loop {
             steps += 1;
             if steps > MAX_STRUCTURED_LOOP_ITERS {
                 panic!(
@@ -2283,6 +2600,7 @@ impl<'a> InferenceTransfer<'a> {
                 phase1_exits.clear();
                 phase1_breaks.clear();
                 phase1_continues.clear();
+                let mut insert_pos = 0usize;
                 self.exec_loop_stmt(
                     compiler,
                     body,
@@ -2292,19 +2610,18 @@ impl<'a> InferenceTransfer<'a> {
                     &mut phase1_breaks,
                     &mut phase1_continues,
                     cache,
-                    Some(&mut deferred),
+                    Some((&mut deferred, &mut insert_pos)),
                 );
                 any_exit_changed |= phase1_breaks.iter().any(|(_, c)| *c);
                 let back_ch = phase1_exits.iter().any(|(_, c)| *c)
                     || phase1_continues.iter().any(|(_, c)| *c);
                 if back_ch {
-                    let back = if deferred.is_some() {
+                    let back = if !deferred.is_empty() {
                         self.join_phase_back_edges(
                             compiler,
                             &phase1_exits,
                             &phase1_continues,
-                            &phase2_exits,
-                            &phase2_continues,
+                            &deferred,
                         )
                     } else {
                         phase1_exits.append(&mut phase1_continues);
@@ -2316,42 +2633,45 @@ impl<'a> InferenceTransfer<'a> {
                         && compiler.get_type_registry().property_mutation_epoch() == prop_epoch)
                     {
                         header_in = next_in;
-                        continue;
+                        continue 'outer;
                     }
                 }
             }
-            if let Some(ref mut tail) = deferred
-                && (!tail.ran_once || tail.dirty)
-            {
-                let branch = tail.branch;
-                let b_in = tail.input.clone();
-                let b_ch = tail.dirty || !tail.ran_once;
-                tail.dirty = false;
-                tail.ran_once = true;
-                phase2_exits.clear();
-                phase2_breaks.clear();
-                phase2_continues.clear();
+            while let Some(idx) = deferred.iter().position(|t| !t.ran_once || t.dirty) {
+                let branch = deferred[idx].branch;
+                let b_in = deferred[idx].input.clone();
+                let b_ch = deferred[idx].dirty || !deferred[idx].ran_once;
+                deferred[idx].dirty = false;
+                deferred[idx].ran_once = true;
+                let mut t_exits = std::mem::take(&mut deferred[idx].exits);
+                let mut t_breaks = std::mem::take(&mut deferred[idx].breaks);
+                let mut t_conts = std::mem::take(&mut deferred[idx].continues);
+                t_exits.clear();
+                t_breaks.clear();
+                t_conts.clear();
+                let mut insert_pos = idx + 1;
                 self.exec_loop_stmt(
                     compiler,
                     branch,
                     b_in,
                     b_ch,
-                    &mut phase2_exits,
-                    &mut phase2_breaks,
-                    &mut phase2_continues,
+                    &mut t_exits,
+                    &mut t_breaks,
+                    &mut t_conts,
                     cache,
-                    None,
+                    Some((&mut deferred, &mut insert_pos)),
                 );
-                any_exit_changed |= phase2_breaks.iter().any(|(_, c)| *c);
-                let p2_ch = phase2_exits.iter().any(|(_, c)| *c)
-                    || phase2_continues.iter().any(|(_, c)| *c);
+                any_exit_changed |= t_breaks.iter().any(|(_, c)| *c);
+                let p2_ch = t_exits.iter().any(|(_, c)| *c) || t_conts.iter().any(|(_, c)| *c);
+                deferred[idx].exits = t_exits;
+                deferred[idx].breaks = t_breaks;
+                deferred[idx].continues = t_conts;
                 if p2_ch {
                     let back = self.join_phase_back_edges(
                         compiler,
                         &phase1_exits,
                         &phase1_continues,
-                        &phase2_exits,
-                        &phase2_continues,
+                        &deferred,
                     );
                     cache.set(stmt, 3, &back);
                     let next_in = self.join_two_flows(compiler, &entry, back);
@@ -2359,20 +2679,23 @@ impl<'a> InferenceTransfer<'a> {
                         && compiler.get_type_registry().property_mutation_epoch() == prop_epoch)
                     {
                         header_in = next_in;
-                        continue;
+                        continue 'outer;
                     }
                 }
             }
             break;
         }
-        let mut saved_exits = Vec::with_capacity(phase1_breaks.len() + phase2_breaks.len() + 1);
+        let mut saved_exits = Vec::with_capacity(phase1_breaks.len() + 1);
         if let Some(f) = final_false
             && !same_scope(&f, &self.bottom_scope)
         {
             saved_exits.push(f.clone());
             exits.push((f, any_exit_changed));
         }
-        for (b, _) in phase1_breaks.into_iter().chain(phase2_breaks) {
+        for (b, _) in phase1_breaks
+            .into_iter()
+            .chain(deferred.into_iter().flat_map(|t| t.breaks))
+        {
             if !same_scope(&b, &self.bottom_scope) {
                 saved_exits.push(b.clone());
                 exits.push((b, any_exit_changed));
@@ -2424,14 +2747,11 @@ impl<'a> InferenceTransfer<'a> {
         let mut phase1_exits: Vec<(FS, bool)> = Vec::new();
         let mut phase1_breaks: Vec<(FS, bool)> = Vec::new();
         let mut phase1_continues: Vec<(FS, bool)> = Vec::new();
-        let mut phase2_exits: Vec<(FS, bool)> = Vec::new();
-        let mut phase2_breaks: Vec<(FS, bool)> = Vec::new();
-        let mut phase2_continues: Vec<(FS, bool)> = Vec::new();
-        let mut deferred: Option<DeferredLoopTail> = None;
+        let mut deferred: Vec<DeferredLoopTail> = Vec::new();
         let mut any_exit_changed = false;
         let mut final_false: Option<FS>;
         let mut steps = 0usize;
-        loop {
+        'outer: loop {
             steps += 1;
             if steps > MAX_STRUCTURED_LOOP_ITERS {
                 panic!(
@@ -2462,6 +2782,7 @@ impl<'a> InferenceTransfer<'a> {
                 phase1_exits.clear();
                 phase1_breaks.clear();
                 phase1_continues.clear();
+                let mut insert_pos = 0usize;
                 self.exec_loop_stmt(
                     compiler,
                     body,
@@ -2471,19 +2792,18 @@ impl<'a> InferenceTransfer<'a> {
                     &mut phase1_breaks,
                     &mut phase1_continues,
                     cache,
-                    Some(&mut deferred),
+                    Some((&mut deferred, &mut insert_pos)),
                 );
                 any_exit_changed |= phase1_breaks.iter().any(|(_, c)| *c);
                 let body_back_ch = phase1_exits.iter().any(|(_, c)| *c)
                     || phase1_continues.iter().any(|(_, c)| *c);
                 if body_back_ch {
-                    let iter_in = if deferred.is_some() {
+                    let iter_in = if !deferred.is_empty() {
                         self.join_phase_back_edges(
                             compiler,
                             &phase1_exits,
                             &phase1_continues,
-                            &phase2_exits,
-                            &phase2_continues,
+                            &deferred,
                         )
                     } else {
                         phase1_exits.append(&mut phase1_continues);
@@ -2501,43 +2821,46 @@ impl<'a> InferenceTransfer<'a> {
                             && compiler.get_type_registry().property_mutation_epoch() == prop_epoch)
                         {
                             header_in = next_in;
-                            continue;
+                            continue 'outer;
                         }
                     }
                 }
             }
-            if let Some(ref mut tail) = deferred
-                && (!tail.ran_once || tail.dirty)
-            {
-                let branch = tail.branch;
-                let b_in = tail.input.clone();
-                let b_ch = tail.dirty || !tail.ran_once;
-                tail.dirty = false;
-                tail.ran_once = true;
-                phase2_exits.clear();
-                phase2_breaks.clear();
-                phase2_continues.clear();
+            while let Some(idx) = deferred.iter().position(|t| !t.ran_once || t.dirty) {
+                let branch = deferred[idx].branch;
+                let b_in = deferred[idx].input.clone();
+                let b_ch = deferred[idx].dirty || !deferred[idx].ran_once;
+                deferred[idx].dirty = false;
+                deferred[idx].ran_once = true;
+                let mut t_exits = std::mem::take(&mut deferred[idx].exits);
+                let mut t_breaks = std::mem::take(&mut deferred[idx].breaks);
+                let mut t_conts = std::mem::take(&mut deferred[idx].continues);
+                t_exits.clear();
+                t_breaks.clear();
+                t_conts.clear();
+                let mut insert_pos = idx + 1;
                 self.exec_loop_stmt(
                     compiler,
                     branch,
                     b_in,
                     b_ch,
-                    &mut phase2_exits,
-                    &mut phase2_breaks,
-                    &mut phase2_continues,
+                    &mut t_exits,
+                    &mut t_breaks,
+                    &mut t_conts,
                     cache,
-                    None,
+                    Some((&mut deferred, &mut insert_pos)),
                 );
-                any_exit_changed |= phase2_breaks.iter().any(|(_, c)| *c);
-                let p2_ch = phase2_exits.iter().any(|(_, c)| *c)
-                    || phase2_continues.iter().any(|(_, c)| *c);
+                any_exit_changed |= t_breaks.iter().any(|(_, c)| *c);
+                let p2_ch = t_exits.iter().any(|(_, c)| *c) || t_conts.iter().any(|(_, c)| *c);
+                deferred[idx].exits = t_exits;
+                deferred[idx].breaks = t_breaks;
+                deferred[idx].continues = t_conts;
                 if p2_ch {
                     let iter_in = self.join_phase_back_edges(
                         compiler,
                         &phase1_exits,
                         &phase1_continues,
-                        &phase2_exits,
-                        &phase2_continues,
+                        &deferred,
                     );
                     let iter_out = if same_scope(&iter_in, &self.bottom_scope) {
                         iter_in
@@ -2551,21 +2874,24 @@ impl<'a> InferenceTransfer<'a> {
                             && compiler.get_type_registry().property_mutation_epoch() == prop_epoch)
                         {
                             header_in = next_in;
-                            continue;
+                            continue 'outer;
                         }
                     }
                 }
             }
             break;
         }
-        let mut saved_exits = Vec::with_capacity(phase1_breaks.len() + phase2_breaks.len() + 1);
+        let mut saved_exits = Vec::with_capacity(phase1_breaks.len() + 1);
         if let Some(f) = final_false
             && !same_scope(&f, &self.bottom_scope)
         {
             saved_exits.push(f.clone());
             exits.push((f, any_exit_changed));
         }
-        for (b, _) in phase1_breaks.into_iter().chain(phase2_breaks) {
+        for (b, _) in phase1_breaks
+            .into_iter()
+            .chain(deferred.into_iter().flat_map(|t| t.breaks))
+        {
             if !same_scope(&b, &self.bottom_scope) {
                 saved_exits.push(b.clone());
                 exits.push((b, any_exit_changed));
@@ -2619,14 +2945,11 @@ impl<'a> InferenceTransfer<'a> {
         let mut phase1_exits: Vec<(FS, bool)> = Vec::new();
         let mut phase1_breaks: Vec<(FS, bool)> = Vec::new();
         let mut phase1_continues: Vec<(FS, bool)> = Vec::new();
-        let mut phase2_exits: Vec<(FS, bool)> = Vec::new();
-        let mut phase2_breaks: Vec<(FS, bool)> = Vec::new();
-        let mut phase2_continues: Vec<(FS, bool)> = Vec::new();
-        let mut deferred: Option<DeferredLoopTail> = None;
+        let mut deferred: Vec<DeferredLoopTail> = Vec::new();
         let mut any_exit_changed = false;
         let mut final_false: FS;
         let mut steps = 0usize;
-        loop {
+        'outer: loop {
             steps += 1;
             if steps > MAX_STRUCTURED_LOOP_ITERS {
                 panic!(
@@ -2652,6 +2975,7 @@ impl<'a> InferenceTransfer<'a> {
                 phase1_exits.clear();
                 phase1_breaks.clear();
                 phase1_continues.clear();
+                let mut insert_pos = 0usize;
                 self.exec_loop_stmt(
                     compiler,
                     body,
@@ -2661,19 +2985,18 @@ impl<'a> InferenceTransfer<'a> {
                     &mut phase1_breaks,
                     &mut phase1_continues,
                     cache,
-                    Some(&mut deferred),
+                    Some((&mut deferred, &mut insert_pos)),
                 );
                 any_exit_changed |= phase1_breaks.iter().any(|(_, c)| *c);
                 let back_ch = phase1_exits.iter().any(|(_, c)| *c)
                     || phase1_continues.iter().any(|(_, c)| *c);
                 if back_ch {
-                    let back = if deferred.is_some() {
+                    let back = if !deferred.is_empty() {
                         self.join_phase_back_edges(
                             compiler,
                             &phase1_exits,
                             &phase1_continues,
-                            &phase2_exits,
-                            &phase2_continues,
+                            &deferred,
                         )
                     } else {
                         phase1_exits.append(&mut phase1_continues);
@@ -2685,42 +3008,45 @@ impl<'a> InferenceTransfer<'a> {
                         && compiler.get_type_registry().property_mutation_epoch() == prop_epoch)
                     {
                         header_in = next_in;
-                        continue;
+                        continue 'outer;
                     }
                 }
             }
-            if let Some(ref mut tail) = deferred
-                && (!tail.ran_once || tail.dirty)
-            {
-                let branch = tail.branch;
-                let b_in = tail.input.clone();
-                let b_ch = tail.dirty || !tail.ran_once;
-                tail.dirty = false;
-                tail.ran_once = true;
-                phase2_exits.clear();
-                phase2_breaks.clear();
-                phase2_continues.clear();
+            while let Some(idx) = deferred.iter().position(|t| !t.ran_once || t.dirty) {
+                let branch = deferred[idx].branch;
+                let b_in = deferred[idx].input.clone();
+                let b_ch = deferred[idx].dirty || !deferred[idx].ran_once;
+                deferred[idx].dirty = false;
+                deferred[idx].ran_once = true;
+                let mut t_exits = std::mem::take(&mut deferred[idx].exits);
+                let mut t_breaks = std::mem::take(&mut deferred[idx].breaks);
+                let mut t_conts = std::mem::take(&mut deferred[idx].continues);
+                t_exits.clear();
+                t_breaks.clear();
+                t_conts.clear();
+                let mut insert_pos = idx + 1;
                 self.exec_loop_stmt(
                     compiler,
                     branch,
                     b_in,
                     b_ch,
-                    &mut phase2_exits,
-                    &mut phase2_breaks,
-                    &mut phase2_continues,
+                    &mut t_exits,
+                    &mut t_breaks,
+                    &mut t_conts,
                     cache,
-                    None,
+                    Some((&mut deferred, &mut insert_pos)),
                 );
-                any_exit_changed |= phase2_breaks.iter().any(|(_, c)| *c);
-                let p2_ch = phase2_exits.iter().any(|(_, c)| *c)
-                    || phase2_continues.iter().any(|(_, c)| *c);
+                any_exit_changed |= t_breaks.iter().any(|(_, c)| *c);
+                let p2_ch = t_exits.iter().any(|(_, c)| *c) || t_conts.iter().any(|(_, c)| *c);
+                deferred[idx].exits = t_exits;
+                deferred[idx].breaks = t_breaks;
+                deferred[idx].continues = t_conts;
                 if p2_ch {
                     let back = self.join_phase_back_edges(
                         compiler,
                         &phase1_exits,
                         &phase1_continues,
-                        &phase2_exits,
-                        &phase2_continues,
+                        &deferred,
                     );
                     cache.set(stmt, 3, &back);
                     let next_in = self.join_two_flows(compiler, &entry, back);
@@ -2728,18 +3054,21 @@ impl<'a> InferenceTransfer<'a> {
                         && compiler.get_type_registry().property_mutation_epoch() == prop_epoch)
                     {
                         header_in = next_in;
-                        continue;
+                        continue 'outer;
                     }
                 }
             }
             break;
         }
-        let mut saved_exits = Vec::with_capacity(phase1_breaks.len() + phase2_breaks.len() + 1);
+        let mut saved_exits = Vec::with_capacity(phase1_breaks.len() + 1);
         if !same_scope(&final_false, &self.bottom_scope) {
             saved_exits.push(final_false.clone());
             exits.push((final_false, any_exit_changed));
         }
-        for (b, _) in phase1_breaks.into_iter().chain(phase2_breaks) {
+        for (b, _) in phase1_breaks
+            .into_iter()
+            .chain(deferred.into_iter().flat_map(|t| t.breaks))
+        {
             if !same_scope(&b, &self.bottom_scope) {
                 saved_exits.push(b.clone());
                 exits.push((b, any_exit_changed));

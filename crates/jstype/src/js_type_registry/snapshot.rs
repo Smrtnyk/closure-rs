@@ -30,12 +30,15 @@
 //! Nodes, JSDoc, scopes of the compiler and the compiler's validators are written by a
 //! `SnapshotEnv`, which relocates node ids and knows the compiler's objects.
 
-use super::registered_types::RegisteredTypes;
+use super::registered_types::{
+    LazyBytes, PropertyTypeIndex, StaticPropertyIndex, StaticPropertyIndexRef,
+    encode_property_index_blob,
+};
 use super::{ClosureNamespace, JSTypeRegistry, SyntheticTemplateScope};
 use crate::{
     TypeId,
     all_type::AllTypeData,
-    arrow_type::ArrowTypeData,
+    arrow_type::{ArrowTypeData, ParameterList},
     big_int_type::BigIntTypeData,
     boolean_type::BooleanTypeData,
     builtin_type_interner::{BuiltinTypeInterner, IdentityKey},
@@ -73,13 +76,12 @@ use crate::{
 use closure_rhino::{
     closure_primitive::ClosurePrimitive,
     fast_hash::{IndexMap, IndexSet},
-    js_string::{JsString, UnitsKey},
+    js_string::JsString,
     jsdoc_info::JSDocInfo,
     node::{Ast, NodeId},
     rhino_string_pool::RhinoStringPool,
 };
 use std::{
-    cell::Cell,
     collections::{BTreeSet, VecDeque},
     sync::{Arc, Mutex, OnceLock},
 };
@@ -125,8 +127,6 @@ pub struct Writer {
     /// Type ids and property ids are written as the difference to the last one written.
     last_type: u32,
     last_prop: u32,
-    /// The last Java hash written for each type (`indexed_by_property` entries repeat them).
-    type_hashes: IndexMap<TypeId, i32>,
     /// The synthetic externs' entries to leave out (see `SyntheticEntries`), and whether a left
     /// out property was referred to elsewhere.
     synthetic: Option<SyntheticNorm>,
@@ -176,7 +176,6 @@ impl Writer {
             labels: None,
             last_type: 0,
             last_prop: 0,
-            type_hashes: IndexMap::default(),
             synthetic: None,
             bad_reference: false,
             left_out_types: (u32::MAX, 0),
@@ -379,15 +378,10 @@ impl Writer {
         self.last_prop = id;
     }
 
-    /// A Java hash of `t`: by reference to the last one written for `t` when it is the same.
-    fn type_hash(&mut self, t: TypeId, hash: i32) {
-        if self.type_hashes.get(&t) == Some(&hash) {
-            self.u(0);
-        } else {
-            self.type_hashes.insert(t, hash);
-            self.u(1);
-            self.i(i64::from(hash));
-        }
+    #[inline]
+    pub fn raw_bytes(&mut self, bytes: &[u8]) {
+        self.u(bytes.len() as u64);
+        self.body.extend_from_slice(bytes);
     }
 
     /// Writes a reference to a shared value seen before (and returns false), or marks a new one
@@ -491,11 +485,12 @@ enum RestoredKeyCache {
 /// Reads a snapshot `Writer::finish` wrote.
 pub struct Reader<'a> {
     bytes: &'a [u8],
+    static_bytes: Option<&'static [u8]>,
     pos: usize,
     strings: Vec<JsString>,
     rust_strings: Vec<Arc<str>>,
     template_maps: Vec<Arc<TemplateTypeMap>>,
-    alternates: Vec<Arc<UnionAlternates>>,
+    alternates: Vec<Arc<[TypeId]>>,
     property_tables: Vec<PropertyTable>,
     known_symbols: Vec<Arc<Vec<(TypeId, PropertyId)>>>,
     key_caches: Vec<RestoredKeyCache>,
@@ -505,7 +500,6 @@ pub struct Reader<'a> {
     validators: Vec<TypeValidator>,
     last_type: u32,
     last_prop: u32,
-    type_hashes: Vec<i32>,
     /// Restoring with synthetic externs: property ids from here on are moved up by this much.
     prop_shift: Option<(u32, u32)>,
     /// Type ids from here on are moved up by this much (see `Writer::set_type_norm`).
@@ -522,14 +516,23 @@ impl<'a> Reader<'a> {
 
     /// `new`, resolving strings written by reference (`Writer::bytes_with`) with `node_string`.
     pub fn new_with(bytes: &'a [u8], node_string: &mut dyn FnMut(u64, u64) -> JsString) -> Self {
+        Self::new_inner(bytes, None, node_string)
+    }
+
+    fn new_inner(
+        bytes: &'a [u8],
+        static_bytes: Option<&'static [u8]>,
+        node_string: &mut dyn FnMut(u64, u64) -> JsString,
+    ) -> Self {
         let large = bytes.len() > 64 * 1024;
         let mut r = Self {
             bytes,
+            static_bytes,
             pos: 0,
             strings: Vec::new(),
             rust_strings: Vec::new(),
             template_maps: Vec::with_capacity(if large { 512 } else { 0 }),
-            alternates: Vec::with_capacity(if large { 4096 } else { 0 }),
+            alternates: Vec::with_capacity(if large { 64 } else { 0 }),
             property_tables: Vec::with_capacity(if large { 4096 } else { 0 }),
             known_symbols: Vec::with_capacity(if large { 64 } else { 0 }),
             key_caches: Vec::with_capacity(if large { 4096 } else { 0 }),
@@ -539,7 +542,6 @@ impl<'a> Reader<'a> {
             validators: Vec::with_capacity(if large { 256 } else { 0 }),
             last_type: 0,
             last_prop: 0,
-            type_hashes: Vec::new(),
             prop_shift: None,
             type_shift: (u32::MAX, 0),
         };
@@ -589,6 +591,17 @@ impl<'a> Reader<'a> {
             r.pos += len;
         }
         r
+    }
+
+    #[inline]
+    fn read_lazy_bytes(&mut self) -> LazyBytes {
+        let len = self.u() as usize;
+        let start = self.pos;
+        self.pos += len;
+        match self.static_bytes {
+            Some(s) => LazyBytes::Static(&s[start..start + len]),
+            None => LazyBytes::Owned(Arc::from(&self.bytes[start..start + len])),
+        }
     }
 
     pub fn at_end(&self) -> bool {
@@ -733,20 +746,16 @@ impl<'a> Reader<'a> {
             _ => PropertyId(p),
         }
     }
+}
 
-    #[inline]
-    fn type_hash(&mut self, t: TypeId) -> i32 {
-        let idx = t.0 as usize;
-        if self.u() == 0 {
-            self.type_hashes[idx]
-        } else {
-            let hash = self.i() as i32;
-            if idx >= self.type_hashes.len() {
-                self.type_hashes.resize(idx + 1, 0);
-            }
-            self.type_hashes[idx] = hash;
-            hash
-        }
+impl Reader<'static> {
+    /// Like `new_with`, keeping a `'static` slice reference so lazy snapshot indexes can borrow
+    /// directly out of `typed_externs.bin` with zero copying.
+    pub fn new_static_with(
+        bytes: &'static [u8],
+        node_string: &mut dyn FnMut(u64, u64) -> JsString,
+    ) -> Self {
+        Self::new_inner(bytes, Some(bytes), node_string)
     }
 }
 
@@ -1021,39 +1030,58 @@ fn write_property_map(
         immutable_empty,
     } = m;
     w.oty(*parent_source);
-    let has_table = properties.is_allocated();
     // The cache of the process-wide immutable empty map is shared by every clone of that map.
     let static_cache = *immutable_empty;
-    w.flags(&[
-        has_table,
-        known_symbols.is_some(),
-        static_cache,
-        *immutable_empty,
-    ]);
     // The synthetic externs' properties are left out, and so are the counts they added.
     let mut synthetic = 0usize;
-    if has_table && let Some(norm) = w.synthetic.as_ref() {
+    if !properties.is_empty()
+        && let Some(norm) = w.synthetic.as_ref()
+    {
         properties.for_each_entry(|_, p| {
             if norm.is_synthetic_prop(p) {
                 synthetic += 1;
             }
         });
     }
-    if let Some(table_ptr) = properties.shared_ptr()
-        && w.shared_begin(Shared::PropertyTable, table_ptr)
-    {
-        w.u((properties.len() - synthetic) as u64);
+    let kept_len = properties.len() - synthetic;
+    let table_mode: u64 = match kept_len {
+        0 => 0,
+        1 => 1,
+        _ => 2,
+    };
+    w.u(table_mode
+        | u64::from(known_symbols.is_some()) << 2
+        | u64::from(static_cache) << 3
+        | u64::from(*immutable_empty) << 4);
+    if table_mode == 1 {
         properties.for_each_entry(|name, p| {
-            if w.synthetic
+            if !w
+                .synthetic
                 .as_ref()
                 .is_some_and(|norm| norm.is_synthetic_prop(p))
             {
-                return;
+                w.js(name);
+                w.prop(p);
             }
-            w.js(name);
-            w.prop(p);
         });
-        w.shared_end(Shared::PropertyTable, table_ptr);
+    } else if table_mode == 2 {
+        let table_ptr = properties
+            .shared_ptr()
+            .expect("PropertyTable with len >= 2 is Arc-backed");
+        if w.shared_begin(Shared::PropertyTable, table_ptr) {
+            w.u(kept_len as u64);
+            properties.for_each_entry(|name, p| {
+                if w.synthetic
+                    .as_ref()
+                    .is_some_and(|norm| norm.is_synthetic_prop(p))
+                {
+                    return;
+                }
+                w.js(name);
+                w.prop(p);
+            });
+            w.shared_end(Shared::PropertyTable, table_ptr);
+        }
     }
     if let Some(symbols) = known_symbols
         && w.shared_begin(Shared::KnownSymbols, ptr(symbols))
@@ -1107,8 +1135,13 @@ fn write_property_map(
 fn read_property_map(r: &mut Reader<'_>) -> PropertyMap {
     let parent_source = r.oty();
     let flags = r.flags();
-    let properties = if flags & 1 != 0 {
-        match r.u() as usize {
+    let properties = match flags & 3 {
+        0 => PropertyTable::Empty,
+        1 => {
+            let name = r.js();
+            PropertyTable::One(name, r.prop())
+        }
+        _ => match r.u() as usize {
             0 => {
                 let len = r.u() as usize;
                 let table = PropertyTable::from_snapshot_entries(len, || {
@@ -1119,11 +1152,9 @@ fn read_property_map(r: &mut Reader<'_>) -> PropertyMap {
                 table
             }
             index => r.property_tables[index - 1].clone(),
-        }
-    } else {
-        PropertyTable::Empty
+        },
     };
-    let known_symbols = if flags & 2 != 0 {
+    let known_symbols = if flags & 4 != 0 {
         Some(match r.u() as usize {
             0 => {
                 let len = r.u() as usize;
@@ -1138,7 +1169,7 @@ fn read_property_map(r: &mut Reader<'_>) -> PropertyMap {
     } else {
         None
     };
-    let (key_counter, cache) = if flags & 4 != 0 {
+    let (key_counter, cache) = if flags & 8 != 0 {
         (0, OnceLock::new())
     } else {
         match r.u() as usize {
@@ -1193,7 +1224,7 @@ fn read_property_map(r: &mut Reader<'_>) -> PropertyMap {
             },
         }
     };
-    let immutable_empty = flags & 8 != 0;
+    let immutable_empty = flags & 16 != 0;
     PropertyMap {
         parent_source,
         properties,
@@ -1510,7 +1541,7 @@ fn write_named(w: &mut Writer, env: &mut dyn SnapshotEnv, n: &NamedTypeData) -> 
 fn read_named(r: &mut Reader<'_>, env: &mut dyn SnapshotEnv, ast: &Ast) -> NamedTypeData {
     let proxy = read_proxy(r, env, ast);
     let reference = r.js();
-    let source_name = r.rs().to_string();
+    let source_name = r.rs();
     let lineno = r.i() as i32;
     let charno = r.i() as i32;
     let resolution_kind = match r.u() {
@@ -1680,7 +1711,7 @@ fn write_kind(w: &mut Writer, env: &mut dyn SnapshotEnv, kind: &JSTypeKind) -> S
                 return_type_inferred,
             } = d;
             w.u(parameter_list.len() as u64);
-            for p in parameter_list {
+            for p in parameter_list.iter() {
                 w.ty(p.get_jstype());
                 w.b(p.is_optional());
                 w.b(p.is_variadic());
@@ -1834,9 +1865,20 @@ fn write_kind(w: &mut Writer, env: &mut dyn SnapshotEnv, kind: &JSTypeKind) -> S
                 alternates_resolved_before_build,
                 resolved_alternates_at_last_build,
             } = d;
-            if w.shared_begin(Shared::Alternates, ptr(alternates)) {
-                w.tys(alternates);
-                w.shared_end(Shared::Alternates, ptr(alternates));
+            match alternates {
+                UnionAlternates::Inline(buf, len) => {
+                    w.u(u64::from(*len));
+                    for &alt in &buf[..usize::from(*len)] {
+                        w.ty(alt);
+                    }
+                }
+                UnionAlternates::Heap(arc) => {
+                    w.u(0);
+                    if w.shared_begin(Shared::Alternates, ptr(arc)) {
+                        w.tys(arc);
+                        w.shared_end(Shared::Alternates, ptr(arc));
+                    }
+                }
             }
             w.b(*alternates_resolved_before_build);
             if w.memos {
@@ -1863,13 +1905,11 @@ fn read_kind(r: &mut Reader<'_>, env: &mut dyn SnapshotEnv, ast: &Ast, code: u64
         0 => JSTypeKind::All(AllTypeData),
         1 => {
             let len = r.u() as usize;
-            let parameter_list = (0..len)
-                .map(|_| {
-                    let t = r.ty();
-                    let optional = r.b();
-                    Parameter::create(t, optional, r.b())
-                })
-                .collect();
+            let parameter_list = ParameterList::from_iter_len(len, || {
+                let t = r.ty();
+                let optional = r.b();
+                Parameter::create(t, optional, r.b())
+            });
             let return_type = r.ty();
             let return_type_inferred = r.b();
             JSTypeKind::Arrow(ArrowTypeData {
@@ -1986,28 +2026,26 @@ fn read_kind(r: &mut Reader<'_>, env: &mut dyn SnapshotEnv, ast: &Ast, code: u64
         }
         22 => {
             let alternates = match r.u() as usize {
-                0 => {
-                    // Rust-only (performance divergence): decode small union alternate lists onto
-                    // the stack to avoid allocating a temporary `Vec<TypeId>` per union during
-                    // typed-externs restore.
-                    let len = r.u() as usize;
-                    let alternates = if len <= 8 {
-                        let mut buf = [TypeId(0); 8];
-                        for slot in &mut buf[..len] {
-                            *slot = r.ty();
-                        }
-                        Arc::new(UnionAlternates::from_slice(&buf[..len]))
-                    } else {
+                0 => match r.u() as usize {
+                    0 => {
+                        let len = r.u() as usize;
                         let mut buf = Vec::with_capacity(len);
                         for _ in 0..len {
                             buf.push(r.ty());
                         }
-                        Arc::new(UnionAlternates::from_slice(&buf))
-                    };
-                    r.alternates.push(alternates.clone());
-                    alternates
+                        let arc: Arc<[TypeId]> = Arc::from(buf);
+                        r.alternates.push(arc.clone());
+                        UnionAlternates::Heap(arc)
+                    }
+                    index => UnionAlternates::Heap(r.alternates[index - 1].clone()),
+                },
+                len => {
+                    let mut buf = [TypeId(0); 4];
+                    for slot in &mut buf[..len] {
+                        *slot = r.ty();
+                    }
+                    UnionAlternates::Inline(buf, len as u8)
                 }
-                index => r.alternates[index - 1].clone(),
             };
             let alternates_resolved_before_build = r.b();
             let resolved_alternates_at_last_build = r.i() as i32;
@@ -2041,16 +2079,16 @@ pub(super) fn write_type(
         unknown_state: _,
         kind,
     } = d;
-    let check: u64 = match template_check_result.get().filter(|_| w.memos) {
-        None => 0,
-        Some(false) => 1,
-        Some(true) => 2,
+    let check: u64 = if w.memos {
+        u64::from(template_check_result.load(std::sync::atomic::Ordering::Relaxed))
+    } else {
+        0
     };
     // The kind and the flags in one number.
     w.u(kind_code(kind)
         | u64::from(*loosen_typechecking_due_to_forward_referenced_supertype) << 5
-        | u64::from(hash_code_in_progress.get()) << 6
-        | u64::from(in_templated_check_visit.get()) << 7
+        | u64::from(hash_code_in_progress.load(std::sync::atomic::Ordering::Relaxed)) << 6
+        | u64::from(in_templated_check_visit.load(std::sync::atomic::Ordering::Relaxed)) << 7
         | check << 8);
     w.oty(*resolve_result);
     write_template_map(w, template_type_map);
@@ -2060,12 +2098,12 @@ pub(super) fn write_type(
 pub(super) fn read_type(r: &mut Reader<'_>, env: &mut dyn SnapshotEnv, ast: &Ast) -> JSTypeData {
     let packed = r.u();
     let loosen_typechecking_due_to_forward_referenced_supertype = packed & (1 << 5) != 0;
-    let hash_code_in_progress = Cell::new(packed & (1 << 6) != 0);
-    let in_templated_check_visit = Cell::new(packed & (1 << 7) != 0);
-    let template_check_result = Cell::new(match (packed >> 8) & 3 {
-        0 => None,
-        1 => Some(false),
-        _ => Some(true),
+    let hash_code_in_progress = std::sync::atomic::AtomicBool::new(packed & (1 << 6) != 0);
+    let in_templated_check_visit = std::sync::atomic::AtomicBool::new(packed & (1 << 7) != 0);
+    let template_check_result = std::sync::atomic::AtomicU8::new(match (packed >> 8) & 3 {
+        0 => 0,
+        1 => 1,
+        _ => 2,
     });
     let resolve_result = r.oty();
     let template_type_map = read_template_map(r);
@@ -2135,19 +2173,14 @@ fn read_property(r: &mut Reader<'_>, env: &mut dyn SnapshotEnv, ast: &Ast) -> Pr
     }
 }
 
-/// A key of an index by property name and the entries kept under it.
-type KeptEntries<'m> = (&'m JsString, Vec<(i32, TypeId)>);
-
-/// The entries of an index by property name without the synthetic externs' ones (a key left with
-/// none is left out), and how many were left out.
-fn kept_entries<'m>(
-    w: &Writer,
-    map: &'m IndexMap<JsString, RegisteredTypes>,
-) -> (Vec<KeptEntries<'m>>, u64) {
-    let mut kept = Vec::with_capacity(map.len());
-    let mut left_out = 0;
-    for (name, entries) in map {
-        let entries: Vec<(i32, TypeId)> = match &w.synthetic {
+/// An index by property name, encoded as a self-contained sorted binary-searchable blob so
+/// `snapshot_restore` borrows it directly out of `typed_externs.bin` in O(1) time.
+/// Returns the number of synthetic extern entries stripped from the index.
+fn write_indexed_by_property(w: &mut Writer, map: &PropertyTypeIndex) -> u64 {
+    let mut kept_owned: Vec<(JsString, Vec<(i32, TypeId)>)> = Vec::with_capacity(map.len_hint());
+    let mut left_out = 0u64;
+    map.for_each_sorted(|name, entries| {
+        let filtered: Vec<(i32, TypeId)> = match &w.synthetic {
             Some(norm) => entries
                 .iter()
                 .copied()
@@ -2155,47 +2188,23 @@ fn kept_entries<'m>(
                 .collect(),
             None => entries.to_vec(),
         };
-        left_out += (map[name].len() - entries.len()) as u64;
-        if !entries.is_empty() {
-            kept.push((name, entries));
+        left_out += (entries.len() - filtered.len()) as u64;
+        if !filtered.is_empty() {
+            kept_owned.push((name.clone(), filtered));
         }
-    }
-    (kept, left_out)
+    });
+    let refs: Vec<(&JsString, &[(i32, TypeId)])> =
+        kept_owned.iter().map(|(k, v)| (k, v.as_slice())).collect();
+    let blob = encode_property_index_blob(&refs);
+    w.raw_bytes(&blob);
+    left_out
 }
 
-/// An index by property name, its keys in order: the index is only looked up (Java's `HashMap`),
-/// so the order in which a compile added the keys is no part of its state. The entries of a key
-/// keep their order.
-fn write_indexed_by_property(w: &mut Writer, map: &IndexMap<JsString, RegisteredTypes>) {
-    let (mut kept, _) = kept_entries(w, map);
-    kept.sort_unstable_by(|a, b| a.0.cmp(b.0));
-    w.u(kept.len() as u64);
-    for (name, entries) in kept {
-        w.js(name);
-        w.u(entries.len() as u64);
-        for (hash, t) in entries {
-            w.ty(t);
-            w.type_hash(t, hash);
-        }
-    }
-}
-
-fn read_indexed_by_property(
-    r: &mut Reader<'_>,
-    headroom: usize,
-) -> IndexMap<JsString, RegisteredTypes> {
-    let len = r.u() as usize;
-    let mut map = IndexMap::with_capacity_and_hasher(len + headroom, Default::default());
-    for _ in 0..len {
-        let name = r.js();
-        let count = r.u() as usize;
-        let entries = RegisteredTypes::from_entries(count, || {
-            let t = r.ty();
-            (r.type_hash(t), t)
-        });
-        map.insert(name, entries);
-    }
-    map
+fn read_indexed_by_property(r: &mut Reader<'_>, headroom: usize) -> PropertyTypeIndex {
+    debug_assert_eq!(r.type_shift, (u32::MAX, 0));
+    let bytes = r.read_lazy_bytes();
+    let base = StaticPropertyIndex::from_lazy_bytes(bytes).expect("valid property index blob");
+    PropertyTypeIndex::from_base(base, headroom)
 }
 
 fn write_string_set(w: &mut Writer, set: &IndexSet<JsString>) {
@@ -2375,12 +2384,7 @@ impl SyntheticEntries {
         .zip(&self.index_entries)
         {
             for (_, key, list_index, entry) in entries {
-                match index.get_mut(key) {
-                    Some(list) => list.insert(*list_index, *entry),
-                    None => {
-                        index.insert(key.clone(), RegisteredTypes::from_entries(1, || *entry));
-                    }
-                }
+                index.insert_at(key.clone(), *list_index, *entry);
                 epoch += 1;
             }
         }
@@ -2432,13 +2436,14 @@ impl JSTypeRegistry {
             &self.non_ref_types_indexed_by_property,
             &self.each_ref_type_indexed_by_property,
         ]) {
-            for (key_index, (key, list)) in index.iter().enumerate() {
-                if !names.contains(key) {
+            debug_assert!(!index.has_base());
+            for key in &names {
+                let Some(list) = index.overrides().get(key) else {
                     continue;
-                }
+                };
                 for (list_index, &(hash, t)) in list.iter().enumerate() {
                     if t == global_this {
-                        out.push((key_index, key.clone(), list_index, (hash, t)));
+                        out.push((0, key.clone(), list_index, (hash, t)));
                         count += 1;
                     }
                 }
@@ -2631,16 +2636,15 @@ impl JSTypeRegistry {
         write_string_set(w, qualified_type_roots);
         w.b(*has_this_qualified_type_root);
         w.label(|| "registry: non-ref types by property".into());
-        write_indexed_by_property(w, non_ref_types_indexed_by_property);
+        let left_out_non_ref = write_indexed_by_property(w, non_ref_types_indexed_by_property);
         w.oty(*sentinel_object_literal);
         w.label(|| "registry: union property sets".into());
         write_string_set(w, properties_of_supertypes_in_unions);
         write_string_set(w, dropped_properties_of_unions);
         w.label(|| "registry: ref types by property".into());
-        write_indexed_by_property(w, each_ref_type_indexed_by_property);
+        let left_out_ref = write_indexed_by_property(w, each_ref_type_indexed_by_property);
         // Each entry of an index added one to the epoch.
-        let left_out = kept_entries(w, non_ref_types_indexed_by_property).1
-            + kept_entries(w, each_ref_type_indexed_by_property).1;
+        let left_out = left_out_non_ref + left_out_ref;
         w.u(*property_registration_epoch - left_out);
         w.label(|| "registry: template keys".into());
         for key in [
@@ -2715,7 +2719,6 @@ impl JSTypeRegistry {
             types.push(read_type(r, env, ast));
         }
         self.types = types;
-        r.type_hashes.resize(self.types.len(), 0);
         let len = r.u() as usize;
         let mut properties = Vec::with_capacity((len + headroom.1).max(self.properties.capacity()));
         for _ in 0..len {
@@ -2754,11 +2757,11 @@ impl JSTypeRegistry {
         self.scoped_name_table = table;
         self.qualified_type_roots = read_string_set(r, headroom.0 / 8);
         self.has_this_qualified_type_root = r.b();
-        self.non_ref_types_indexed_by_property = read_indexed_by_property(r, headroom.1 / 2);
+        self.non_ref_types_indexed_by_property = read_indexed_by_property(r, 0);
         self.sentinel_object_literal = r.oty();
         self.properties_of_supertypes_in_unions = read_string_set(r, 0);
         self.dropped_properties_of_unions = read_string_set(r, 0);
-        self.each_ref_type_indexed_by_property = read_indexed_by_property(r, headroom.1);
+        self.each_ref_type_indexed_by_property = read_indexed_by_property(r, 0);
         self.property_registration_epoch = r.u();
         for key in [
             &mut self.i_object_index_template_key,
@@ -3016,10 +3019,13 @@ impl<'a> RawStringTable<'a> {
     }
 
     #[inline]
-    pub fn next_units<'b>(&mut self, buf: &'b mut Vec<u16>) -> Option<UnitsKey<'b>> {
+    pub fn next_units<'b>(
+        &mut self,
+        buf: &'b mut Vec<u16>,
+    ) -> Option<closure_rhino::js_string::UnitsKey<'b>> {
         let idx = self.u()? as usize;
         self.strings.get(idx)?.fill_units(buf);
-        Some(UnitsKey::new(buf.as_slice()))
+        Some(closure_rhino::js_string::UnitsKey::new(buf.as_slice()))
     }
 
     #[inline]
@@ -3051,9 +3057,7 @@ pub struct Verifier<'a> {
     template_maps: Vec<Arc<TemplateTypeMap>>,
     last_type: u32,
     last_prop: u32,
-    type_hashes: Vec<Option<i32>>,
     synthetic: Option<SyntheticNorm>,
-    units_buf: Vec<u16>,
 }
 
 impl<'a> Verifier<'a> {
@@ -3104,9 +3108,7 @@ impl<'a> Verifier<'a> {
             shared: std::array::from_fn(|_| Vec::new()),
             last_type: 0,
             last_prop: 0,
-            type_hashes: Vec::new(),
             synthetic: None,
-            units_buf: Vec::new(),
         })
     }
 
@@ -3293,30 +3295,6 @@ impl<'a> Verifier<'a> {
     fn bump_unshared_key_cache(&mut self) {
         self.shared[Shared::KeyCache as usize].push(0);
     }
-
-    fn check_type_hash(&mut self, t: TypeId, hash: i32) -> bool {
-        let idx = t.0 as usize;
-        if idx >= self.type_hashes.len() {
-            self.type_hashes.resize(idx + 1, None);
-        }
-        match self.u() {
-            Some(0) => self.type_hashes[idx] == Some(hash),
-            Some(1) => {
-                if self.type_hashes[idx] == Some(hash) {
-                    return false;
-                }
-                let Some(expected) = self.i() else {
-                    return false;
-                };
-                if expected as i32 != hash {
-                    return false;
-                }
-                self.type_hashes[idx] = Some(hash);
-                true
-            }
-            _ => false,
-        }
-    }
 }
 
 fn verify_opt_node(v: &mut Verifier<'_>, env: &mut dyn VerifyEnv, n: Option<NodeId>) -> bool {
@@ -3436,30 +3414,50 @@ fn verify_property_map(v: &mut Verifier<'_>, m: &PropertyMap) -> bool {
     if !v.check_oty(*parent_source) {
         return false;
     }
-    let has_table = properties.is_allocated();
     let static_cache = *immutable_empty;
-    if !v.check_flags(&[
-        has_table,
-        known_symbols.is_some(),
-        static_cache,
-        *immutable_empty,
-    ]) {
-        return false;
-    }
     let mut synthetic = 0usize;
-    if has_table && let Some(norm) = v.synthetic.as_ref() {
+    if !properties.is_empty()
+        && let Some(norm) = v.synthetic.as_ref()
+    {
         properties.for_each_entry(|_, p| {
             if norm.is_synthetic_prop(p) {
                 synthetic += 1;
             }
         });
     }
-    if let Some(table_ptr) = properties.shared_ptr() {
+    let kept_len = properties.len() - synthetic;
+    let table_mode: u64 = match kept_len {
+        0 => 0,
+        1 => 1,
+        _ => 2,
+    };
+    if !v.check_u(
+        table_mode
+            | u64::from(known_symbols.is_some()) << 2
+            | u64::from(static_cache) << 3
+            | u64::from(*immutable_empty) << 4,
+    ) {
+        return false;
+    }
+    if table_mode == 1 {
+        let mut ok = true;
+        properties.for_each_entry(|name, p| {
+            if ok && !v.is_synthetic_prop(p) {
+                ok = v.check_js(name) && v.check_prop(p);
+            }
+        });
+        if !ok {
+            return false;
+        }
+    } else if table_mode == 2 {
+        let Some(table_ptr) = properties.shared_ptr() else {
+            return false;
+        };
         let Some(is_new) = v.check_shared_begin(Shared::PropertyTable, table_ptr) else {
             return false;
         };
         if is_new {
-            if !v.check_u((properties.len() - synthetic) as u64) {
+            if !v.check_u(kept_len as u64) {
                 return false;
             }
             let mut ok = true;
@@ -3817,7 +3815,7 @@ fn verify_kind(v: &mut Verifier<'_>, env: &mut dyn VerifyEnv, kind: &JSTypeKind)
             if !v.check_u(parameter_list.len() as u64) {
                 return false;
             }
-            for p in parameter_list {
+            for p in parameter_list.iter() {
                 if !v.check_ty(p.get_jstype())
                     || !v.check_b(p.is_optional())
                     || !v.check_b(p.is_variadic())
@@ -3956,14 +3954,29 @@ fn verify_kind(v: &mut Verifier<'_>, env: &mut dyn VerifyEnv, kind: &JSTypeKind)
                 alternates_resolved_before_build,
                 resolved_alternates_at_last_build,
             } = d;
-            let Some(is_new) = v.check_shared_begin(Shared::Alternates, ptr(alternates)) else {
-                return false;
-            };
-            if is_new {
-                if !v.check_tys(alternates) {
-                    return false;
+            match alternates {
+                UnionAlternates::Inline(buf, len) => {
+                    if !v.check_u(u64::from(*len)) {
+                        return false;
+                    }
+                    if !buf[..usize::from(*len)].iter().all(|&alt| v.check_ty(alt)) {
+                        return false;
+                    }
                 }
-                v.shared_end(Shared::Alternates, ptr(alternates));
+                UnionAlternates::Heap(arc) => {
+                    if !v.check_u(0) {
+                        return false;
+                    }
+                    let Some(is_new) = v.check_shared_begin(Shared::Alternates, ptr(arc)) else {
+                        return false;
+                    };
+                    if is_new {
+                        if !v.check_tys(arc) {
+                            return false;
+                        }
+                        v.shared_end(Shared::Alternates, ptr(arc));
+                    }
+                }
             }
             v.check_b(*alternates_resolved_before_build)
                 && v.check_i(i64::from(*resolved_alternates_at_last_build))
@@ -3992,15 +4005,11 @@ fn verify_type(v: &mut Verifier<'_>, env: &mut dyn VerifyEnv, d: &JSTypeData) ->
         kind,
     } = d;
     debug_assert_eq!(*unknown_state, JSTypeData::initial_unknown_state(kind));
-    let check: u64 = match template_check_result.get() {
-        None => 0,
-        Some(false) => 1,
-        Some(true) => 2,
-    };
+    let check: u64 = u64::from(template_check_result.load(std::sync::atomic::Ordering::Relaxed));
     let packed = kind_code(kind)
         | u64::from(*loosen_typechecking_due_to_forward_referenced_supertype) << 5
-        | u64::from(hash_code_in_progress.get()) << 6
-        | u64::from(in_templated_check_visit.get()) << 7
+        | u64::from(hash_code_in_progress.load(std::sync::atomic::Ordering::Relaxed)) << 6
+        | u64::from(in_templated_check_visit.load(std::sync::atomic::Ordering::Relaxed)) << 7
         | check << 8;
     v.check_u(packed)
         && v.check_oty(*resolve_result)
@@ -4048,53 +4057,43 @@ fn verify_string_set(v: &mut Verifier<'_>, set: &IndexSet<JsString>) -> bool {
     v.check_u(set.len() as u64) && set.iter().all(|s| v.check_js(s))
 }
 
-fn verify_indexed_by_property(
-    v: &mut Verifier<'_>,
-    map: &IndexMap<JsString, RegisteredTypes>,
-) -> Option<u64> {
-    let expected_len = v.u()? as usize;
-    let mut total_non_synth_keys = 0usize;
+fn verify_indexed_by_property(v: &mut Verifier<'_>, map: &PropertyTypeIndex) -> Option<u64> {
+    let blob_len = v.u()? as usize;
+    let end = v.pos.checked_add(blob_len)?;
+    let blob = v.bytes.get(v.pos..end)?;
+    v.pos = end;
+    let expected = StaticPropertyIndexRef::parse(blob)?;
+    let mut idx = 0usize;
     let mut total_left_out = 0u64;
-    for (k, entries) in map {
-        let synth_in_k = match &v.synthetic {
-            Some(norm) => entries
-                .iter()
-                .filter(|&&(_, t)| norm.is_synthetic_entry(k, t))
-                .count(),
-            None => 0,
+    let mut ok = true;
+    let mut filtered_buf: Vec<(i32, TypeId)> = Vec::new();
+    map.for_each_sorted(|key, entries| {
+        if !ok {
+            return;
+        }
+        let slice: &[(i32, TypeId)] = match &v.synthetic {
+            Some(norm) => {
+                filtered_buf.clear();
+                for &entry in entries {
+                    if !norm.is_synthetic_entry(key, entry.1) {
+                        filtered_buf.push(entry);
+                    }
+                }
+                total_left_out += (entries.len() - filtered_buf.len()) as u64;
+                &filtered_buf
+            }
+            None => entries,
         };
-        total_left_out += synth_in_k as u64;
-        if entries.len() > synth_in_k {
-            total_non_synth_keys += 1;
+        if slice.is_empty() {
+            return;
         }
-    }
-    if total_non_synth_keys != expected_len {
-        return None;
-    }
-    for _ in 0..expected_len {
-        let str_idx = v.u()? as usize;
-        v.strings.get(str_idx)?.fill_units(&mut v.units_buf);
-        let (actual_key, actual_entries) = map.get_key_value(&UnitsKey::new(&v.units_buf))?;
-        v.actual_pooled[str_idx] |= RhinoStringPool::is_pool_entry(actual_key);
-        let expected_count = v.u()? as usize;
-        let mut matched = 0usize;
-        for &(hash, t) in &**actual_entries {
-            if v.synthetic
-                .as_ref()
-                .is_some_and(|norm| norm.is_synthetic_entry(actual_key, t))
-            {
-                continue;
-            }
-            matched += 1;
-            if matched > expected_count || !v.check_ty(t) || !v.check_type_hash(t, hash) {
-                return None;
-            }
+        if idx >= expected.len() || !expected.entry_equals(idx, key, slice) {
+            ok = false;
+            return;
         }
-        if matched != expected_count {
-            return None;
-        }
-    }
-    Some(total_left_out)
+        idx += 1;
+    });
+    (ok && idx == expected.len()).then_some(total_left_out)
 }
 
 fn verify_resolver(v: &mut Verifier<'_>, resolver: &JSTypeResolver) -> bool {

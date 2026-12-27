@@ -75,7 +75,7 @@ pub enum ResolutionKind {
 pub struct NamedTypeData {
     pub(crate) proxy: ProxyObjectTypeData,
     pub(crate) reference: JsString,
-    pub(crate) source_name: String,
+    pub(crate) source_name: Arc<str>,
     pub(crate) lineno: i32,
     pub(crate) charno: i32,
     pub(crate) resolution_kind: ResolutionKind,
@@ -555,7 +555,7 @@ pub struct NamedTypeBuilder {
     resolution_kind: Option<ResolutionKind>,
     reference_name: JsString,
     scope: Option<Arc<dyn StaticTypedScope>>,
-    source_name: String,
+    source_name: Arc<str>,
     lineno: i32,
     charno: i32,
     referenced_type: TypeId,
@@ -565,11 +565,13 @@ pub struct NamedTypeBuilder {
 impl NamedTypeBuilder {
     // port: NamedType.Builder#Builder
     pub fn new(reg: &JSTypeRegistry, reference_name: impl Into<JsString>) -> Self {
+        static EMPTY_SOURCE_NAME: std::sync::LazyLock<Arc<str>> =
+            std::sync::LazyLock::new(|| Arc::from(""));
         Self {
             resolution_kind: None,
             reference_name: reference_name.into(),
             scope: None,
-            source_name: String::new(),
+            source_name: Arc::clone(&EMPTY_SOURCE_NAME),
             lineno: 0,
             charno: 0,
             referenced_type: reg.get_native_type(JSTypeNative::UNKNOWN_TYPE),
@@ -590,7 +592,7 @@ impl NamedTypeBuilder {
     // port: NamedType.Builder#setErrorReportingLocation
     pub fn set_error_reporting_location(
         mut self,
-        source_name: impl Into<String>,
+        source_name: impl Into<Arc<str>>,
         lineno: i32,
         charno: i32,
     ) -> Self {

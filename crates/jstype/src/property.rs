@@ -260,11 +260,28 @@ impl PropertyAccessAnnotations {
         self.deprecated |= other.deprecated;
     }
 
-    fn from_info(info: &JSDocInfo) -> Self {
+    #[inline]
+    pub fn from_info(info: &JSDocInfo) -> Self {
         Self {
             visibility: info.get_visibility() != closure_rhino::jsdoc_info::Visibility::INHERITED,
             constant: info.is_final() || info.is_constant(),
             deprecated: info.is_deprecated(),
+        }
+    }
+
+    #[inline]
+    pub fn to_bits(self) -> u8 {
+        u8::from(self.visibility)
+            | (u8::from(self.constant) << 1)
+            | (u8::from(self.deprecated) << 2)
+    }
+
+    #[inline]
+    pub fn from_bits(bits: u8) -> Self {
+        Self {
+            visibility: bits & 1 != 0,
+            constant: bits & 2 != 0,
+            deprecated: bits & 4 != 0,
         }
     }
 }
@@ -361,11 +378,8 @@ impl Property for PropertyId {
     fn set_jsdoc_info(self, reg: &mut JSTypeRegistry, info: Option<Arc<JSDocInfo>>) {
         if let Some(info) = info.as_deref() {
             let flags = PropertyAccessAnnotations::from_info(info);
-            if flags != PropertyAccessAnnotations::default()
-                && let PropertyKey::String(key) = &reg.property(self).name
-            {
-                let key = key.clone();
-                reg.note_property_access_annotations(key, flags);
+            if flags != PropertyAccessAnnotations::default() {
+                reg.note_property_access_annotations_for_prop(self, flags);
             }
         }
         reg.property_mut(self).doc_info = info;
