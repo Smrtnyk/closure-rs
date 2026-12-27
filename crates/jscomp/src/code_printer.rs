@@ -32,6 +32,7 @@ use closure_rhino::{
     check_state,
     js_string::JsString,
     node::{Ast, NodeId},
+    token::Token,
 };
 use closure_sourcemap::file_position::FilePosition;
 use std::{any::Any, ops::Deref};
@@ -66,8 +67,14 @@ pub struct MappedCodePrinter<'a> {
     // break. See #reportLineCut.
     first_candidate_mapping_for_cut: usize,
     create_src_map: bool,
+    detail_all: bool,
     source_map_detail_level: DetailLevel,
     license_tracker: Option<&'a mut dyn LicenseTracker>,
+    /// Rust-only (performance divergence): when `license_tracker` supports deduped replay (all
+    /// production compiler trackers), consecutive non-root/non-script nodes with the same inline
+    /// `source_file_id` (or no source file) skip the virtual `track_licenses_for_node` call.
+    license_tracker_dedupable: bool,
+    last_license_source_id: u16,
     pub code: Vec<u16>,
     /// Rust-only (performance divergence): line lengths recorded incrementally on every newline
     /// and line cut when `create_src_map` is true, avoiding rescanning the full output string in
@@ -85,6 +92,9 @@ impl<'a> MappedCodePrinter<'a> {
         source_map_detail_level: DetailLevel,
         license_tracker: Option<&'a mut dyn LicenseTracker>,
     ) -> Self {
+        let license_tracker_dedupable = license_tracker
+            .as_deref()
+            .is_some_and(LicenseTracker::supports_deduped_replay);
         Self {
             state: CodeConsumerState::default(),
             mappings: Vec::new(),
@@ -92,8 +102,11 @@ impl<'a> MappedCodePrinter<'a> {
             complete_mappings: Vec::new(),
             first_candidate_mapping_for_cut: 0,
             create_src_map,
+            detail_all: matches!(source_map_detail_level, DetailLevel::ALL),
             source_map_detail_level,
             license_tracker,
+            license_tracker_dedupable,
+            last_license_source_id: 0,
             code: Vec::with_capacity(1024),
             line_lengths: Vec::new(),
             line_length_threshold: if line_length_threshold <= 0 {
@@ -306,6 +319,12 @@ impl CodeConsumer for MappedCodePrinter<'_> {
         self.code.extend_from_slice(str.as_units());
         self.line_length += str.length() as i32;
     }
+    /// Rust-only (performance divergence): direct single-byte push into `self.code`.
+    #[inline(always)]
+    fn append_char(&mut self, c: u8) {
+        self.code.push(u16::from(c));
+        self.line_length += 1;
+    }
     /// Rust-only (performance divergence): zero-alloc UTF-16 slice append directly into `self.code`.
     #[inline]
     fn append_units(&mut self, units: &[u16]) {
@@ -315,12 +334,21 @@ impl CodeConsumer for MappedCodePrinter<'_> {
     /// Rust-only (performance divergence): zero-alloc ASCII append directly into `self.code`.
     #[inline]
     fn append_ascii(&mut self, s: &str) {
-        self.code.extend(s.bytes().map(u16::from));
-        self.line_length += s.len() as i32;
+        let bytes = s.as_bytes();
+        if bytes.len() == 1 {
+            self.code.push(u16::from(bytes[0]));
+            self.line_length += 1;
+            return;
+        }
+        self.code.reserve(bytes.len());
+        for &b in bytes {
+            self.code.push(u16::from(b));
+        }
+        self.line_length += bytes.len() as i32;
     }
     #[inline]
     fn add_constant_ascii(&mut self, newcode: &str) {
-        self.add_ascii(newcode);
+        self.add_ascii_no_newline(newcode);
     }
     #[inline]
     fn add_identifier_no_newline(&mut self, identifier: &JsString) {
@@ -330,6 +358,24 @@ impl CodeConsumer for MappedCodePrinter<'_> {
     #[inline]
     fn track_licenses(&mut self, ast: &Ast, node: NodeId) {
         if let Some(tracker) = &mut self.license_tracker {
+            if self.license_tracker_dedupable {
+                let tok = node.get_token(ast);
+                if tok != Token::SCRIPT && tok != Token::ROOT {
+                    let id = node.inline_source_file_id(ast);
+                    if id != 0 {
+                        if id == self.last_license_source_id {
+                            return;
+                        }
+                        self.last_license_source_id = id;
+                    } else if !node.has_source_file(ast) {
+                        return;
+                    } else {
+                        self.last_license_source_id = 0;
+                    }
+                } else {
+                    self.last_license_source_id = 0;
+                }
+            }
             tracker.track_licenses_for_node(ast, node);
         }
     }
@@ -339,7 +385,7 @@ impl CodeConsumer for MappedCodePrinter<'_> {
     #[inline]
     fn start_source_mapping(&mut self, ast: &Ast, node: NodeId) {
         if self.create_src_map
-            && self.source_map_detail_level.apply(ast, node)
+            && (self.detail_all || self.source_map_detail_level.apply(ast, node))
             && node.has_source_file(ast)
             && node.get_lineno(ast) > 0
         {
@@ -437,6 +483,16 @@ impl<'a> PrettyCodePrinter<'a> {
         }
         Some(src_code.substring(offset as usize, end_offset as usize))
     }
+    #[inline]
+    fn write_indent(&mut self) {
+        if self.indent > 0 {
+            let spaces = (self.indent as usize) * 2;
+            self.mapped
+                .code
+                .resize(self.mapped.code.len() + spaces, b' ' as u16);
+            self.mapped.line_length += spaces as i32;
+        }
+    }
 }
 impl CodeConsumer for PrettyCodePrinter<'_> {
     #[inline]
@@ -470,42 +526,34 @@ impl CodeConsumer for PrettyCodePrinter<'_> {
     fn append(&mut self, str: &JsString) {
         // For pretty printing: indent at the beginning of the line, except template literal lines.
         if self.mapped.line_length == 0 && !self.is_in_template_literal() {
-            for _ in 0..self.indent {
-                self.mapped
-                    .code
-                    .extend_from_slice(&[b' ' as u16, b' ' as u16]);
-                self.mapped.line_length += Self::INDENT.len() as i32;
-            }
+            self.write_indent();
         }
         self.mapped.append(str);
     }
     #[inline]
+    fn append_char(&mut self, c: u8) {
+        if self.mapped.line_length == 0 && !self.is_in_template_literal() {
+            self.write_indent();
+        }
+        self.mapped.append_char(c);
+    }
+    #[inline]
     fn append_units(&mut self, units: &[u16]) {
         if self.mapped.line_length == 0 && !self.is_in_template_literal() {
-            for _ in 0..self.indent {
-                self.mapped
-                    .code
-                    .extend_from_slice(&[b' ' as u16, b' ' as u16]);
-                self.mapped.line_length += Self::INDENT.len() as i32;
-            }
+            self.write_indent();
         }
         self.mapped.append_units(units);
     }
     #[inline]
     fn append_ascii(&mut self, s: &str) {
         if self.mapped.line_length == 0 && !self.is_in_template_literal() {
-            for _ in 0..self.indent {
-                self.mapped
-                    .code
-                    .extend_from_slice(&[b' ' as u16, b' ' as u16]);
-                self.mapped.line_length += Self::INDENT.len() as i32;
-            }
+            self.write_indent();
         }
         self.mapped.append_ascii(s);
     }
     #[inline]
     fn add_constant_ascii(&mut self, newcode: &str) {
-        self.add_ascii(newcode);
+        self.add_ascii_no_newline(newcode);
     }
     #[inline]
     fn add_identifier_no_newline(&mut self, identifier: &JsString) {
@@ -578,7 +626,7 @@ impl CodeConsumer for PrettyCodePrinter<'_> {
     #[inline]
     fn append_block_start(&mut self) {
         self.maybe_insert_space();
-        self.add_ascii("{");
+        self.add_ascii_no_newline("{");
         self.indent += 1;
     }
     // port: CodePrinter.PrettyCodePrinter#appendBlockEnd
@@ -587,19 +635,19 @@ impl CodeConsumer for PrettyCodePrinter<'_> {
         self.maybe_end_statement();
         self.end_line();
         self.indent -= 1;
-        self.add_ascii("}");
+        self.add_ascii_no_newline("}");
     }
     // port: CodePrinter.PrettyCodePrinter#listSeparator
     #[inline]
     fn list_separator(&mut self) {
-        self.add_ascii(", ");
+        self.add_ascii_no_newline(", ");
         self.maybe_line_break();
     }
     // port: CodePrinter.PrettyCodePrinter#optionalListSeparator
     #[inline]
     fn optional_list_separator(&mut self, ast: &Ast, list_node: NodeId) {
         if list_node.has_trailing_comma(ast) {
-            self.add_ascii(",");
+            self.add_ascii_no_newline(",");
             self.maybe_line_break();
         }
     }
@@ -616,7 +664,7 @@ impl CodeConsumer for PrettyCodePrinter<'_> {
     // port: CodePrinter.PrettyCodePrinter#beginCaseBody
     #[inline]
     fn begin_case_body(&mut self) {
-        self.append_ascii(":");
+        self.append_char(b':');
         self.indent += 1;
         self.end_line();
     }
@@ -625,17 +673,18 @@ impl CodeConsumer for PrettyCodePrinter<'_> {
         self.indent -= 1;
     }
     // port: CodePrinter.PrettyCodePrinter#appendOp
+    #[inline]
     fn append_op(&mut self, op: &str, bin_op: bool) {
         if self.get_last_char() != b' ' as u16 && bin_op && !op.starts_with(',') {
-            self.add_ascii(" ");
+            self.add_ascii_no_newline(" ");
         }
         if op.is_ascii() {
-            self.add_ascii(op);
+            self.add_ascii_no_newline(op);
         } else {
             self.add(&op.into());
         }
         if bin_op {
-            self.add_ascii(" ");
+            self.add_ascii_no_newline(" ");
         }
     }
     /// If the body of a for loop or the then clause of an if statement has a single statement,
@@ -676,7 +725,7 @@ impl CodeConsumer for PrettyCodePrinter<'_> {
     #[inline]
     fn maybe_insert_space(&mut self) {
         if self.get_last_char() != b' ' as u16 && self.get_last_char() != b'\n' as u16 {
-            self.add_ascii(" ");
+            self.add_ascii_no_newline(" ");
         }
     }
     /// @return Whether the a line break should be added after the specified
@@ -708,7 +757,7 @@ impl CodeConsumer for PrettyCodePrinter<'_> {
         _needs_semicolon: bool,
         has_trailing_comment_on_same_line: bool,
     ) {
-        self.add_ascii(";");
+        self.add_ascii_no_newline(";");
         if !has_trailing_comment_on_same_line {
             self.end_line();
         }
@@ -779,6 +828,10 @@ impl CodeConsumer for CompactCodePrinter<'_> {
     fn append(&mut self, str: &JsString) {
         self.mapped.append(str);
     }
+    #[inline(always)]
+    fn append_char(&mut self, c: u8) {
+        self.mapped.append_char(c);
+    }
     #[inline]
     fn append_units(&mut self, units: &[u16]) {
         self.mapped.append_units(units);
@@ -789,7 +842,7 @@ impl CodeConsumer for CompactCodePrinter<'_> {
     }
     #[inline]
     fn add_constant_ascii(&mut self, newcode: &str) {
-        self.add_ascii(newcode);
+        self.add_ascii_no_newline(newcode);
     }
     #[inline]
     fn add_identifier_no_newline(&mut self, identifier: &JsString) {

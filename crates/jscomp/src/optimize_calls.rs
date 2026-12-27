@@ -307,7 +307,7 @@ impl CompilerPass for OptimizeCalls {
 
         let mut references = ReferenceMap::new();
         references.lacks_unused_externs = self.leave_out_unused_externs && self.consider_externs;
-        let collected_meta = ReferenceMapBuilder::collect(
+        let (collected_meta, accessors_eliminated) = ReferenceMapBuilder::collect(
             compiler,
             externs,
             root,
@@ -315,7 +315,7 @@ impl CompilerPass for OptimizeCalls {
             &accessor_summary,
             &mut references,
         );
-        if collected_meta.is_none() {
+        if !accessors_eliminated {
             Self::eliminate_accessors_from(compiler, &mut references);
         }
 
@@ -376,7 +376,7 @@ impl ReferenceMap {
     ) -> Self {
         let accessor_summary = check_not_null!(compiler.get_accessor_summary()).clone();
         let mut references = Self::new();
-        ReferenceMapBuilder::collect(
+        let (_, accessors_eliminated) = ReferenceMapBuilder::collect(
             compiler,
             externs,
             root,
@@ -384,7 +384,9 @@ impl ReferenceMap {
             &accessor_summary,
             &mut references,
         );
-        OptimizeCalls::eliminate_accessors_from(compiler, &mut references);
+        if !accessors_eliminated {
+            OptimizeCalls::eliminate_accessors_from(compiler, &mut references);
+        }
         references
     }
 
@@ -1776,7 +1778,6 @@ fn unit_grouped(e: &UnitReferences, is_prop: bool) -> &GroupedSymRefs {
 type SymPos = (u32, u32, u32);
 type MergedSymbols = (IndexMap<JsString, Vec<NodeId>>, Vec<SymPos>);
 type RadixStream = (Vec<SymPos>, Vec<Vec<NodeId>>, usize);
-type DirtyBucketItem = (u32, u32, (u32, u32), Vec<NodeId>);
 type UnitWalkResult = Result<(UnitReferences, bool), WalkFailure>;
 
 /// Rust-only (performance divergence): single-thread or parallel radix merge of `entries` for one
@@ -1973,94 +1974,93 @@ fn incremental_update_symbols(
     let active_dirty = active_dirty_syms.len();
     let mut counts = vec![0u32; active_dirty];
     let mut first_pos = vec![(u32::MAX, u32::MAX); active_dirty];
+    let use_bloom = active_dirty <= 64;
+    let mut dirty_bloom = [0u64; 4];
+    if use_bloom {
+        for &sym_id in &active_dirty_syms {
+            dirty_bloom[((sym_id >> 6) & 3) as usize] |= 1u64 << (sym_id & 63);
+        }
+    }
     let mut dirty_vecs: Vec<Vec<NodeId>> = if active_dirty == 0 {
         Vec::new()
-    } else if merge_threads >= 2 && active_dirty >= 4096 {
-        let num_buckets = merge_threads.next_power_of_two();
-        let mask = (num_buckets - 1) as u32;
-        let shift = num_buckets.trailing_zeros();
-        let local_cap = (active_dirty + num_buckets - 1) >> shift;
-        let bucket_ids: Vec<u32> = (0..num_buckets as u32).collect();
+    } else if merge_threads >= 2 && entries.len() >= 128 && active_dirty >= 32 {
+        // Rust-only (performance divergence): single-pass entry-sharded parallel incremental
+        // merge. Each worker scans its contiguous slice of `entries` once, recording only the
+        // dirty symbols it actually touches, and the main thread concatenates the <= 4 slices per
+        // dirty symbol in exact unit order — eliminating the second full scan over all entries.
+        let num_slices = merge_threads.min(entries.len() / 32).max(2);
+        let chunk_len = entries.len().div_ceil(num_slices);
+        let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(num_slices);
+        let mut s = 0usize;
+        while s < entries.len() {
+            let e = (s + chunk_len).min(entries.len());
+            ranges.push((s, e));
+            s = e;
+        }
+        type SliceHit = (u32, (u32, u32), Vec<NodeId>);
+        let mut slice_outs: Vec<Vec<SliceHit>> = (0..ranges.len()).map(|_| Vec::new()).collect();
+        let dirty_slot_ref = &dirty_slot;
         let batches = crate::parallel_parse::run_scoped_indexed(
             "closure-optcalls-inc",
-            merge_threads,
-            &bucket_ids,
-            |_, &b| {
-                let mut lcounts = vec![0u32; local_cap];
-                let mut lfirst = vec![(u32::MAX, u32::MAX); local_cap];
-                let mut lslot = vec![u32::MAX; local_cap];
-                let mut lids: Vec<u32> = Vec::new();
-                for (u_idx, entry) in entries.iter().enumerate() {
+            num_slices,
+            &ranges,
+            |_, &(start, end)| {
+                let mut local_idx = vec![u32::MAX; active_dirty];
+                let mut hits: Vec<SliceHit> = Vec::new();
+                for (offset, entry) in entries[start..end].iter().enumerate() {
                     let g = unit_grouped(entry, is_prop);
-                    for (k_idx, &(sym_id, st, en)) in g.keys.iter().enumerate() {
-                        let d_idx = dirty_slot[sym_id as usize];
-                        if d_idx == u32::MAX || (d_idx & mask) != b {
-                            continue;
-                        }
-                        let lid = (d_idx >> shift) as usize;
-                        if lcounts[lid] == 0 {
-                            lslot[lid] = lids.len() as u32;
-                            lids.push(d_idx);
-                            lfirst[lid] = (u_idx as u32, k_idx as u32);
-                        }
-                        lcounts[lid] += en - st;
+                    if use_bloom
+                        && ((g.sym_bloom[0] & dirty_bloom[0])
+                            | (g.sym_bloom[1] & dirty_bloom[1])
+                            | (g.sym_bloom[2] & dirty_bloom[2])
+                            | (g.sym_bloom[3] & dirty_bloom[3]))
+                            == 0
+                    {
+                        continue;
                     }
-                }
-                let mut lvecs: Vec<Vec<NodeId>> = lids
-                    .iter()
-                    .map(|&d_idx| Vec::with_capacity(lcounts[(d_idx >> shift) as usize] as usize))
-                    .collect();
-                for entry in entries {
-                    let g = unit_grouped(entry, is_prop);
+                    let u_idx = (start + offset) as u32;
                     let nodes = &g.nodes;
-                    for &(sym_id, st, en) in &g.keys {
-                        let d_idx = dirty_slot[sym_id as usize];
-                        if d_idx == u32::MAX || (d_idx & mask) != b {
+                    for (k_idx, &(sym_id, st, en)) in g.keys.iter().enumerate() {
+                        let d_idx = dirty_slot_ref[sym_id as usize];
+                        if d_idx == u32::MAX {
                             continue;
                         }
-                        let slot = lslot[(d_idx >> shift) as usize];
-                        if slot != u32::MAX {
-                            lvecs[slot as usize]
-                                .extend_from_slice(&nodes[st as usize..en as usize]);
+                        let di = d_idx as usize;
+                        let slot = local_idx[di];
+                        let slice = &nodes[st as usize..en as usize];
+                        if slot == u32::MAX {
+                            local_idx[di] = hits.len() as u32;
+                            hits.push((d_idx, (u_idx, k_idx as u32), slice.to_vec()));
+                        } else {
+                            hits[slot as usize].2.extend_from_slice(slice);
                         }
                     }
                 }
-                let out: Vec<DirtyBucketItem> = lids
-                    .into_iter()
-                    .zip(lvecs)
-                    .map(|(d_idx, v)| {
-                        let lid = (d_idx >> shift) as usize;
-                        (d_idx, lcounts[lid], lfirst[lid], v)
-                    })
-                    .collect();
-                Some(out)
+                Some(hits)
             },
         );
-        let mut out_vecs: Vec<Vec<NodeId>> = (0..active_dirty).map(|_| Vec::new()).collect();
         for batch in batches {
-            for (_, items) in batch {
-                for (d_idx, c, fp, v) in items {
-                    let di = d_idx as usize;
-                    counts[di] = c;
+            for (r_idx, hits) in batch {
+                slice_outs[r_idx] = hits;
+            }
+        }
+        let mut out_vecs: Vec<Vec<NodeId>> = (0..active_dirty).map(|_| Vec::new()).collect();
+        for hits in slice_outs {
+            for (d_idx, fp, v) in hits {
+                let di = d_idx as usize;
+                counts[di] += v.len() as u32;
+                if out_vecs[di].is_empty() {
                     first_pos[di] = fp;
                     out_vecs[di] = v;
+                } else {
+                    out_vecs[di].extend_from_slice(&v);
                 }
             }
         }
         out_vecs
     } else {
-        let use_bloom = active_dirty <= 64;
-        let mut dirty_bloom = [0u64; 4];
-        if use_bloom {
-            for &sym_id in &active_dirty_syms {
-                dirty_bloom[((sym_id >> 6) & 3) as usize] |= 1u64 << (sym_id & 63);
-            }
-        }
-        let mut matching_units: Vec<usize> = if use_bloom {
-            Vec::with_capacity(entries.len().min(64))
-        } else {
-            Vec::new()
-        };
+        // Single-pass serial incremental merge (eliminates Pass 2 over all entries).
+        let mut out_vecs: Vec<Vec<NodeId>> = (0..active_dirty).map(|_| Vec::new()).collect();
         for (u_idx, entry) in entries.iter().enumerate() {
             let g = unit_grouped(entry, is_prop);
             if use_bloom
@@ -2072,56 +2072,19 @@ fn incremental_update_symbols(
             {
                 continue;
             }
-            let mut matched_any = false;
+            let nodes = &g.nodes;
             for (k_idx, &(sym_id, st, en)) in g.keys.iter().enumerate() {
                 let d_idx = dirty_slot[sym_id as usize];
                 if d_idx == u32::MAX {
                     continue;
                 }
-                matched_any = true;
                 let di = d_idx as usize;
                 if counts[di] == 0 {
                     first_pos[di] = (u_idx as u32, k_idx as u32);
                 }
-                counts[di] += en - st;
-            }
-            if use_bloom && matched_any {
-                matching_units.push(u_idx);
-            }
-        }
-        let mut out_vecs: Vec<Vec<NodeId>> = counts
-            .iter()
-            .map(|&c| {
-                if c > 0 {
-                    Vec::with_capacity(c as usize)
-                } else {
-                    Vec::new()
-                }
-            })
-            .collect();
-        if use_bloom {
-            for u_idx in matching_units {
-                let g = unit_grouped(&entries[u_idx], is_prop);
-                let nodes = &g.nodes;
-                for &(sym_id, st, en) in &g.keys {
-                    let d_idx = dirty_slot[sym_id as usize];
-                    if d_idx != u32::MAX {
-                        out_vecs[d_idx as usize]
-                            .extend_from_slice(&nodes[st as usize..en as usize]);
-                    }
-                }
-            }
-        } else {
-            for entry in entries {
-                let g = unit_grouped(entry, is_prop);
-                let nodes = &g.nodes;
-                for &(sym_id, st, en) in &g.keys {
-                    let d_idx = dirty_slot[sym_id as usize];
-                    if d_idx != u32::MAX {
-                        out_vecs[d_idx as usize]
-                            .extend_from_slice(&nodes[st as usize..en as usize]);
-                    }
-                }
+                let slice = &nodes[st as usize..en as usize];
+                counts[di] += slice.len() as u32;
+                out_vecs[di].extend_from_slice(slice);
             }
         }
         out_vecs
@@ -2246,43 +2209,6 @@ fn incremental_update_symbols(
     (new_map, new_meta)
 }
 
-/// Rust-only (performance divergence): fast exact-order merge of per-slice `IndexMap` buckets for
-/// the uncached (`consider_externs = true` or `UNIT_CACHE_MODE == Off`) parallel walk. Reuses the
-/// first bucket's `IndexMap` in place (zero re-hashing or cloning) and filters accessors inline.
-fn merge_uncached_buckets(
-    buckets: Vec<IndexMap<JsString, Vec<NodeId>>>,
-    skip_accessors: Option<&IndexMap<JsString, crate::accessor_summary::PropertyAccessKind>>,
-) -> IndexMap<JsString, Vec<NodeId>> {
-    let mut iter = buckets.into_iter();
-    let Some(mut out) = iter.next() else {
-        return IndexMap::default();
-    };
-    if let Some(accessors) = skip_accessors
-        && !accessors.is_empty()
-    {
-        out.retain(|k, _| !accessors.contains_key(k));
-    }
-    let check_accessors = skip_accessors.filter(|a| !a.is_empty());
-    for bucket in iter {
-        for (k, mut v) in bucket {
-            if let Some(accessors) = check_accessors
-                && accessors.contains_key(&k)
-            {
-                continue;
-            }
-            match out.entry(k) {
-                indexmap::map::Entry::Vacant(e) => {
-                    e.insert(v);
-                }
-                indexmap::map::Entry::Occupied(mut e) => {
-                    e.get_mut().append(&mut v);
-                }
-            }
-        }
-    }
-    out
-}
-
 struct WalkFailure {
     script: Option<NodeId>,
     node: Option<NodeId>,
@@ -2300,7 +2226,7 @@ impl<'a> ReferenceMapBuilder<'a, '_, '_> {
         consider_externs: bool,
         accessor_summary: &AccessorSummary,
         references: &mut ReferenceMap,
-    ) -> Option<CollectedMeta> {
+    ) -> (Option<CollectedMeta>, bool) {
         let scope_root = check_not_null!(externs.get_parent(compiler));
         check_state!(root.get_parent(compiler) == Some(scope_root));
 
@@ -2471,20 +2397,9 @@ impl<'a> ReferenceMapBuilder<'a, '_, '_> {
                 accessor_summary,
                 references,
             );
-            return Some(meta);
+            return (Some(meta), true);
         }
 
-        let mut global_names = LookupSet::<JsString>::default();
-        let mut global_name_bloom = Box::new([0u64; BLOOM32K_WORDS]);
-        let mut global_name_pool = PoolBitSet::default();
-        for var in global_scope.get_var_iterable(compiler) {
-            if consider_externs || !var.is_extern(compiler) {
-                let name = var.get_name(compiler);
-                bloom32k_insert(&mut global_name_bloom, &name);
-                global_name_pool.insert(&name);
-                global_names.insert(name);
-            }
-        }
         let extern_props_pool = if !consider_externs {
             let mut p = PoolBitSet::default();
             for prop in extern_props.iter() {
@@ -2495,25 +2410,33 @@ impl<'a> ReferenceMapBuilder<'a, '_, '_> {
             None
         };
 
-        // Rust-only (performance divergence): scale worker count with user program size when
-        // `consider_externs` is true (e.g. `PureFunctionIdentifier`): small compiles (< 200K user
-        // chars) run single-threaded so walking ~250K extern nodes does not spawn 7-8 threads with
-        // duplicate `IndexMap`s + mimalloc thread segments (+20-33 MiB RSS spike), medium compiles
-        // cap at 4 threads, and large compiles (>= 1M user chars) use up to 8 threads.
+        // Rust-only (performance divergence): scale worker count with actual walked source volume
+        // (`walk_chars`, excluding skipped bundled externs) and user program size so small/medium
+        // compiles never lose time to thread spawns or duplicate per-worker maps.
+        let walk_chars: usize = units.iter().map(|u| u.chars).sum();
         let threads = if consider_externs {
-            if root_chars < 200_000 {
+            if root_chars < 1_000_000 {
                 1
             } else {
-                let walk_chars =
-                    root_chars.saturating_add(root_source_chars(&compiler.ast, externs));
-                let max_t = if root_chars < 1_000_000 { 4 } else { 8 };
-                parallel_thread_count_for_chars(units.len(), 2, walk_chars, 500_000, max_t)
+                let max_t = if root_chars < 2_000_000 { 4 } else { 8 };
+                parallel_thread_count_for_chars(units.len(), 4, walk_chars, 500_000, max_t)
             }
         } else {
-            parallel_thread_count_for_chars(units.len(), 2, root_chars, 500_000, 8)
+            parallel_thread_count_for_chars(units.len(), 4, walk_chars, 500_000, 8)
         };
 
         if threads <= 1 {
+            let mut global_names = LookupSet::<JsString>::default();
+            let mut global_name_bloom = Box::new([0u64; BLOOM32K_WORDS]);
+            let mut global_name_pool = PoolBitSet::default();
+            for var in global_scope.get_var_iterable(compiler) {
+                if consider_externs || !var.is_extern(compiler) {
+                    let name = var.get_name(compiler);
+                    bloom32k_insert(&mut global_name_bloom, &name);
+                    global_name_pool.insert(&name);
+                    global_names.insert(name);
+                }
+            }
             let err = {
                 let ast: &Ast = &compiler.ast;
                 let coding_convention = compiler.get_coding_convention();
@@ -2573,11 +2496,26 @@ impl<'a> ReferenceMapBuilder<'a, '_, '_> {
                     global_names.contains(name)
                 });
             }
-            return None;
+            return (None, false);
         }
 
-        // Partition `units` into char-balanced contiguous slices across `2 * threads` buckets so
-        // large scripts/externs do not bottleneck a single worker.
+        // Partition `units` into char-balanced contiguous slices across worker buckets and record
+        // references via `IdSymRecorder` (names) + `SymRecorder` (props keyed by `interned_pool_id`,
+        // zero UTF-16 hashing or `JsString::clone()` per reference), then parallel-radix-merge via
+        // `full_merge_symbols`.
+        let mut name_universe = SymbolUniverse::default();
+        let mut global_name_bloom = Box::new([0u64; BLOOM32K_WORDS]);
+        let mut global_name_pool = PoolBitSet::default();
+        for var in global_scope.get_var_iterable(compiler) {
+            if consider_externs || !var.is_extern(compiler) {
+                let name = var.get_name(compiler);
+                bloom32k_insert(&mut global_name_bloom, &name);
+                global_name_pool.insert(&name);
+                name_universe.intern_owned(name);
+            }
+        }
+        let empty_prop_universe = SymbolUniverse::default();
+
         let weights: Vec<usize> = units.iter().map(|u| u.chars.max(1)).collect();
         let total_weight: usize = weights.iter().sum();
         let num_buckets = if units.len() >= threads * 4 {
@@ -2601,11 +2539,8 @@ impl<'a> ReferenceMapBuilder<'a, '_, '_> {
             ranges.push((start, units.len()));
         }
 
-        type BucketMaps = (
-            IndexMap<JsString, Vec<NodeId>>,
-            IndexMap<JsString, Vec<NodeId>>,
-        );
-        let mut results: Vec<Option<Result<BucketMaps, WalkFailure>>> =
+        type SymBucket = (GroupedSymRefs, GroupedSymRefs, Vec<JsString>);
+        let mut results: Vec<Option<Result<SymBucket, WalkFailure>>> =
             (0..ranges.len()).map(|_| None).collect();
 
         {
@@ -2613,7 +2548,8 @@ impl<'a> ReferenceMapBuilder<'a, '_, '_> {
             let coding_convention = compiler.get_coding_convention();
             let extern_props_ref = &*extern_props;
             let extern_props_pool_ref = extern_props_pool.as_ref();
-            let global_names_ref = &global_names;
+            let name_universe_ref = &name_universe;
+            let empty_prop_ref = &empty_prop_universe;
             let global_bloom_ref: &[u64; BLOOM32K_WORDS] = &global_name_bloom;
             let global_pool_ref = &global_name_pool;
             let units_ref = &units;
@@ -2622,14 +2558,18 @@ impl<'a> ReferenceMapBuilder<'a, '_, '_> {
                 threads,
                 &ranges,
                 |_idx, &(s, e)| {
+                    let mut rec_names = IdSymRecorder::new();
+                    let mut rec_props = SymRecorder::new(empty_prop_ref);
+                    rec_names.start_unit(256);
+                    rec_props.start_unit(1024);
                     let mut builder = ReferenceMapBuilder {
                         ast,
                         coding_convention,
                         extern_props: extern_props_ref,
                         extern_props_bloom: None,
                         extern_props_pool: extern_props_pool_ref,
-                        global_names: Some(global_names_ref),
-                        name_universe: None,
+                        global_names: None,
+                        name_universe: Some(name_universe_ref),
                         global_name_bloom: global_bloom_ref,
                         global_name_pool: Some(global_pool_ref),
                         consider_externs,
@@ -2637,8 +2577,8 @@ impl<'a> ReferenceMapBuilder<'a, '_, '_> {
                         current_node: None,
                         names: IndexMap::default(),
                         props: IndexMap::default(),
-                        rec_names: None,
-                        rec_props: None,
+                        rec_names: Some(&mut rec_names),
+                        rec_props: Some(&mut rec_props),
                         untracked_names: None,
                     };
                     let res = catch_unwind(AssertUnwindSafe(|| {
@@ -2658,7 +2598,11 @@ impl<'a> ReferenceMapBuilder<'a, '_, '_> {
                         }
                     }));
                     let out = match res {
-                        Ok(()) => Ok((builder.names, builder.props)),
+                        Ok(()) => {
+                            let names = rec_names.finish_unit();
+                            let props = rec_props.finish_unit();
+                            Ok((names, props, rec_props.local_strings))
+                        }
                         Err(payload) => Err(WalkFailure {
                             script: builder.current_script,
                             node: builder.current_node,
@@ -2675,15 +2619,30 @@ impl<'a> ReferenceMapBuilder<'a, '_, '_> {
             }
         }
 
-        let mut name_buckets: Vec<IndexMap<JsString, Vec<NodeId>>> =
-            Vec::with_capacity(results.len());
-        let mut prop_buckets: Vec<IndexMap<JsString, Vec<NodeId>>> =
-            Vec::with_capacity(results.len());
+        let mut prop_universe = SymbolUniverse::default();
+        let mut bucket_entries: Vec<Arc<UnitReferences>> = Vec::with_capacity(results.len());
         for slot in results {
             match slot.expect("every bucket processed") {
-                Ok((names, props)) => {
-                    name_buckets.push(names);
-                    prop_buckets.push(props);
+                Ok((names, mut props, local_props)) => {
+                    let remap: Vec<u32> = local_props
+                        .into_iter()
+                        .map(|s| prop_universe.intern_owned(s))
+                        .collect();
+                    props.remap_local(&remap);
+                    bucket_entries.push(Arc::new(UnitReferences {
+                        script: None,
+                        parent: None,
+                        visit_only: false,
+                        global_gen: 0,
+                        extra_nodes: None,
+                        stamps: Arc::from([]),
+                        names,
+                        props: Arc::new(props),
+                        quoted: Arc::from([]),
+                        untracked_bloom: [0; 4],
+                        max_untracked_pid: 0,
+                        has_non_interned_untracked: false,
+                    }));
                 }
                 Err(fail) => {
                     NodeTraversal::throw_unexpected_exception_at(
@@ -2696,20 +2655,41 @@ impl<'a> ReferenceMapBuilder<'a, '_, '_> {
             }
         }
 
-        let accessors = accessor_summary.get_accessors();
-        let (merged_names, merged_props) = closure_rhino::helper_threads::run_beside(
+        let all_names_allowed = vec![true; name_universe.len()];
+        let mut is_not_accessor_prop = vec![true; prop_universe.len()];
+        for accessor_name in accessor_summary.get_accessors().keys() {
+            if let Some(id) = prop_universe.get_id(accessor_name) {
+                is_not_accessor_prop[id as usize] = false;
+            }
+        }
+        let merge_threads = threads.min(4);
+        let entries_ref = &bucket_entries;
+        let name_uni_ref = &name_universe;
+        let prop_uni_ref = &prop_universe;
+        let names_allowed_ref = &all_names_allowed;
+        let props_allowed_ref = &is_not_accessor_prop;
+        let ((merged_names, _), (merged_props, _)) = closure_rhino::helper_threads::run_beside(
             std::thread::Builder::new(),
-            move || merge_uncached_buckets(name_buckets, None),
-            || merge_uncached_buckets(prop_buckets, Some(accessors)),
+            || full_merge_symbols(entries_ref, name_uni_ref, names_allowed_ref, false, 1),
+            || {
+                full_merge_symbols(
+                    entries_ref,
+                    prop_uni_ref,
+                    props_allowed_ref,
+                    true,
+                    merge_threads,
+                )
+            },
         );
         references.names = merged_names;
         references.props = merged_props;
+        let has_bundled = bundled.is_some();
         if let Some(bundled) = bundled {
             bundled.add_definitions(&compiler.ast, references, |name| {
-                global_names.contains(name)
+                name_universe.get_id(name).is_some()
             });
         }
-        None
+        (None, !has_bundled)
     }
 
     /// Rust-only (performance divergence): `collect` with persistent `u32` symbol IDs, per-unit
@@ -2749,16 +2729,18 @@ impl<'a> ReferenceMapBuilder<'a, '_, '_> {
                 }
             }
         }
-        // Pre-intern all current non-extern global names into `cache.name_universe` and populate
-        // both the 2-hash 32K-bit L1 bloom filter and exact `PoolBitSet` so walks resolve global
-        // names to dense `u32` IDs in a single lookup with zero worker-local string tables.
+        // Pre-intern all current non-extern global names into `cache.name_universe` and build
+        // `is_global_name` in a single pass over `global_scope`.
         let prev_global_gen = cache.tracked_global_gen;
         let next_global_gen = prev_global_gen.wrapping_add(1).max(1);
         let mut added_global_name = false;
+        let mut is_global_name = vec![false; cache.name_universe.len()];
         for var in global_scope.get_var_iterable(compiler) {
             if !var.is_extern(compiler) {
                 let name = var.get_name(compiler);
-                if cache.name_universe.get_id(&name).is_none() {
+                let id = if let Some(id) = cache.name_universe.get_id(&name) {
+                    id
+                } else {
                     if prev_global_gen > 0 {
                         cache.added_globals_history.push(AddedGlobalEntry {
                             global_gen: next_global_gen,
@@ -2768,9 +2750,13 @@ impl<'a> ReferenceMapBuilder<'a, '_, '_> {
                     }
                     bloom32k_insert(&mut cache.tracked_global_bloom, &name);
                     cache.tracked_global_pool.insert(&name);
-                    cache.name_universe.intern_owned(name);
                     added_global_name = true;
+                    cache.name_universe.intern_owned(name)
+                };
+                if id as usize >= is_global_name.len() {
+                    is_global_name.resize(id as usize + 1, false);
                 }
+                is_global_name[id as usize] = true;
             }
         }
         if added_global_name || prev_global_gen == 0 {
@@ -2779,8 +2765,8 @@ impl<'a> ReferenceMapBuilder<'a, '_, '_> {
         let tracked_global_gen = cache.tracked_global_gen;
 
         let verify = *UNIT_CACHE_MODE == UnitCacheMode::Verify;
-        let check_threads = if !cache.units.is_empty() && units.len() >= 256 {
-            parallel_thread_count_for_chars(units.len(), 128, root_chars, 500_000, 8)
+        let check_threads = if !cache.units.is_empty() && units.len() >= 4096 {
+            parallel_thread_count_for_chars(units.len(), 2048, root_chars, 1_000_000, 8)
         } else {
             1
         };
@@ -2879,10 +2865,10 @@ impl<'a> ReferenceMapBuilder<'a, '_, '_> {
                 }
             })
             .collect();
-        let previous_sizes: Vec<[usize; 3]> = units
+        let previous_sizes: Vec<[usize; 3]> = stale
             .iter()
-            .map(|unit| {
-                cache.units.get(&unit.nodes[0]).map_or([0; 3], |entry| {
+            .map(|&(i, _)| {
+                cache.units.get(&units[i].nodes[0]).map_or([0; 3], |entry| {
                     [
                         entry.names.keys.len(),
                         entry.props.keys.len(),
@@ -3057,8 +3043,18 @@ impl<'a> ReferenceMapBuilder<'a, '_, '_> {
             }
         }
 
-        let stale_chars: usize = stale.iter().map(|&(i, _)| units[i].chars).sum();
-        let threads = parallel_thread_count_for_chars(stale.len(), 2, stale_chars, 500_000, 8);
+        let stale_chars: usize = stale.iter().map(|&(i, _)| units[i].chars.min(65_536)).sum();
+        let threads = if root_chars < 1_000_000 {
+            1
+        } else {
+            let min_c = if root_chars >= 8_000_000 {
+                500_000
+            } else {
+                800_000
+            };
+            let max_t = if root_chars >= 8_000_000 { 8 } else { 4 };
+            parallel_thread_count_for_chars(stale.len(), 4, stale_chars, min_c, max_t)
+        };
 
         /// One worker thread's walked chunks plus its single deduplicated local property string
         /// table (names are pre-interned into `cache.name_universe`).
@@ -3082,7 +3078,7 @@ impl<'a> ReferenceMapBuilder<'a, '_, '_> {
                 let mut rec_props = SymRecorder::new(prop_universe);
                 let mut untracked = UntrackedNameTracker::default();
                 let mut out = Vec::with_capacity(stale.len());
-                for &(i, names_only) in &stale {
+                for (k, &(i, names_only)) in stale.iter().enumerate() {
                     let result = if names_only {
                         walk_unit_names_only(
                             ast,
@@ -3112,7 +3108,7 @@ impl<'a> ReferenceMapBuilder<'a, '_, '_> {
                             tracked_global_gen,
                             &units[i],
                             script_before[i],
-                            previous_sizes[i],
+                            previous_sizes[k],
                             &mut rec_names,
                             &mut rec_props,
                             &mut untracked,
@@ -3174,7 +3170,7 @@ impl<'a> ReferenceMapBuilder<'a, '_, '_> {
                             break;
                         };
                         let mut out = Vec::with_capacity(e - s);
-                        for &(i, names_only) in &stale_ref[s..e] {
+                        for (offset, &(i, names_only)) in stale_ref[s..e].iter().enumerate() {
                             let result = if names_only {
                                 walk_unit_names_only(
                                     ast,
@@ -3204,7 +3200,7 @@ impl<'a> ReferenceMapBuilder<'a, '_, '_> {
                                     tracked_global_gen,
                                     &units[i],
                                     script_before_ref[i],
-                                    prev_sizes_ref[i],
+                                    prev_sizes_ref[s + offset],
                                     &mut rec_names,
                                     &mut rec_props,
                                     &mut untracked,
@@ -3305,18 +3301,7 @@ impl<'a> ReferenceMapBuilder<'a, '_, '_> {
             .map(|e| e.expect("every unit has a current entry"))
             .collect();
 
-        // Build O(1) dense filters indexed by persistent `sym_id`:
-        // - `is_global_name`: probe `name_universe` once per global var (instead of per ref!).
-        // - `is_not_accessor_prop`: probe `prop_universe` once per accessor.
-        let mut is_global_name = vec![false; cache.name_universe.len()];
-        for var in global_scope.get_var_iterable(compiler) {
-            if !var.is_extern(compiler) {
-                let name = var.get_name(compiler);
-                if let Some(id) = cache.name_universe.get_id(&name) {
-                    is_global_name[id as usize] = true;
-                }
-            }
-        }
+        // Build O(1) dense filter for non-accessor props (`is_global_name` was built above).
         let mut is_not_accessor_prop = vec![true; cache.prop_universe.len()];
         for accessor_name in accessor_summary.get_accessors().keys() {
             if let Some(id) = cache.prop_universe.get_id(accessor_name) {
@@ -3533,7 +3518,9 @@ impl<'a> ReferenceMapBuilder<'a, '_, '_> {
                 }
             };
 
-            if merge_threads >= 2 {
+            let names_needs_work = names_inc.as_ref().is_none_or(|(_, _, dc)| *dc > 0);
+            let props_needs_work = props_inc.as_ref().is_none_or(|(_, _, dc)| *dc > 0);
+            if merge_threads >= 2 && names_needs_work && props_needs_work {
                 let ((n, nm), (p, pm)) = closure_rhino::helper_threads::run_beside(
                     std::thread::Builder::new(),
                     move || run_names(1),
@@ -3542,7 +3529,7 @@ impl<'a> ReferenceMapBuilder<'a, '_, '_> {
                 (n, nm, p, pm)
             } else {
                 let (n, nm) = run_names(1);
-                let (p, pm) = run_props(1);
+                let (p, pm) = run_props(merge_threads);
                 (n, nm, p, pm)
             }
         } else {
@@ -3620,11 +3607,19 @@ impl<'a> ReferenceMapBuilder<'a, '_, '_> {
         references.names = names;
         references.props = props;
         cache.extern_props = set_props;
-        cache.units = units
-            .iter()
-            .zip(final_entries.iter())
-            .map(|(unit, entry)| (unit.nodes[0], Arc::clone(entry)))
-            .collect();
+        if cache.units.is_empty() || cache.units.len() > units.len() * 2 + 256 {
+            cache.units = units
+                .iter()
+                .zip(final_entries.iter())
+                .map(|(unit, entry)| (unit.nodes[0], Arc::clone(entry)))
+                .collect();
+        } else {
+            for &(i, _) in &stale {
+                cache
+                    .units
+                    .insert(units[i].nodes[0], Arc::clone(&final_entries[i]));
+            }
+        }
         cache.prev_merged = None;
         compiler.optimize_calls_unit_cache = cache;
 

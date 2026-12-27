@@ -195,7 +195,7 @@ pub(crate) fn has_valid_precedence(token: Token) -> bool {
 }
 
 #[inline]
-fn fast_precedence(token: Token) -> i32 {
+pub(crate) fn fast_precedence(token: Token) -> i32 {
     let p = PRECEDENCE_TABLE[token as usize];
     if p >= 0 {
         i32::from(p)
@@ -1150,9 +1150,15 @@ impl PeepholeMinimizeConditions {
                             return n;
                         }
                     }
-                } else if !minimizable_root {
+                } else if !minimizable_root || {
+                    let cost = compute_condition_cost(compiler, original_cond);
+                    computed_cost = Some(cost);
+                    cost.is_some_and(|(pos, neg)| {
+                        !pos.changed && pos.token != Token::NOT && pos.len <= neg.len
+                    })
+                } {
                     // Rust-only (performance divergence): fast-path `if (x) foo(); -> x && foo();`
-                    // for non-minimizable leaf conditions without constructing `MinimizedCondition`.
+                    // for already-minimal non-`NOT` conditions without constructing `MinimizedCondition`.
                     let expr = Self::get_block_expression(compiler, then_branch);
                     if !self.late && Self::is_property_assignment_in_expression(compiler, expr) {
                         return n;

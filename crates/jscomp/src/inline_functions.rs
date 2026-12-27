@@ -232,12 +232,25 @@ struct CachedContainerUnits {
     units: Vec<InlineFnUnit>,
 }
 
+/// Rust-only (performance divergence): cached `CostQuery::lowers_cost` entry keyed by `fn_node`.
+struct KeptCost {
+    stamp: DeepFunctionStamp,
+    parent: Option<NodeId>,
+    parent_tok: Option<Token>,
+    query: function_injector::CostQuery,
+    answer: bool,
+}
+
 #[derive(Default)]
 pub(crate) struct FunctionFactsCache {
     functions: LookupMap<NodeId, FunctionFacts>,
     /// Rust-only (performance divergence): the answers of `maybeAddReferenceUsingMode` for call
     /// sites, by call node, candidate function and whether the mode is DIRECT (`KeptSite`).
     kept_sites: LookupMap<(NodeId, NodeId, bool), KeptSite>,
+    /// Rust-only (performance divergence): cached `CostQuery::lowers_cost` answers keyed by
+    /// `fn_node` under `(DeepFunctionStamp, parent, parent_token, CostQuery)`, avoiding repeated
+    /// `CompiledSizeEstimator` prints of unchanged candidate functions across runs.
+    kept_costs: LookupMap<NodeId, KeptCost>,
     /// Rust-only (performance divergence): cached `count_ast_size_up_to_limit(ast, node, limit)`
     /// by `(node, stamp)` for `ast_size_limit`, avoiding repeated recounts of giant containing
     /// functions on every call site.
@@ -505,7 +518,7 @@ fn count_ast_size_up_to_limit_readonly(ast: &Ast, n: NodeId, limit: i32) -> i32 
 }
 
 /// Rust-only: minimum user-code source characters required before spawning parallel helper threads.
-const PARALLEL_USER_CHARS_THRESHOLD: usize = 200_000;
+const PARALLEL_USER_CHARS_THRESHOLD: usize = 1_000_000;
 
 /// Rust-only: facts of one candidate function computed by `prefill_function_facts`.
 #[derive(Default)]
@@ -646,13 +659,14 @@ impl InlineFunctions {
         let kept_fns = &compiler.inline_functions_facts.functions;
 
         let mut todo: Vec<PrefillTask> = Vec::new();
-        let mut push_candidate = |fn_node: NodeId, name: JsString, is_named: bool| {
+        let mut push_candidate = |fn_node: NodeId, name: Option<&JsString>| {
+            let is_named = name.is_some();
             let now_stamp = scope_cache.recorded_deep_stamp(fn_node);
             let kept = kept_fns
                 .get(&fn_node)
                 .filter(|k| k.max_size_after_inlining == max && k.stamp == now_stamp);
             if fast_closure_reject
-                && kept.is_some_and(|k| k.outcome.is_some() && (!is_named || k.name == name))
+                && kept.is_some_and(|k| k.outcome.is_some() && name.is_none_or(|n| k.name == *n))
             {
                 return;
             }
@@ -675,17 +689,18 @@ impl InlineFunctions {
             let need_local_names = kept.is_none_or(|k| k.local_names.is_none());
             let need_inner_closures = fast_closure_reject
                 && kept.is_none_or(|k| k.body.is_none() && k.has_inner_closures_fast.is_none());
-            let need_minimum = is_named
-                && kept.is_none_or(|k| k.name != name || k.meets_minimum_requirements.is_none());
-            let failed_minimum = is_named
-                && kept
-                    .is_some_and(|k| k.name == name && k.meets_minimum_requirements == Some(false));
+            let need_minimum = name.is_some_and(|n| {
+                kept.is_none_or(|k| k.name != *n || k.meets_minimum_requirements.is_none())
+            });
+            let failed_minimum = name.is_some_and(|n| {
+                kept.is_some_and(|k| k.name == *n && k.meets_minimum_requirements == Some(false))
+            });
             let need_body = !failed_minimum
                 && kept.is_none_or(|k| k.body.is_none() && k.non_inlinable_param != Some(true));
             if need_size || need_direct || need_non_inlinable_param || need_minimum || need_body {
                 todo.push(PrefillTask {
                     fn_node,
-                    name,
+                    name: name.cloned().unwrap_or_else(|| JsString::from("")),
                     is_named,
                     need_size,
                     need_direct,
@@ -698,15 +713,17 @@ impl InlineFunctions {
             }
         };
 
-        let resolve_named = |node: NodeId| -> Option<(NodeId, JsString)> {
+        let resolve_named = |node: NodeId| -> Option<(NodeId, &JsString)> {
             match node.get_token(ast) {
                 Token::VAR | Token::LET | Token::CONST => {
                     let name_node = node.get_first_child(ast)?;
                     let f = name_node.get_first_child(ast)?;
                     (name_node.is_name(ast) && f.is_function(ast))
-                        .then(|| (f, name_node.get_string(ast)))
+                        .then(|| (f, name_node.get_string_ref(ast)))
                 }
-                Token::FUNCTION => Some((node, node.get_first_child(ast).unwrap().get_string(ast))),
+                Token::FUNCTION => {
+                    Some((node, node.get_first_child(ast).unwrap().get_string_ref(ast)))
+                }
                 _ => None,
             }
         };
@@ -736,21 +753,21 @@ impl InlineFunctions {
                         && (reach_includes_globals || !unit.in_global_hoist_scope)
                         && let Some((f, name)) = resolve_named(fn_node)
                     {
-                        push_candidate(f, name, true);
+                        push_candidate(f, Some(name));
                     }
                 }
                 CacheUnitKind::SplitNamedExit { node } => {
                     if (reach_includes_globals || !unit.in_global_hoist_scope)
                         && let Some((f, name)) = resolve_named(node)
                     {
-                        push_candidate(f, name, true);
+                        push_candidate(f, Some(name));
                     }
                 }
                 CacheUnitKind::SplitCallExit { call_node } => {
                     if (reach_includes_globals || !unit.in_global_hoist_scope)
                         && let Some(f) = resolve_expr(call_node)
                     {
-                        push_candidate(f, JsString::from(""), false);
+                        push_candidate(f, None);
                     }
                 }
                 CacheUnitKind::Subtree => {
@@ -762,12 +779,12 @@ impl InlineFunctions {
                             match *event {
                                 CandidateFnEvent::Named { node, .. } => {
                                     if let Some((f, name)) = resolve_named(node) {
-                                        push_candidate(f, name, true);
+                                        push_candidate(f, Some(name));
                                     }
                                 }
                                 CandidateFnEvent::Expr { call_node, .. } => {
                                     if let Some(f) = resolve_expr(call_node) {
-                                        push_candidate(f, JsString::from(""), false);
+                                        push_candidate(f, None);
                                     }
                                 }
                             }
@@ -779,9 +796,9 @@ impl InlineFunctions {
 
         let threads = crate::parallel_parse::parallel_thread_count_for_chars(
             todo.len(),
-            64,
+            256,
             root_chars,
-            100_000,
+            500_000,
             8,
         );
         if threads < 2 {
@@ -1621,6 +1638,9 @@ impl InlineFunctions {
     /// Remove entries from the list of candidates that can't be inlined.
     // port: InlineFunctions#trimCandidatesUsingOnCost
     fn trim_candidates_using_on_cost(&mut self, compiler: &mut AbstractCompiler, root: NodeId) {
+        if FUNCTION_FACTS_MODE.is_some() {
+            SyntacticScopeCache::drain_changes(compiler);
+        }
         let mut costs = self.prefill_costs(compiler, root);
         let injector = &self.injector;
         self.fns.retain(|_, function_state| {
@@ -1693,7 +1713,7 @@ impl InlineFunctions {
     /// Returns whether inlining the function reduces code size.
     // port: InlineFunctions#inliningLowersCost
     fn inlining_lowers_cost(
-        compiler: &AbstractCompiler,
+        compiler: &mut AbstractCompiler,
         _injector: &FunctionInjector,
         function_state: &mut FunctionState,
         costs: &mut PrefilledCosts,
@@ -1702,11 +1722,15 @@ impl InlineFunctions {
             || function_state.encourage_inlining(compiler)
             || {
                 // Rust-only (performance divergence): `injector.inliningLowersCost` in two
-                // steps, the second one answered by `prefill_costs` where it has the same query.
+                // steps, the second one answered by `prefill_costs` or `kept_costs` where it has
+                // the same query and `DeepFunctionStamp`.
                 match Self::cost_query(compiler, function_state) {
                     Ok(answer) => answer,
-                    Err(query) => match costs.swap_remove(&query.fn_node()) {
-                        Some((prefilled, answer)) if prefilled == query => {
+                    Err(query) => {
+                        let fn_node = query.fn_node();
+                        if let Some((prefilled, answer)) = costs.swap_remove(&fn_node)
+                            && prefilled == query
+                        {
                             if *FACTS_PREFILL_MODE == Some(true) {
                                 assert!(
                                     answer == query.lowers_cost(compiler),
@@ -1714,10 +1738,47 @@ impl InlineFunctions {
                                     query
                                 );
                             }
-                            answer
+                            return answer;
                         }
-                        _ => query.lowers_cost(compiler),
-                    },
+                        if FUNCTION_FACTS_MODE.is_some() {
+                            let now_stamp =
+                                SyntacticScopeCache::deep_function_stamp(compiler, fn_node);
+                            let parent = fn_node.get_parent(&compiler.ast);
+                            let parent_tok = parent.map(|p| p.get_token(&compiler.ast));
+                            if let Some(kept) =
+                                compiler.inline_functions_facts.kept_costs.get(&fn_node)
+                                && kept.stamp == now_stamp
+                                && kept.parent == parent
+                                && kept.parent_tok == parent_tok
+                                && kept.query == query
+                            {
+                                let answer = kept.answer;
+                                if *FUNCTION_FACTS_MODE == Some(true)
+                                    || *FACTS_PREFILL_MODE == Some(true)
+                                {
+                                    assert!(
+                                        answer == query.lowers_cost(&compiler.ast),
+                                        "InlineFunctions: the cached cost answer for {:?} differs",
+                                        query
+                                    );
+                                }
+                                return answer;
+                            }
+                            let answer = query.lowers_cost(&compiler.ast);
+                            compiler.inline_functions_facts.kept_costs.insert(
+                                fn_node,
+                                KeptCost {
+                                    stamp: now_stamp,
+                                    parent,
+                                    parent_tok,
+                                    query,
+                                    answer,
+                                },
+                            );
+                            return answer;
+                        }
+                        query.lowers_cost(compiler)
+                    }
                 }
             }
     }
@@ -1742,11 +1803,8 @@ impl InlineFunctions {
 
     /// Rust-only (performance divergence): the answers `trim_candidates_using_on_cost` will need
     /// from the function subtrees (`CostQuery::lowers_cost`, which prints each function to
-    /// measure it), computed on worker threads in a few large batches for every function with
-    /// references whose first question reaches them. The retain loop takes an answer only for
-    /// the same query (it changes nothing in another function's state before it asks).
-    /// Thresholds: `node_count() >= 20_000` and `parallel_thread_count(functions, 32, 8)`;
-    /// without workers nothing is prefilled.
+    /// measure it), served from `kept_costs` on stamp match or computed on worker threads in a
+    /// few large batches for misses. The retain loop takes an answer only for the same query.
     fn prefill_costs(&mut self, compiler: &mut AbstractCompiler, root: NodeId) -> PrefilledCosts {
         let mut costs = PrefilledCosts::default();
         let root_chars = crate::parallel_parse::root_source_chars(&compiler.ast, root);
@@ -1755,11 +1813,12 @@ impl InlineFunctions {
         }
         let referenced = self.fns.values().filter(|f| f.has_references()).count();
         if crate::parallel_parse::parallel_thread_count_for_chars(
-            referenced, 32, root_chars, 100_000, 8,
+            referenced, 128, root_chars, 500_000, 8,
         ) < 2
         {
             return costs;
         }
+        let use_cache = FUNCTION_FACTS_MODE.is_some();
         let mut queries = Vec::new();
         for function_state in self.fns.values_mut() {
             if !function_state.has_references()
@@ -1769,14 +1828,29 @@ impl InlineFunctions {
                 continue;
             }
             if let Err(query) = Self::cost_query(compiler, function_state) {
+                let fn_node = query.fn_node();
+                if use_cache {
+                    let now_stamp = compiler.syntactic_scope_cache.recorded_deep_stamp(fn_node);
+                    let parent = fn_node.get_parent(&compiler.ast);
+                    let parent_tok = parent.map(|p| p.get_token(&compiler.ast));
+                    if let Some(kept) = compiler.inline_functions_facts.kept_costs.get(&fn_node)
+                        && kept.stamp == now_stamp
+                        && kept.parent == parent
+                        && kept.parent_tok == parent_tok
+                        && kept.query == query
+                    {
+                        costs.insert(fn_node, (query, kept.answer));
+                        continue;
+                    }
+                }
                 queries.push(query);
             }
         }
         let threads = crate::parallel_parse::parallel_thread_count_for_chars(
             queries.len(),
-            32,
+            128,
             root_chars,
-            100_000,
+            500_000,
             8,
         );
         if threads < 2 {
@@ -1806,7 +1880,23 @@ impl InlineFunctions {
                 continue;
             };
             for (query, answer) in items.iter().zip(answers) {
-                costs.insert(query.fn_node(), (*query, answer));
+                let fn_node = query.fn_node();
+                if use_cache {
+                    let now_stamp = compiler.syntactic_scope_cache.recorded_deep_stamp(fn_node);
+                    let parent = fn_node.get_parent(&compiler.ast);
+                    let parent_tok = parent.map(|p| p.get_token(&compiler.ast));
+                    compiler.inline_functions_facts.kept_costs.insert(
+                        fn_node,
+                        KeptCost {
+                            stamp: now_stamp,
+                            parent,
+                            parent_tok,
+                            query: *query,
+                            answer,
+                        },
+                    );
+                }
+                costs.insert(fn_node, (*query, answer));
             }
         }
         costs
@@ -2218,10 +2308,15 @@ impl InlineFunctions {
                 .collect()
         };
         type Scanned = Result<Box<[CandidateFnEvent]>, ()>;
+        let stale_chars: usize = stale
+            .iter()
+            .flat_map(|&i| units[i].nodes.iter())
+            .map(|&n| n.get_length(&compiler.ast).max(0) as usize)
+            .sum();
         let threads = crate::parallel_parse::parallel_thread_count_for_chars(
             stale.len(),
             4,
-            crate::parallel_parse::root_source_chars(&compiler.ast, root),
+            stale_chars,
             500_000,
             8,
         );
@@ -2450,10 +2545,15 @@ impl InlineFunctions {
             }
         }
         type Scanned = Result<CachedReferenceUnit, ()>;
+        let stale_chars: usize = stale
+            .iter()
+            .flat_map(|&(i, _)| units[i].nodes.iter())
+            .map(|&n| n.get_length(&compiler.ast).max(0) as usize)
+            .sum();
         let threads = crate::parallel_parse::parallel_thread_count_for_chars(
             stale.len(),
             4,
-            crate::parallel_parse::root_source_chars(&compiler.ast, root),
+            stale_chars,
             500_000,
             8,
         );
@@ -2605,9 +2705,9 @@ impl InlineFunctions {
             FallbackUnit(usize),
         }
         let root_chars = crate::parallel_parse::root_source_chars(&compiler.ast, root);
-        let filter_threads = if total_items >= 25_000 && root_chars >= PARALLEL_USER_CHARS_THRESHOLD
+        let filter_threads = if total_items >= 50_000 && root_chars >= PARALLEL_USER_CHARS_THRESHOLD
         {
-            crate::parallel_parse::parallel_thread_count(total_items, 12_500, 8)
+            crate::parallel_parse::parallel_thread_count(total_items, 25_000, 8)
         } else {
             1
         };
@@ -2976,9 +3076,9 @@ impl InlineFunctions {
         let threads = if root_chars >= PARALLEL_USER_CHARS_THRESHOLD {
             crate::parallel_parse::parallel_thread_count_for_chars(
                 items.len(),
-                64,
+                256,
                 root_chars,
-                100_000,
+                500_000,
                 8,
             )
         } else {
@@ -3128,7 +3228,14 @@ impl CompilerPass for InlineFunctions {
         let threads = if use_unit_cache {
             1
         } else {
-            crate::parallel_parse::parallel_thread_count(parallel_units.len(), 2, 12)
+            let root_chars = crate::parallel_parse::root_source_chars(&compiler.ast, root);
+            crate::parallel_parse::parallel_thread_count_for_chars(
+                parallel_units.len(),
+                4,
+                root_chars,
+                500_000,
+                8,
+            )
         };
         if use_unit_cache {
             self.find_candidate_functions_with_unit_cache(compiler, root, &cached_units);

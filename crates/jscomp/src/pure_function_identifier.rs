@@ -710,11 +710,18 @@ impl PureFunctionIdentifier {
         }
         // ArrayListMultimap.create() is backed by a HashMap (Guava's expected 12 keys: initial
         // capacity 16); its keySet() and asMap() iterate in Java's HashMap order.
-        let references_by_name = java_hash_map::iteration_order(
-            references_by_name,
-            |(key, _)| key.hash_code(),
-            Self::ARRAY_LIST_MULTIMAP_INITIAL_CAPACITY,
-        );
+        // Rust-only (performance divergence): summary creation order is only observable via
+        // `validate_artificial_purity` diagnostics; skip Java HashMap reordering and O(len)
+        // `prefixed_hash_code` hashing when artificial-purity validation is off.
+        let references_by_name = if self.validate_artificial_purity {
+            java_hash_map::iteration_order(
+                references_by_name,
+                |(key, _)| key.hash_code(),
+                Self::ARRAY_LIST_MULTIMAP_INITIAL_CAPACITY,
+            )
+        } else {
+            references_by_name
+        };
         // Empty function names cause a crash during analysis that is better to detect here.
         // Additionally, functions require a name to be invoked in a statically analyzable way;
         // there's no value in tracking the set of anonymous functions.
@@ -780,13 +787,13 @@ impl PureFunctionIdentifier {
             // globals/properties in addition to user code, so scale worker count with user program
             // size (single-threaded on small < 200K compiles to avoid per-thread mimalloc arena
             // RSS spikes, up to 8 threads on medium/large compiles).
-            PfiParallelMode::On => {
-                if root_chars < 200_000 {
-                    1
-                } else {
-                    parallel_thread_count(references_by_name.len(), 1_000, 8)
-                }
-            }
+            PfiParallelMode::On => parallel_thread_count_for_chars(
+                references_by_name.len(),
+                2_000,
+                root_chars,
+                500_000,
+                8,
+            ),
         };
         if pop_threads >= 2 {
             enum PopDefOutcome {
@@ -1379,7 +1386,7 @@ impl PureFunctionIdentifier {
             PfiParallelMode::Verify if total >= 2 => parallel_thread_count(total, 1, 8).max(2),
             PfiParallelMode::Verify => 1,
             PfiParallelMode::On => {
-                parallel_thread_count_for_chars(total, 3_000, root_chars, 200_000, 8)
+                parallel_thread_count_for_chars(total, 5_000, root_chars, 500_000, 8)
             }
         };
 
@@ -1455,7 +1462,9 @@ impl PureFunctionIdentifier {
             return;
         }
 
-        let mut chunk_updates: Vec<Vec<(NodeId, Option<SideEffectFlags>)>> =
+        let coalesce_changes = !compiler.get_change_tracker_ref().change_times_are_shown();
+        type CallMarkUpdate = (NodeId, Option<SideEffectFlags>, Option<NodeId>);
+        let mut chunk_updates: Vec<Vec<CallMarkUpdate>> =
             (0..ranges.len()).map(|_| Vec::new()).collect();
         {
             let ast: &Ast = &compiler.ast;
@@ -1465,17 +1474,25 @@ impl PureFunctionIdentifier {
                 .should_use_types_for_local_optimization();
             let calls = &self.all_function_calls;
             let batches = run_scoped_indexed("pfi-mark", threads, &ranges, |_, &(s, e)| {
-                let mut out: Vec<(NodeId, Option<SideEffectFlags>)> = Vec::new();
+                let mut out: Vec<CallMarkUpdate> = Vec::new();
                 for &call_node in &calls[s..e] {
                     match self.compute_call_side_effect_flags_readonly(
                         ast, convention, use_types, call_node,
                     ) {
                         Ok(flags) => {
                             if call_node.get_side_effect_flags(ast) != flags.value_of() {
-                                out.push((call_node, Some(flags)));
+                                let scope_root = if coalesce_changes {
+                                    crate::change_tracker::ChangeTracker::get_enclosing_change_scope_root(
+                                        ast,
+                                        call_node.get_parent(ast),
+                                    )
+                                } else {
+                                    None
+                                };
+                                out.push((call_node, Some(flags), scope_root));
                             }
                         }
-                        Err(()) => out.push((call_node, None)),
+                        Err(()) => out.push((call_node, None, None)),
                     }
                 }
                 Some(out)
@@ -1486,22 +1503,50 @@ impl PureFunctionIdentifier {
                 }
             }
         }
-
+        let mut pending_scope: Option<NodeId> = None;
+        let mut pending_count = 0u32;
         for chunk in chunk_updates {
-            for (call_node, maybe_flags) in chunk {
-                let flags = match maybe_flags {
-                    Some(f) => f,
+            for (call_node, maybe_flags, scope_root) in chunk {
+                let (flags, scope_root) = match maybe_flags {
+                    Some(f) => (f, scope_root),
                     None => {
                         let f = self.compute_call_side_effect_flags(compiler, call_node);
                         if call_node.get_side_effect_flags(compiler) == f.value_of() {
                             continue;
                         }
-                        f
+                        let sr = if coalesce_changes {
+                            crate::change_tracker::ChangeTracker::get_enclosing_change_scope_root(
+                                compiler,
+                                call_node.get_parent(compiler),
+                            )
+                        } else {
+                            None
+                        };
+                        (f, sr)
                     }
                 };
                 call_node.set_side_effect_flags_from_flags(compiler, &flags);
-                compiler.report_change_to_enclosing_scope(call_node);
+                if let Some(sr) = scope_root {
+                    if pending_scope == Some(sr) {
+                        pending_count += 1;
+                    } else {
+                        if let Some(prev) = pending_scope {
+                            compiler.report_changes_to_change_scope(prev, pending_count);
+                        }
+                        pending_scope = Some(sr);
+                        pending_count = 1;
+                    }
+                } else {
+                    if let Some(prev) = pending_scope.take() {
+                        compiler.report_changes_to_change_scope(prev, pending_count);
+                        pending_count = 0;
+                    }
+                    compiler.report_change_to_enclosing_scope(call_node);
+                }
             }
+        }
+        if let Some(prev) = pending_scope {
+            compiler.report_changes_to_change_scope(prev, pending_count);
         }
     }
 
@@ -5675,7 +5720,7 @@ impl PureFunctionIdentifier {
         let max_threads = if verify {
             parallel_thread_count(16, 1, 8).max(2)
         } else {
-            parallel_thread_count_for_chars(16, 2, root_chars, 250_000, 8)
+            parallel_thread_count_for_chars(16, 2, root_chars, 500_000, 8)
         };
         let allow_split = verify || max_threads >= 2;
         let split_params = if verify {

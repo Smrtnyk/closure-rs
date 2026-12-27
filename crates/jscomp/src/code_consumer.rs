@@ -200,14 +200,14 @@ pub trait CodeConsumer {
         if (is_word_char(c) || c == b'\\' as u16) && is_word_char(last) {
             // need space to separate. This is not pretty printing.
             // For example: "return foo;"
-            self.append_ascii(" ");
+            self.append_char(b' ');
         } else if c == b'/' as u16 && (last == b'/' as u16 || last == b'<' as u16) {
             // Do not allow a forward slash to appear after a DIV or LT.
             // For example,
             // REGEXP DIV REGEXP
             // is valid and should print like
             // / // / /
-            self.append_ascii(" ");
+            self.append_char(b' ');
         } else if (c == b'"' as u16 || c == b'\'' as u16) && is_word_char(last) {
             self.maybe_insert_space();
         }
@@ -251,6 +251,11 @@ pub trait CodeConsumer {
     /// characters should either be ignored or cause an {@link Exception}.
     // port: CodeConsumer#append
     fn append(&mut self, str: &JsString);
+    /// Rust-only (performance divergence): zero-allocation single ASCII byte append.
+    #[inline]
+    fn append_char(&mut self, c: u8) {
+        self.append(ascii_token(c));
+    }
     /// Rust-only (performance divergence): zero-allocation UTF-16 slice equivalent of `append`,
     /// avoiding temporary `JsString` allocations for escaped string literals.
     #[inline]
@@ -267,9 +272,9 @@ pub trait CodeConsumer {
         let c = units[0];
         let last = self.get_last_char();
         if (is_word_char(c) || c == b'\\' as u16) && is_word_char(last) {
-            self.append_ascii(" ");
+            self.append_char(b' ');
         } else if c == b'/' as u16 && (last == b'/' as u16 || last == b'<' as u16) {
-            self.append_ascii(" ");
+            self.append_char(b' ');
         } else if (c == b'"' as u16 || c == b'\'' as u16) && is_word_char(last) {
             self.maybe_insert_space();
         }
@@ -297,7 +302,7 @@ pub trait CodeConsumer {
     fn append_ascii(&mut self, s: &str) {
         match s.as_bytes() {
             [] => {}
-            [c] if c.is_ascii() => self.append(ascii_token(*c)),
+            [c] if c.is_ascii() => self.append_char(*c),
             _ => {
                 if let Some(tok) = common_ascii_token(s) {
                     self.append(tok);
@@ -319,9 +324,9 @@ pub trait CodeConsumer {
         let c = u16::from(bytes[0]);
         let last = self.get_last_char();
         if (is_word_char(c) || c == b'\\' as u16) && is_word_char(last) {
-            self.append_ascii(" ");
+            self.append_char(b' ');
         } else if c == b'/' as u16 && (last == b'/' as u16 || last == b'<' as u16) {
-            self.append_ascii(" ");
+            self.append_char(b' ');
         } else if (c == b'"' as u16 || c == b'\'' as u16) && is_word_char(last) {
             self.maybe_insert_space();
         }
@@ -342,6 +347,47 @@ pub trait CodeConsumer {
         if start < bytes.len() {
             self.append_ascii(&newcode[start..]);
         }
+    }
+    /// Rust-only (performance divergence): `add_ascii` for a string guaranteed by the caller to
+    /// contain no `'\n'`, letting LLVM constant-fold boundary checks on compile-time literals and
+    /// dispatch 1-byte punctuation straight to `append_char`.
+    #[inline(always)]
+    fn add_ascii_no_newline(&mut self, newcode: &str) {
+        self.maybe_end_statement();
+        let bytes = newcode.as_bytes();
+        if bytes.is_empty() {
+            return;
+        }
+        debug_assert!(newcode.is_ascii() && !bytes.contains(&b'\n'));
+        let b0 = bytes[0];
+        let last = self.get_last_char();
+        if (WORD_CHAR_ASCII[b0 as usize] || b0 == b'\\') && is_word_char(last) {
+            self.append_char(b' ');
+        } else if b0 == b'/' && (last == b'/' as u16 || last == b'<' as u16) {
+            self.append_char(b' ');
+        } else if (b0 == b'"' || b0 == b'\'') && is_word_char(last) {
+            self.maybe_insert_space();
+        }
+        if bytes.len() == 1 {
+            self.append_char(b0);
+        } else {
+            self.append_ascii(newcode);
+        }
+    }
+    /// Rust-only (performance divergence): emits an already-safe quoted `JsString` (guaranteed to
+    /// contain no `'\n'` or escapes) directly into the consumer without copying through a scratch
+    /// buffer.
+    #[inline]
+    fn add_quoted_no_newline(&mut self, quote: u8, s: &JsString) {
+        self.maybe_end_statement();
+        if is_word_char(self.get_last_char()) {
+            self.maybe_insert_space();
+        }
+        self.append_char(quote);
+        if !s.is_empty() {
+            self.append(s);
+        }
+        self.append_char(quote);
     }
     /// Rust-only (performance divergence): ASCII equivalent of `add_constant`. Consumers that do
     /// not override `add_constant` (such as `CodePrinter`) can override this to route straight to
@@ -371,9 +417,9 @@ pub trait CodeConsumer {
         let c = newcode.char_at(0);
         let last = self.get_last_char();
         if (is_word_char(c) || c == b'\\' as u16) && is_word_char(last) {
-            self.append_ascii(" ");
+            self.append_char(b' ');
         } else if c == b'/' as u16 && (last == b'/' as u16 || last == b'<' as u16) {
-            self.append_ascii(" ");
+            self.append_char(b' ');
         } else if (c == b'"' as u16 || c == b'\'' as u16) && is_word_char(last) {
             self.maybe_insert_space();
         }
@@ -390,9 +436,9 @@ pub trait CodeConsumer {
         let c = units[0];
         let last = self.get_last_char();
         if (is_word_char(c) || c == b'\\' as u16) && is_word_char(last) {
-            self.append_ascii(" ");
+            self.append_char(b' ');
         } else if c == b'/' as u16 && (last == b'/' as u16 || last == b'<' as u16) {
-            self.append_ascii(" ");
+            self.append_char(b' ');
         } else if (c == b'"' as u16 || c == b'\'' as u16) && is_word_char(last) {
             self.maybe_insert_space();
         }
@@ -413,12 +459,12 @@ pub trait CodeConsumer {
     // port: CodeConsumer#appendBlockStart
     #[inline]
     fn append_block_start(&mut self) {
-        self.append_ascii("{");
+        self.append_char(b'{');
     }
     // port: CodeConsumer#appendBlockEnd
     #[inline]
     fn append_block_end(&mut self) {
-        self.append_ascii("}");
+        self.append_char(b'}');
     }
     // port: CodeConsumer#startNewLine
     #[inline]
@@ -441,7 +487,7 @@ pub trait CodeConsumer {
     #[inline]
     fn begin_block(&mut self) {
         if self.state().statement_needs_ended {
-            self.append_ascii(";");
+            self.append_char(b';');
             self.maybe_line_break();
         }
         self.append_block_start();
@@ -465,7 +511,7 @@ pub trait CodeConsumer {
     // port: CodeConsumer#listSeparator
     #[inline]
     fn list_separator(&mut self) {
-        self.add_ascii(",");
+        self.add_ascii_no_newline(",");
         self.maybe_line_break();
     }
     // port: CodeConsumer#optionalListSeparator
@@ -487,7 +533,7 @@ pub trait CodeConsumer {
         has_trailing_comment_on_same_line: bool,
     ) {
         if need_semi_colon {
-            self.append_ascii(";");
+            self.append_char(b';');
             if !has_trailing_comment_on_same_line {
                 self.maybe_line_break();
             }
@@ -503,7 +549,7 @@ pub trait CodeConsumer {
     fn maybe_end_statement(&mut self) {
         // Add a ';' if we need to.
         if self.state().statement_needs_ended {
-            self.append_ascii(";");
+            self.append_char(b';');
             self.maybe_line_break();
             self.end_line();
             self.state_mut().statement_needs_ended = false;
@@ -528,7 +574,7 @@ pub trait CodeConsumer {
     // port: CodeConsumer#beginCaseBody
     #[inline]
     fn begin_case_body(&mut self) {
-        self.append_ascii(":");
+        self.append_char(b':');
     }
     // port: CodeConsumer#endCaseBody
     #[inline]
@@ -538,7 +584,7 @@ pub trait CodeConsumer {
     fn begin_template_lit(&mut self) {
         check_state!(self.state().template_lit_depth == self.state().template_lit_sub_depth);
         self.maybe_end_statement();
-        self.append_ascii("`");
+        self.append_char(b'`');
         self.state_mut().template_lit_depth += 1;
     }
     // port: CodeConsumer#beginTemplateLitSub
@@ -557,7 +603,7 @@ pub trait CodeConsumer {
         // append it without sanitizing in the generic way {@link #add()} would.
         check_state!(self.state().template_lit_sub_depth > 0);
         check_state!(self.state().template_lit_depth == self.state().template_lit_sub_depth);
-        self.append_ascii("}");
+        self.append_char(b'}');
         self.state_mut().template_lit_sub_depth -= 1;
     }
     // port: CodeConsumer#endTemplateLit
@@ -565,7 +611,7 @@ pub trait CodeConsumer {
     fn end_template_lit(&mut self) {
         check_state!(self.state().template_lit_depth > 0);
         check_state!(self.is_in_template_literal());
-        self.append_ascii("`");
+        self.append_char(b'`');
         self.state_mut().template_lit_depth -= 1;
     }
     // port: CodeConsumer#isInTemplateLiteral
@@ -578,7 +624,12 @@ pub trait CodeConsumer {
     #[inline]
     fn append_op(&mut self, op: &str, _bin_op: bool) {
         if op.is_ascii() {
-            self.append_ascii(op);
+            let bytes = op.as_bytes();
+            if bytes.len() == 1 {
+                self.append_char(bytes[0]);
+            } else {
+                self.append_ascii(op);
+            }
         } else {
             self.append(&op.into());
         }
@@ -600,15 +651,15 @@ pub trait CodeConsumer {
         if (first == b'+' as u16 || first == b'-' as u16) && prev == first {
             // This is not pretty printing. This is to prevent misparsing of
             // things like "x + ++y" or "x++ + ++y"
-            self.append_ascii(" ");
+            self.append_char(b' ');
         } else if first_is_letter && is_word_char(prev) {
             // Make sure there is a space after e.g. instanceof , typeof
-            self.append_ascii(" ");
+            self.append_char(b' ');
         } else if (prev == b'-' as u16 && first == b'>' as u16)
             || (prev == b'<' as u16 && first == b'!' as u16)
         {
             // Make sure that we don't emit "<!--" or "-->"
-            self.append_ascii(" ");
+            self.append_char(b' ');
         }
         // Allow formatting around the operator.
         self.append_op(op, bin_op);
@@ -678,8 +729,15 @@ pub fn add_number<C: CodeConsumer + ?Sized>(cc: &mut C, x: f64) {
         "%s",
         java_lang::double_to_string(x)
     );
-    // Rust-only (performance divergence): stack-format integer literals into a fixed ASCII buffer
+    // Rust-only (performance divergence): O(1) static path for single-digit integers `0..=9`
+    // (dominant in compiled JS), else stack-format integer literals into a fixed ASCII buffer
     // to avoid double heap allocation (`String` + `JsString`) on every emitted integer.
+    let ix = x as i64;
+    if ix as f64 == x && (0..=9).contains(&ix) {
+        const DIGITS: [&str; 10] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"];
+        cc.add_constant_ascii(DIGITS[ix as usize]);
+        return;
+    }
     let mut buf = [0u8; 32];
     if let Some(s) = format_integer_into(x, &mut buf) {
         cc.add_constant_ascii(s);
@@ -805,14 +863,26 @@ pub fn format_number(x: f64) -> String {
         dec_value_string
     }
 }
+/// Rust-only (performance divergence): 128-byte lookup table replacing branch cascades in
+/// `is_word_char` on every emitted token boundary.
+const WORD_CHAR_ASCII: [bool; 128] = {
+    let mut table = [false; 128];
+    let mut c = 0usize;
+    while c < 128 {
+        table[c] = matches!(
+            c as u8,
+            b'_' | b'$' | b'0'..=b'9' | b'A'..=b'Z' | b'a'..=b'z'
+        );
+        c += 1;
+    }
+    table
+};
+
 // port: CodeConsumer#isWordChar
-#[inline]
+#[inline(always)]
 pub fn is_word_char(ch: u16) -> bool {
     if ch < 0x80 {
-        matches!(
-            ch as u8,
-            b'_' | b'$' | b'0'..=b'9' | b'A'..=b'Z' | b'a'..=b'z'
-        )
+        WORD_CHAR_ASCII[ch as usize]
     } else {
         java_lang::is_letter(ch) || java_lang::is_digit(ch)
     }

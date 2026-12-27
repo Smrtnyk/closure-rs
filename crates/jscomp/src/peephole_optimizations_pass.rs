@@ -182,11 +182,16 @@ impl CompilerPass for PeepholeOptimizationsPass {
                     parallel_thread_count(1024, 2, 8).max(1)
                 } else {
                     match changed_scope_nodes.as_deref() {
-                        None => parallel_thread_count_for_long_pass(1024, 2, root_chars),
-                        Some(nodes) if nodes.len() >= WORKLIST_MIN_CHANGED_SCOPES => {
+                        None if root_chars >= 1_000_000 => {
+                            parallel_thread_count_for_long_pass(1024, 2, root_chars)
+                        }
+                        Some(nodes)
+                            if root_chars >= 1_000_000
+                                && nodes.len() >= WORKLIST_MIN_CHANGED_SCOPES =>
+                        {
                             parallel_thread_count_for_long_pass(nodes.len(), 8, root_chars)
                         }
-                        Some(_) => 0,
+                        _ => 0,
                     }
                 }
             } else {
@@ -362,6 +367,21 @@ impl CompilerPass for PeepholeOptimizationsPass {
             changed_scope_nodes = compiler
                 .get_change_tracker()
                 .get_changed_scope_nodes_for_pass(&self.pass_name);
+        }
+
+        // Rust-only (performance divergence): `latePeepholeOptimizations` runs after `renameVars`
+        // (which already coarse-drained `SyntacticScopeCache`) and before `varCheckValidity`.
+        // When `visit_worklist` skips `FixpointRun::start`, all mutations from `latePeephole`
+        // accumulate in `ast.changed_nodes` and would force `varCheckValidity`'s global-scope
+        // lookup to walk them fine-grained. Coarse-draining here avoids that walk while
+        // preserving sealed bundled-extern script caches.
+        if used_worklist
+            && self
+                .fixpoint_rules
+                .as_deref()
+                .is_some_and(|rules| rules.is_late_pass)
+        {
+            SyntacticScopeCache::drain_changes_coarsely(compiler);
         }
 
         self.end_traversal();
@@ -1100,24 +1120,37 @@ impl CandidateRules {
         token: Token,
         normalized: bool,
         change_times_shown: bool,
+        remaining: u16,
     ) -> u16 {
+        let tok_avail = self
+            .tokens
+            .get(token as usize)
+            .copied()
+            .unwrap_or(self.unrestricted)
+            & remaining;
+        if tok_avail == 0 {
+            return 0;
+        }
         match token {
             Token::NAME => {
-                let mut mask = self.name_always;
+                let mut mask = self.name_always & remaining;
+                let name_undef = self.name_undefined & remaining;
                 if normalized
-                    && self.name_undefined != 0
+                    && name_undef != 0
                     && let Some(s) = n.string_payload(ast)
                     && s.as_units().len() == 9
                     && *s == "undefined"
                 {
-                    mask |= self.name_undefined;
+                    mask |= name_undef;
                 }
                 mask
             }
             Token::GETPROP => {
-                let mut mask = self.getprop_always;
-                let check_window = normalized && self.getprop_window != 0;
-                if (check_window || self.getprop_literal != 0)
+                let mut mask = self.getprop_always & remaining;
+                let gp_win = self.getprop_window & remaining;
+                let gp_lit = self.getprop_literal & remaining;
+                let check_window = normalized && gp_win != 0;
+                if (check_window || gp_lit != 0)
                     && let Some(left) = n.get_first_child(ast)
                 {
                     match left.get_token(ast) {
@@ -1126,11 +1159,11 @@ impl CandidateRules {
                                 && s.as_units().len() == 6
                                 && *s == "window"
                             {
-                                mask |= self.getprop_window;
+                                mask |= gp_win;
                             }
                         }
                         Token::OBJECTLIT | Token::ARRAYLIT | Token::STRINGLIT => {
-                            mask |= self.getprop_literal;
+                            mask |= gp_lit;
                         }
                         _ => {}
                     }
@@ -1138,17 +1171,18 @@ impl CandidateRules {
                 mask
             }
             Token::GETELEM => {
-                let mut mask = self.getelem_always;
-                if self.getelem_fold != 0 {
+                let mut mask = self.getelem_always & remaining;
+                let ge_fold = self.getelem_fold & remaining;
+                if ge_fold != 0 {
                     match n.get_first_child(ast) {
-                        None => mask |= self.getelem_fold,
+                        None => mask |= ge_fold,
                         Some(left)
                             if matches!(
                                 left.get_token(ast),
                                 Token::ARRAYLIT | Token::STRINGLIT | Token::OBJECTLIT
                             ) =>
                         {
-                            mask |= self.getelem_fold;
+                            mask |= ge_fold;
                         }
                         _ => {}
                     }
@@ -1156,18 +1190,21 @@ impl CandidateRules {
                 mask
             }
             Token::CALL => {
-                let mut mask = self.call_always;
-                let known_mask = self.call_known_methods_early | self.call_known_methods_late;
-                if (self.call_define_properties | known_mask | self.call_sub_alt) != 0
+                let mut mask = self.call_always & remaining;
+                let call_def = self.call_define_properties & remaining;
+                let known_mask =
+                    (self.call_known_methods_early | self.call_known_methods_late) & remaining;
+                let call_sub = self.call_sub_alt & remaining;
+                if (call_def | known_mask | call_sub) != 0
                     && let Some(target) = n.get_first_child(ast)
                 {
-                    if self.call_define_properties != 0
+                    if call_def != 0
                         && target.is_get_prop(ast)
                         && target
                             .string_payload(ast)
                             .is_none_or(|p| p.as_units().len() == 16 && *p == "defineProperties")
                     {
-                        mask |= self.call_define_properties;
+                        mask |= call_def;
                     }
                     if known_mask != 0
                         && is_known_methods_call_candidate(
@@ -1180,15 +1217,23 @@ impl CandidateRules {
                     {
                         mask |= known_mask;
                     }
-                    if self.call_sub_alt != 0 && is_sub_alt_call_candidate(ast, target, normalized)
-                    {
-                        mask |= self.call_sub_alt;
+                    if call_sub != 0 && is_sub_alt_call_candidate(ast, target, normalized) {
+                        mask |= call_sub;
                     }
                 }
                 mask
             }
             Token::BLOCK => {
-                let mut mask = self.block_always;
+                let mut mask = self.block_always & remaining;
+                let b_fusion = self.block_statement_fusion & remaining;
+                let b_min_exit = self.block_min_exit & remaining;
+                let b_rdc = self.block_remove_dead & remaining;
+                let b_min_cond = self.block_min_cond & remaining;
+                let b_collect = self.block_collect_prop & remaining;
+                let b_exploit = self.block_exploit_assigns & remaining;
+                if (b_fusion | b_min_exit | b_rdc | b_min_cond | b_collect | b_exploit) == 0 {
+                    return mask;
+                }
                 let parent = n.get_parent(ast);
                 let parent_tok = parent.map(|p| p.get_token(ast));
                 let parent_is_fn = parent_tok == Some(Token::FUNCTION);
@@ -1202,10 +1247,14 @@ impl CandidateRules {
                 let last = n.get_last_child(ast);
                 let multi_child = first.is_some() && first != last;
                 if multi_child {
-                    let mut need_fusion = self.block_statement_fusion != 0 && !parent_is_fn;
-                    let mut need_min_exit = if self.block_min_exit != 0 {
+                    // Check the last statement first so blocks ending in non-fusable statements
+                    // (`VAR`, `RETURN;`, `BREAK`, `WHILE`, etc.) skip fusion checks in O(1).
+                    let mut need_fusion = b_fusion != 0
+                        && !parent_is_fn
+                        && last.is_some_and(|l| is_fusable_last_stmt(ast, l));
+                    let mut need_min_exit = if b_min_exit != 0 {
                         if !normalized || parent_tok.is_none() {
-                            mask |= self.block_min_exit;
+                            mask |= b_min_exit;
                             false
                         } else {
                             parent_is_fn
@@ -1213,18 +1262,14 @@ impl CandidateRules {
                     } else {
                         false
                     };
-                    let mut need_rdc = if self.block_remove_dead != 0 {
+                    let mut need_rdc = if b_rdc != 0 {
                         // Rust-only (performance divergence): when `PeepholeRemoveDeadCode` is the
                         // only block pass (e.g. `earlyPeepholeOptimizations`), dispatch directly to
                         // `try_optimize_block` instead of scanning every child statement twice.
-                        let rdc_only = (self.block_statement_fusion
-                            | self.block_min_exit
-                            | self.block_min_cond
-                            | self.block_collect_prop
-                            | self.block_exploit_assigns)
-                            == 0;
+                        let rdc_only =
+                            (b_fusion | b_min_exit | b_min_cond | b_collect | b_exploit) == 0;
                         if may_merge_or_drop || rdc_only {
-                            mask |= self.block_remove_dead;
+                            mask |= b_rdc;
                             false
                         } else {
                             true
@@ -1232,9 +1277,9 @@ impl CandidateRules {
                     } else {
                         false
                     };
-                    let mut need_min_cond = self.block_min_cond != 0;
-                    let mut need_collect = self.block_collect_prop != 0;
-                    let mut need_exploit = self.block_exploit_assigns != 0;
+                    let mut need_min_cond = b_min_cond != 0;
+                    let mut need_collect = b_collect != 0;
+                    let mut need_exploit = b_exploit != 0;
 
                     if need_fusion
                         || need_min_exit
@@ -1261,7 +1306,7 @@ impl CandidateRules {
                                     stmt_may_have_unlabeled_exit(ast, c, Token::RETURN, &mut budget)
                                 };
                                 if hit {
-                                    mask |= self.block_min_exit;
+                                    mask |= b_min_exit;
                                     need_min_exit = false;
                                 }
                             }
@@ -1290,7 +1335,7 @@ impl CandidateRules {
                                         ) && block_has_conditional_after_assign(ast, c, nx)
                                     }));
                                 if hit {
-                                    mask |= self.block_remove_dead;
+                                    mask |= b_rdc;
                                     need_rdc = false;
                                 }
                             }
@@ -1298,7 +1343,7 @@ impl CandidateRules {
                                 && c_tok == Token::IF
                                 && block_has_replace_if(ast, c, next)
                             {
-                                mask |= self.block_min_cond;
+                                mask |= b_min_cond;
                                 need_min_cond = false;
                             }
                             if need_collect
@@ -1312,7 +1357,7 @@ impl CandidateRules {
                                     && is_prop_assign_to_name_fast(ast, nx))
                                     || block_has_collect_prop_assign(ast, c, nx))
                             {
-                                mask |= self.block_collect_prop;
+                                mask |= b_collect;
                                 need_collect = false;
                             }
                             if need_exploit
@@ -1320,7 +1365,7 @@ impl CandidateRules {
                                 && let Some(nx) = next
                                 && block_has_exploit_assign(ast, c, nx)
                             {
-                                mask |= self.block_exploit_assigns;
+                                mask |= b_exploit;
                                 need_exploit = false;
                             }
                             if !(need_fusion
@@ -1334,46 +1379,42 @@ impl CandidateRules {
                             }
                             cur = next;
                         }
-                        if need_fusion
-                            && all_prev_expr_result
-                            && let Some(l) = last
-                            && is_fusable_last_stmt(ast, l)
-                        {
-                            mask |= self.block_statement_fusion;
+                        if need_fusion && all_prev_expr_result {
+                            mask |= b_fusion;
                         }
                     }
                 } else {
                     // Single-child or empty BLOCK: StatementFusion, CollectPropertyAssignments,
                     // and ExploitAssigns all require >= 2 children.
-                    if self.block_min_exit != 0 {
+                    if b_min_exit != 0 {
                         if !normalized || parent_tok.is_none() {
-                            mask |= self.block_min_exit;
+                            mask |= b_min_exit;
                         } else if parent_is_fn && let Some(f) = first {
                             let mut budget = 256u32;
                             if stmt_may_have_unlabeled_exit(ast, f, Token::RETURN, &mut budget) {
-                                mask |= self.block_min_exit;
+                                mask |= b_min_exit;
                             }
                         }
                     }
-                    if self.block_min_cond != 0
+                    if b_min_cond != 0
                         && let Some(f) = first
                         && f.is_if(ast)
                         && f.has_x_children(ast, 3)
                         && f.get_second_child(ast)
                             .is_none_or(|tb| statement_must_exit_parent(ast, tb))
                     {
-                        mask |= self.block_min_cond;
+                        mask |= b_min_cond;
                     }
-                    if self.block_remove_dead != 0 {
+                    if b_rdc != 0 {
                         if may_merge_or_drop {
-                            mask |= self.block_remove_dead;
+                            mask |= b_rdc;
                         } else if let Some(f) = first {
                             let ft = f.get_token(ast);
                             if !stmt_definitely_has_side_effects(ast, f, 4, false)
                                 && !(ft == Token::SCRIPT
                                     || (ft == Token::BLOCK && f.is_synthetic_block(ast)))
                             {
-                                mask |= self.block_remove_dead;
+                                mask |= b_rdc;
                             }
                         }
                     }
@@ -1381,92 +1422,101 @@ impl CandidateRules {
                 mask
             }
             Token::ASSIGN => {
-                let mut mask = self.assign_always;
-                if (self.assign_fold_late | self.assign_remove_dead) != 0
+                let mut mask = self.assign_always & remaining;
+                let a_fold = self.assign_fold_late & remaining;
+                let a_rdc = self.assign_remove_dead & remaining;
+                if (a_fold | a_rdc) != 0
                     && let Some(left) = n.get_first_child(ast)
                     && let Some(right) = left.get_next(ast)
                 {
-                    if self.assign_fold_late != 0 && is_foldable_assign_candidate(ast, left, right)
-                    {
-                        mask |= self.assign_fold_late;
+                    if a_fold != 0 && is_foldable_assign_candidate(ast, left, right) {
+                        mask |= a_fold;
                     }
-                    if self.assign_remove_dead != 0 && is_dead_assign_candidate(ast, left, right) {
-                        mask |= self.assign_remove_dead;
+                    if a_rdc != 0 && is_dead_assign_candidate(ast, left, right) {
+                        mask |= a_rdc;
                     }
                 }
                 mask
             }
             Token::EXPR_RESULT => {
-                let mut mask = self.expr_result_always;
+                let mut mask = self.expr_result_always & remaining;
+                let er_comma = self.expr_result_comma & remaining;
+                let er_rdc = self.expr_result_remove_dead & remaining;
+                let er_mc = self.expr_result_min_cond & remaining;
+                if (er_comma | er_rdc | er_mc) == 0 {
+                    return mask;
+                }
                 if let Some(first) = n.get_first_child(ast) {
                     let ft = first.get_token(ast);
                     if ft == Token::COMMA {
-                        mask |= self.expr_result_comma;
+                        mask |= er_comma;
                     }
-                    if self.expr_result_remove_dead != 0
-                        && !is_fixed_point_unused_expr(ast, first, 8, false)
-                    {
-                        mask |= self.expr_result_remove_dead;
+                    if er_rdc != 0 && !is_fixed_point_unused_expr(ast, first, 8, false) {
+                        mask |= er_rdc;
                     }
-                    if self.expr_result_min_cond != 0
+                    if er_mc != 0
                         && (change_times_shown || !is_safe_expr_result_for_min_cond(ast, first, 8))
                     {
-                        mask |= self.expr_result_min_cond;
+                        mask |= er_mc;
                     }
                 } else {
-                    mask |= self.expr_result_remove_dead | self.expr_result_min_cond;
+                    mask |= er_rdc | er_mc;
                 }
                 mask
             }
             Token::VAR => {
-                let mut mask = self.var_always;
-                if self.var_destructuring != 0
+                let mut mask = self.var_always & remaining;
+                let v_dest = self.var_destructuring & remaining;
+                if v_dest != 0
                     && let Some(c) = n.get_first_child(ast)
                     && c.is_destructuring_lhs(ast)
                 {
-                    mask |= self.var_destructuring;
+                    mask |= v_dest;
                 }
                 mask
             }
             Token::RETURN => {
-                let mut mask = self.return_always;
+                let mut mask = self.return_always & remaining;
+                let r_sub = self.return_sub_alt & remaining;
+                let r_mc = self.return_min_cond & remaining;
                 let first = n.get_first_child(ast);
-                if self.return_sub_alt != 0
+                if r_sub != 0
                     && let Some(f) = first
                 {
                     let ft = f.get_token(ast);
                     if ft == Token::VOID {
-                        mask |= self.return_sub_alt;
+                        mask |= r_sub;
                     } else if ft == Token::NAME
                         && let Some(s) = f.string_payload(ast)
                         && s.as_units().len() == 9
                         && *s == "undefined"
                     {
-                        mask |= self.return_sub_alt;
+                        mask |= r_sub;
                     }
                 }
-                if self.return_min_cond != 0
+                if r_mc != 0
                     && (normalized || first.is_none())
                     && !is_safe_exit_for_min_cond(ast, n, Token::RETURN)
                 {
-                    mask |= self.return_min_cond;
+                    mask |= r_mc;
                 }
                 mask
             }
             Token::THROW => {
-                let mut mask = self.throw_always;
-                if self.throw_min_cond != 0
-                    && normalized
-                    && !is_safe_exit_for_min_cond(ast, n, Token::THROW)
-                {
-                    mask |= self.throw_min_cond;
+                let mut mask = self.throw_always & remaining;
+                let t_mc = self.throw_min_cond & remaining;
+                if t_mc != 0 && normalized && !is_safe_exit_for_min_cond(ast, n, Token::THROW) {
+                    mask |= t_mc;
                 }
                 mask
             }
             Token::NOT => {
-                let mut mask = self.not_always;
-                let fold_mask = self.not_fold_early | self.not_fold_late;
-                if (fold_mask | self.not_min_cond) != 0 {
+                let mut mask = self.not_always & remaining;
+                let n_fold_early = self.not_fold_early & remaining;
+                let n_fold_late = self.not_fold_late & remaining;
+                let fold_mask = n_fold_early | n_fold_late;
+                let n_mc = self.not_min_cond & remaining;
+                if (fold_mask | n_mc) != 0 {
                     if let Some(first) = n.get_first_child(ast) {
                         if is_clean_non_complementable_condition_leaf(ast, first) {
                             // Opaque expr or `<`/`>`/`+`/etc.: unknown boolean value and not
@@ -1475,26 +1525,28 @@ impl CandidateRules {
                         {
                             // `!0` and `!1`: untouched in late `PeepholeFoldConstants` and in
                             // `PeepholeMinimizeConditions`.
-                            mask |= self.not_fold_early;
+                            mask |= n_fold_early;
                         } else {
-                            mask |= fold_mask | self.not_min_cond;
+                            mask |= fold_mask | n_mc;
                         }
                     } else {
-                        mask |= fold_mask | self.not_min_cond;
+                        mask |= fold_mask | n_mc;
                     }
                 }
                 mask
             }
             Token::AND | Token::OR => {
-                let mut mask = self.and_or_always;
-                if (self.and_or_fold | self.and_or_sub_alt_late) != 0
+                let mut mask = self.and_or_always & remaining;
+                let ao_fold = self.and_or_fold & remaining;
+                let ao_sub = self.and_or_sub_alt_late & remaining;
+                if (ao_fold | ao_sub) != 0
                     && let Some(left) = n.get_first_child(ast)
                     && let Some(right) = left.get_next(ast)
                 {
-                    if self.and_or_sub_alt_late != 0 && right.get_token(ast) == token {
-                        mask |= self.and_or_sub_alt_late;
+                    if ao_sub != 0 && right.get_token(ast) == token {
+                        mask |= ao_sub;
                     }
-                    if self.and_or_fold != 0 {
+                    if ao_fold != 0 {
                         let parent_same_left = if let Some(p) = n.get_parent(ast) {
                             p.get_token(ast) == token && p.get_first_child(ast) == Some(n)
                         } else {
@@ -1505,49 +1557,52 @@ impl CandidateRules {
                                 && !has_unknown_boolean_value(ast, right, 6)
                                 && !is_definitely_side_effectful_leaf(ast, right))
                         {
-                            mask |= self.and_or_fold;
+                            mask |= ao_fold;
                         }
                     }
                 } else {
-                    mask |= self.and_or_fold | self.and_or_sub_alt_late;
+                    mask |= ao_fold | ao_sub;
                 }
                 mask
             }
             Token::EQ | Token::NE | Token::SHEQ | Token::SHNE => {
-                let mut mask = self.eq_always;
-                if self.eq_fold != 0 && is_foldable_eq_candidate(ast, n) {
-                    mask |= self.eq_fold;
+                let mut mask = self.eq_always & remaining;
+                let eq_f = self.eq_fold & remaining;
+                if eq_f != 0 && is_foldable_eq_candidate(ast, n) {
+                    mask |= eq_f;
                 }
                 mask
             }
             Token::COMMA => {
-                let mut mask = self.comma_always;
-                if self.comma_remove_dead != 0 {
+                let mut mask = self.comma_always & remaining;
+                let c_rdc = self.comma_remove_dead & remaining;
+                if c_rdc != 0 {
                     let skip_rdc = n
                         .get_first_child(ast)
                         .is_some_and(|left| is_fixed_point_unused_expr(ast, left, 8, false));
                     if !skip_rdc {
-                        mask |= self.comma_remove_dead;
+                        mask |= c_rdc;
                     }
                 }
                 mask
             }
             Token::IF => {
-                let mut mask = self.if_always;
-                let min_cond_mask = self.if_min_cond_early | self.if_min_cond_late;
-                if (self.if_remove_dead | min_cond_mask) != 0 {
+                let mut mask = self.if_always & remaining;
+                let if_rdc = self.if_remove_dead & remaining;
+                let min_cond_mask = (self.if_min_cond_early | self.if_min_cond_late) & remaining;
+                if (if_rdc | min_cond_mask) != 0 {
                     if let Some(cond) = n.get_first_child(ast)
                         && let Some(then_branch) = cond.get_next(ast)
                     {
                         let else_branch = then_branch.get_next(ast);
-                        if self.if_remove_dead != 0
+                        if if_rdc != 0
                             && !(has_unknown_boolean_value(ast, cond, 4)
                                 && stmt_definitely_has_side_effects(ast, then_branch, 2, false)
                                 && else_branch.is_none_or(|eb| {
                                     stmt_definitely_has_side_effects(ast, eb, 2, false)
                                 }))
                         {
-                            mask |= self.if_remove_dead;
+                            mask |= if_rdc;
                         }
                         if min_cond_mask != 0
                             && (change_times_shown
@@ -1563,25 +1618,27 @@ impl CandidateRules {
                             mask |= min_cond_mask;
                         }
                     } else {
-                        mask |= self.if_remove_dead | min_cond_mask;
+                        mask |= if_rdc | min_cond_mask;
                     }
                 }
                 mask
             }
             Token::HOOK => {
-                let mut mask = self.hook_always;
-                if (self.hook_remove_dead | self.hook_min_cond) != 0 {
+                let mut mask = self.hook_always & remaining;
+                let h_rdc = self.hook_remove_dead & remaining;
+                let h_mc = self.hook_min_cond & remaining;
+                if (h_rdc | h_mc) != 0 {
                     if let Some(cond) = n.get_first_child(ast)
                         && let Some(then_node) = cond.get_next(ast)
                         && let Some(else_node) = then_node.get_next(ast)
                     {
-                        if self.hook_remove_dead != 0
+                        if h_rdc != 0
                             && (!has_unknown_boolean_value(ast, cond, 4)
                                 || !nodes_definitely_not_equal(ast, then_node, else_node))
                         {
-                            mask |= self.hook_remove_dead;
+                            mask |= h_rdc;
                         }
-                        if self.hook_min_cond != 0
+                        if h_mc != 0
                             && (change_times_shown
                                 || !is_clean_condition(ast, cond, 12)
                                 || (NodeUtil::is_boolean_result(ast, then_node)
@@ -1589,24 +1646,26 @@ impl CandidateRules {
                                     && NodeUtil::get_boolean_value(ast, then_node) != Tri::UNKNOWN
                                     && NodeUtil::get_boolean_value(ast, else_node) != Tri::UNKNOWN))
                         {
-                            mask |= self.hook_min_cond;
+                            mask |= h_mc;
                         }
                     } else {
-                        mask |= self.hook_remove_dead | self.hook_min_cond;
+                        mask |= h_rdc | h_mc;
                     }
                 }
                 mask
             }
             Token::FOR => {
-                let mut mask = self.for_always;
-                let min_cond_mask = self.for_min_cond_early | self.for_min_cond_late;
-                if (self.for_remove_dead | min_cond_mask | self.for_min_exit) != 0 {
+                let mut mask = self.for_always & remaining;
+                let f_rdc = self.for_remove_dead & remaining;
+                let min_cond_mask = (self.for_min_cond_early | self.for_min_cond_late) & remaining;
+                let f_me = self.for_min_exit & remaining;
+                if (f_rdc | min_cond_mask | f_me) != 0 {
                     if let Some(init) = n.get_first_child(ast)
                         && let Some(cond) = init.get_next(ast)
                         && let Some(incr) = cond.get_next(ast)
                         && let Some(body) = incr.get_next(ast)
                     {
-                        if self.for_remove_dead != 0 {
+                        if f_rdc != 0 {
                             let cond_ok =
                                 cond.is_empty(ast) || has_unknown_boolean_value(ast, cond, 4);
                             let init_ok = init.is_empty(ast)
@@ -1615,7 +1674,7 @@ impl CandidateRules {
                             let incr_ok = incr.is_empty(ast)
                                 || is_fixed_point_unused_expr(ast, incr, 4, false);
                             if !(cond_ok && init_ok && incr_ok) {
-                                mask |= self.for_remove_dead;
+                                mask |= f_rdc;
                             }
                         }
                         if min_cond_mask != 0
@@ -1627,9 +1686,9 @@ impl CandidateRules {
                         {
                             mask |= min_cond_mask;
                         }
-                        if self.for_min_exit != 0 {
+                        if f_me != 0 {
                             if !normalized {
-                                mask |= self.for_min_exit;
+                                mask |= f_me;
                             } else {
                                 let mut budget = 256u32;
                                 if stmt_may_have_unlabeled_exit(
@@ -1638,52 +1697,56 @@ impl CandidateRules {
                                     Token::CONTINUE,
                                     &mut budget,
                                 ) {
-                                    mask |= self.for_min_exit;
+                                    mask |= f_me;
                                 }
                             }
                         }
                     } else {
-                        mask |= self.for_remove_dead | min_cond_mask | self.for_min_exit;
+                        mask |= f_rdc | min_cond_mask | f_me;
                     }
                 }
                 mask
             }
             Token::VOID => {
-                let mut mask = self.void_always;
-                if self.void_fold != 0
+                let mut mask = self.void_always & remaining;
+                let vf = self.void_fold & remaining;
+                if vf != 0
                     && !n
                         .get_first_child(ast)
                         .is_some_and(|c| c.is_number(ast) && c.get_double(ast) == 0.0)
                 {
-                    mask |= self.void_fold;
+                    mask |= vf;
                 }
                 mask
             }
             Token::LT | Token::GT | Token::LE | Token::GE => {
-                let mut mask = self.rel_always;
-                if self.rel_fold != 0 && is_foldable_rel_candidate(ast, n) {
-                    mask |= self.rel_fold;
+                let mut mask = self.rel_always & remaining;
+                let rf = self.rel_fold & remaining;
+                if rf != 0 && is_foldable_rel_candidate(ast, n) {
+                    mask |= rf;
                 }
                 mask
             }
             Token::INSTANCEOF => {
-                let mut mask = self.instanceof_always;
-                if self.instanceof_fold != 0
+                let mut mask = self.instanceof_always & remaining;
+                let f = self.instanceof_fold & remaining;
+                if f != 0
                     && !n
                         .get_first_child(ast)
                         .is_some_and(|left| is_arith_operand_unknown(ast, left))
                 {
-                    mask |= self.instanceof_fold;
+                    mask |= f;
                 }
                 mask
             }
             Token::OBJECTLIT => {
-                let mut mask = self.objectlit_always;
-                if self.objectlit_fold != 0 {
+                let mut mask = self.objectlit_always & remaining;
+                let f = self.objectlit_fold & remaining;
+                if f != 0 {
                     let mut c = n.get_first_child(ast);
                     while let Some(elem) = c {
                         if elem.is_spread(ast) {
-                            mask |= self.objectlit_fold;
+                            mask |= f;
                             break;
                         }
                         c = elem.get_next(ast);
@@ -1692,15 +1755,17 @@ impl CandidateRules {
                 mask
             }
             Token::ARRAYLIT => {
-                let mut mask = self.arraylit_always;
-                if (self.arraylit_fold | self.arraylit_sub_alt_late) != 0 {
-                    let mut all_strings = self.arraylit_sub_alt_late != 0;
+                let mut mask = self.arraylit_always & remaining;
+                let af = self.arraylit_fold & remaining;
+                let asub = self.arraylit_sub_alt_late & remaining;
+                if (af | asub) != 0 {
+                    let mut all_strings = asub != 0;
                     let mut count = 0usize;
                     let mut c = n.get_first_child(ast);
                     while let Some(elem) = c {
                         let et = elem.get_token(ast);
-                        if self.arraylit_fold != 0 && et == Token::ITER_SPREAD {
-                            mask |= self.arraylit_fold;
+                        if af != 0 && et == Token::ITER_SPREAD {
+                            mask |= af;
                             all_strings = false;
                             break;
                         }
@@ -1709,7 +1774,7 @@ impl CandidateRules {
                                 count += 1;
                             } else {
                                 all_strings = false;
-                                if self.arraylit_fold == 0 {
+                                if af == 0 {
                                     break;
                                 }
                             }
@@ -1717,14 +1782,16 @@ impl CandidateRules {
                         c = elem.get_next(ast);
                     }
                     if all_strings && count >= 6 {
-                        mask |= self.arraylit_sub_alt_late;
+                        mask |= asub;
                     }
                 }
                 mask
             }
             Token::NEW => {
-                let mut mask = self.new_always;
-                if self.new_sub_alt != 0
+                let mut mask = self.new_always & remaining;
+                let ns = self.new_sub_alt & remaining;
+                let nf = self.new_fold & remaining;
+                if ns != 0
                     && normalized
                     && n.get_first_child(ast).is_some_and(|first| {
                         first.is_name(ast)
@@ -1733,71 +1800,74 @@ impl CandidateRules {
                             })
                     })
                 {
-                    mask |= self.new_sub_alt;
+                    mask |= ns;
                 }
-                if self.new_fold != 0
+                if nf != 0
                     && n.get_parent(ast).is_some_and(|parent| {
                         parent.is_add(ast)
                             || (parent.is_get_elem(ast) && parent.get_last_child(ast) == Some(n))
                     })
                 {
-                    mask |= self.new_fold;
+                    mask |= nf;
                 }
                 mask
             }
             Token::ADD => {
-                let mut mask = self.add_always;
-                if self.add_fold != 0 && is_foldable_add_candidate(ast, n) {
-                    mask |= self.add_fold;
+                let mut mask = self.add_always & remaining;
+                let f = self.add_fold & remaining;
+                if f != 0 && is_foldable_add_candidate(ast, n) {
+                    mask |= f;
                 }
                 mask
             }
             Token::SUB => {
-                let mut mask = self.sub_always;
-                if self.sub_fold != 0 && is_foldable_sub_candidate(ast, n) {
-                    mask |= self.sub_fold;
+                let mut mask = self.sub_always & remaining;
+                let f = self.sub_fold & remaining;
+                if f != 0 && is_foldable_sub_candidate(ast, n) {
+                    mask |= f;
                 }
                 mask
             }
             Token::MUL => {
-                let mut mask = self.mul_always;
-                if self.mul_sub_alt_late != 0
+                let mut mask = self.mul_always & remaining;
+                let ms = self.mul_sub_alt_late & remaining;
+                let mf = self.mul_fold & remaining;
+                if ms != 0
                     && n.get_last_child(ast).is_none_or(|rhs| {
                         matches!(rhs.get_token(ast), Token::MUL | Token::DIV | Token::MOD)
                     })
                 {
-                    mask |= self.mul_sub_alt_late;
+                    mask |= ms;
                 }
-                if self.mul_fold != 0 && is_foldable_mul_candidate(ast, n) {
-                    mask |= self.mul_fold;
+                if mf != 0 && is_foldable_mul_candidate(ast, n) {
+                    mask |= mf;
                 }
                 mask
             }
             Token::DIV => {
-                let mut mask = self.div_always;
-                if self.div_fold != 0 && is_foldable_div_candidate(ast, n) {
-                    mask |= self.div_fold;
+                let mut mask = self.div_always & remaining;
+                let f = self.div_fold & remaining;
+                if f != 0 && is_foldable_div_candidate(ast, n) {
+                    mask |= f;
                 }
                 mask
             }
             Token::BITAND | Token::BITOR | Token::BITXOR => {
-                let mut mask = self.bitop_always;
-                if self.bitop_sub_alt_late != 0
+                let mut mask = self.bitop_always & remaining;
+                let bs = self.bitop_sub_alt_late & remaining;
+                let bf = self.bitop_fold & remaining;
+                if bs != 0
                     && n.get_last_child(ast)
                         .is_none_or(|rhs| rhs.get_token(ast) == token)
                 {
-                    mask |= self.bitop_sub_alt_late;
+                    mask |= bs;
                 }
-                if self.bitop_fold != 0 && is_foldable_bitop_candidate(ast, n, token) {
-                    mask |= self.bitop_fold;
+                if bf != 0 && is_foldable_bitop_candidate(ast, n, token) {
+                    mask |= bf;
                 }
                 mask
             }
-            _ => self
-                .tokens
-                .get(token as usize)
-                .copied()
-                .unwrap_or(self.unrestricted),
+            _ => tok_avail,
         }
     }
 }
@@ -3907,7 +3977,8 @@ impl PeepWalker<'_> {
                 token,
                 self.normalized,
                 self.change_times_shown,
-            ) & remaining;
+                remaining,
+            );
             if candidates == 0 {
                 return;
             }
@@ -3966,6 +4037,7 @@ impl PeepWalker<'_> {
             initial_token,
             self.normalized,
             self.change_times_shown,
+            u16::MAX,
         );
         if candidates != 0 {
             self.visit_node_with_mask(compiler, n, initial_token, candidates, current_script);
@@ -4036,6 +4108,8 @@ impl PeepWalker<'_> {
 
         let threads = if verify {
             max_threads.min(units.len()).max(1)
+        } else if changed_scopes.is_some() {
+            (units.len() / 4).min(max_threads).max(1)
         } else {
             (units.len() / 2).min(max_threads).max(1)
         };
@@ -5333,9 +5407,9 @@ fn collect_worklist_full_units(
     let multi_script = root
         .get_first_child(ast)
         .is_some_and(|first| first.get_next(ast).is_some());
-    let whole_script_max = (root_chars / (max_threads.max(1) * 2))
-        .max(PRESCREEN_WHOLE_SCRIPT_MAX_CHARS as usize)
-        .min(i32::MAX as usize) as i32;
+    let whole_script_max = (root_chars / (max_threads.max(1) * 4))
+        .clamp(PRESCREEN_WHOLE_SCRIPT_MAX_CHARS as usize, 512_000)
+        as i32;
     let mut child = root.get_first_child(ast);
     while let Some(c) = child {
         let script = c.is_script(ast).then_some(c);
@@ -5596,6 +5670,188 @@ fn next_is_conditional_after_assign_target(ast: &Ast, next: Option<NodeId>) -> b
     }
 }
 
+/// Returns `true` iff an expression `expr` whose own root had `(emit & EMIT_SELF) == 0` is
+/// guaranteed to remain side-effectful and at fixed point for `PeepholeRemoveDeadCode` even if
+/// descendants strictly inside `expr` mutate.
+#[inline]
+fn expr_stays_side_effectful_on_desc_mutation(ast: &Ast, expr: NodeId) -> bool {
+    match expr.get_token(ast) {
+        Token::ASSIGN
+        | Token::ASSIGN_BITOR
+        | Token::ASSIGN_BITXOR
+        | Token::ASSIGN_BITAND
+        | Token::ASSIGN_LSH
+        | Token::ASSIGN_RSH
+        | Token::ASSIGN_URSH
+        | Token::ASSIGN_ADD
+        | Token::ASSIGN_SUB
+        | Token::ASSIGN_MUL
+        | Token::ASSIGN_EXPONENT
+        | Token::ASSIGN_DIV
+        | Token::ASSIGN_MOD
+        | Token::ASSIGN_OR
+        | Token::ASSIGN_AND
+        | Token::ASSIGN_COALESCE => assign_target_definitely_has_side_effects(ast, expr),
+        Token::CALL | Token::OPTCHAIN_CALL | Token::TAGGED_TEMPLATELIT => {
+            let se_flags = expr.get_side_effect_flags(ast);
+            (se_flags & !SideEffectFlags::MUTATES_ARGUMENTS) != SideEffectFlags::NO_SIDE_EFFECTS
+                && call_definitely_has_side_effects(ast, expr)
+        }
+        Token::NEW => {
+            let se_flags = expr.get_side_effect_flags(ast);
+            (se_flags & !SideEffectFlags::MUTATES_ARGUMENTS) != SideEffectFlags::NO_SIDE_EFFECTS
+                && new_definitely_has_side_effects(ast, expr)
+        }
+        Token::INC
+        | Token::DEC
+        | Token::DELPROP
+        | Token::AWAIT
+        | Token::YIELD
+        | Token::THROW
+        | Token::DYNAMIC_IMPORT => true,
+        _ => false,
+    }
+}
+
+/// Returns `true` iff an unemitted statement `stmt` (`(emit & EMIT_SELF) == 0`) is guaranteed to
+/// keep `AstAnalyzer::may_have_side_effects(stmt) == true` even if descendants strictly inside it
+/// mutate.
+fn stmt_stays_side_effectful_on_desc_mutation(ast: &Ast, stmt: NodeId, depth: u8) -> bool {
+    match stmt.get_token(ast) {
+        Token::THROW
+        | Token::VAR
+        | Token::LET
+        | Token::CONST
+        | Token::EXPORT
+        | Token::FOR_IN
+        | Token::FOR_OF
+        | Token::FOR_AWAIT_OF
+        | Token::RETURN
+        | Token::BREAK
+        | Token::CONTINUE
+        | Token::DEBUGGER
+        | Token::WITH
+        | Token::WHILE
+        | Token::DO
+        | Token::FOR
+        | Token::LABEL => true,
+        Token::FUNCTION => NodeUtil::is_function_declaration(ast, stmt),
+        Token::CLASS => NodeUtil::is_class_declaration(ast, stmt),
+        Token::SWITCH => stmt
+            .get_second_child(ast)
+            .is_some_and(|sb| sb.is_switch_body(ast)),
+        Token::EXPR_RESULT => stmt
+            .get_first_child(ast)
+            .is_some_and(|e| expr_stays_side_effectful_on_desc_mutation(ast, e)),
+        Token::TRY if depth > 0 => {
+            let Some(try_block) = stmt.get_first_child(ast) else {
+                return false;
+            };
+            if let Some(catch_block) = try_block.get_next(ast) {
+                if catch_block.has_children(ast) {
+                    return true;
+                }
+                if let Some(finally_block) = catch_block.get_next(ast)
+                    && stmt_stays_side_effectful_on_desc_mutation(ast, finally_block, depth - 1)
+                {
+                    return true;
+                }
+            }
+            stmt_stays_side_effectful_on_desc_mutation(ast, try_block, depth - 1)
+        }
+        Token::BLOCK if depth > 0 => {
+            let mut c = stmt.get_first_child(ast);
+            while let Some(child) = c {
+                if stmt_stays_side_effectful_on_desc_mutation(ast, child, depth - 1) {
+                    return true;
+                }
+                c = child.get_next(ast);
+            }
+            false
+        }
+        Token::IF if depth > 0 => {
+            let Some(cond) = stmt.get_first_child(ast) else {
+                return false;
+            };
+            let Some(then_body) = cond.get_next(ast) else {
+                return false;
+            };
+            if stmt_stays_side_effectful_on_desc_mutation(ast, then_body, depth - 1) {
+                return true;
+            }
+            then_body
+                .get_next(ast)
+                .is_some_and(|eb| stmt_stays_side_effectful_on_desc_mutation(ast, eb, depth - 1))
+        }
+        _ => false,
+    }
+}
+
+/// Returns `true` iff two unemitted `BLOCK`s (`(emit & EMIT_SELF) == 0`) have last statements
+/// whose tokens (or `EXPR_RESULT` expression tokens / assigned LHS names) cannot become equal
+/// after mutations strictly inside their descendants.
+#[inline]
+fn branch_last_stmts_cannot_become_equal(ast: &Ast, then_b: NodeId, else_b: NodeId) -> bool {
+    let (Some(lt), Some(lf)) = (then_b.get_last_child(ast), else_b.get_last_child(ast)) else {
+        return true;
+    };
+    let tt = lt.get_token(ast);
+    let tf = lf.get_token(ast);
+    if tt != tf {
+        return true;
+    }
+    if tt == Token::EXPR_RESULT
+        && let (Some(et), Some(ef)) = (lt.get_first_child(ast), lf.get_first_child(ast))
+    {
+        let ett = et.get_token(ast);
+        let etf = ef.get_token(ast);
+        if ett != etf {
+            return true;
+        }
+        if ett == Token::ASSIGN
+            && let (Some(lhs_t), Some(lhs_f)) = (et.get_first_child(ast), ef.get_first_child(ast))
+        {
+            if lhs_t.get_token(ast) != lhs_f.get_token(ast) {
+                return true;
+            }
+            if matches!(lhs_t.get_token(ast), Token::NAME | Token::GETPROP)
+                && lhs_t.string_payload(ast) != lhs_f.string_payload(ast)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Returns `true` iff neither `n`'s direct follow nor its enclosing break-target follow has
+/// token `token` (guaranteed unaffected by mutations strictly inside `n`, because follow nodes
+/// lie strictly after `n` in post-order).
+#[inline]
+fn exit_has_no_same_token_follow(ast: &Ast, n: NodeId, token: Token) -> bool {
+    let follow = skip_finally_nodes_ast(ast, ControlFlowAnalysis::compute_follow_node(ast, n));
+    if let Some(f) = follow
+        && f.get_token(ast) == token
+    {
+        return false;
+    }
+    let mut break_target = n;
+    while !ControlFlowAnalysis::is_break_target(ast, break_target, None) {
+        if break_target.is_function(ast) || break_target.is_script(ast) {
+            return true;
+        }
+        let Some(p) = break_target.get_parent(ast) else {
+            return false;
+        };
+        break_target = p;
+    }
+    let bt_follow = skip_finally_nodes_ast(
+        ast,
+        ControlFlowAnalysis::compute_follow_node(ast, break_target),
+    );
+    !bt_follow.is_some_and(|f| f.get_token(ast) == token)
+}
+
 /// Returns `true` iff an unemitted direct child statement `c` of a `BLOCK` (whose own node/token
 /// cannot change, only descendants strictly inside `c` may mutate) is mathematically guaranteed
 /// NOT to alter the applicability of any `BLOCK`-level peephole pass on the enclosing `BLOCK`.
@@ -5603,6 +5859,7 @@ fn next_is_conditional_after_assign_target(ast: &Ast, next: Option<NodeId>) -> b
 fn unemitted_stmt_cannot_affect_block(
     ast: &Ast,
     bits: &WorklistBitMap,
+    prev_is_single_return_if: bool,
     c: NodeId,
     next: Option<NodeId>,
 ) -> bool {
@@ -5612,7 +5869,7 @@ fn unemitted_stmt_cannot_affect_block(
     match c.get_token(ast) {
         Token::FUNCTION => true,
         Token::THROW => true,
-        Token::RETURN => c.has_children(ast),
+        Token::RETURN => c.has_children(ast) && (bits.min_cond == 0 || !prev_is_single_return_if),
         Token::VAR => {
             !next_is_conditional_after_assign_target(ast, next)
                 && (bits.collect_prop == 0
@@ -5628,6 +5885,26 @@ fn unemitted_stmt_cannot_affect_block(
                 && (bits.collect_prop == 0
                     || (!is_prop_assign_to_name_fast(ast, c)
                         && !next.is_some_and(|nx| is_prop_assign_to_name_fast(ast, nx))))
+        }
+        Token::IF => {
+            let rdc_ok =
+                bits.remove_dead == 0 || stmt_stays_side_effectful_on_desc_mutation(ast, c, 2);
+            let min_cond_ok = bits.min_cond == 0
+                || (!prev_is_single_return_if
+                    && (c.has_x_children(ast, 3)
+                        || !c
+                            .get_second_child(ast)
+                            .is_some_and(|tb| is_single_return_block(ast, tb))
+                        || !next.is_some_and(|nx| nx.is_if(ast) || nx.is_return(ast))));
+            rdc_ok && min_cond_ok
+        }
+        Token::FOR | Token::WHILE | Token::DO | Token::FOR_OF | Token::FOR_AWAIT_OF => true,
+        Token::FOR_IN | Token::LABEL => bits.stmt_fusion == 0 || next.is_some(),
+        Token::CLASS => bits.remove_dead == 0 || NodeUtil::is_class_declaration(ast, c),
+        Token::SWITCH => bits.remove_dead == 0 || next.is_none(),
+        Token::TRY => {
+            bits.remove_dead == 0
+                || (next.is_none() && stmt_stays_side_effectful_on_desc_mutation(ast, c, 2))
         }
         _ => false,
     }
@@ -5749,7 +6026,10 @@ fn collect_worklist_in_subtree<const STOP_AT_NESTED_SCOPE: bool>(
     let is_block = token == Token::BLOCK;
     let mut first_child_emit = 0u8;
     let mut second_child_emit = 0u8;
+    let mut third_child_emit = 0u8;
+    let mut fourth_child_emit = 0u8;
     let mut block_child_relevant = false;
+    let mut prev_is_single_return_if = false;
     let mut child_idx = 0usize;
     let mut child = first_child;
     while let Some(c) = child {
@@ -5804,18 +6084,33 @@ fn collect_worklist_in_subtree<const STOP_AT_NESTED_SCOPE: bool>(
         } else {
             collect_worklist_in_subtree::<STOP_AT_NESTED_SCOPE>(ctx, c, false, out)
         };
-        if child_idx == 0 {
-            first_child_emit = emit;
-        } else if child_idx == 1 {
-            second_child_emit = emit;
+        match child_idx {
+            0 => first_child_emit = emit,
+            1 => second_child_emit = emit,
+            2 => third_child_emit = emit,
+            3 => fourth_child_emit = emit,
+            _ => {}
         }
-        if is_block
-            && emit != 0
-            && !block_child_relevant
-            && ((emit & EMIT_SELF) != 0
-                || !unemitted_stmt_cannot_affect_block(ast, &ctx.bits, c, next))
-        {
-            block_child_relevant = true;
+        if is_block {
+            if emit != 0
+                && !block_child_relevant
+                && ((emit & EMIT_SELF) != 0
+                    || !unemitted_stmt_cannot_affect_block(
+                        ast,
+                        &ctx.bits,
+                        prev_is_single_return_if,
+                        c,
+                        next,
+                    ))
+            {
+                block_child_relevant = true;
+            }
+            if !block_child_relevant && ctx.bits.min_cond != 0 {
+                prev_is_single_return_if = c.is_if(ast)
+                    && c.has_two_children(ast)
+                    && c.get_second_child(ast)
+                        .is_some_and(|tb| is_single_return_block(ast, tb));
+            }
         }
         child_idx += 1;
         child = next;
@@ -5959,25 +6254,98 @@ fn collect_worklist_in_subtree<const STOP_AT_NESTED_SCOPE: bool>(
                 }
             }
         }
+        Token::GETPROP if (first_child_emit & EMIT_SELF) == 0 => {
+            if let Some(left) = first_child
+                && !matches!(
+                    left.get_token(ast),
+                    Token::NAME | Token::OBJECTLIT | Token::ARRAYLIT | Token::STRINGLIT
+                )
+            {
+                return EMIT_ANY;
+            }
+        }
+        Token::GETELEM if (first_child_emit & EMIT_SELF) == 0 => {
+            if let Some(left) = first_child
+                && !matches!(
+                    left.get_token(ast),
+                    Token::ARRAYLIT | Token::STRINGLIT | Token::OBJECTLIT
+                )
+            {
+                return EMIT_ANY;
+            }
+        }
+        Token::NOT if (first_child_emit & EMIT_SELF) == 0 => {
+            if let Some(first) = first_child
+                && is_clean_non_complementable_condition_leaf(ast, first)
+            {
+                return EMIT_ANY;
+            }
+        }
+        Token::COMMA
+            if first_child_emit == 0
+                || ((first_child_emit & EMIT_SELF) == 0
+                    && first_child
+                        .is_some_and(|l| expr_stays_side_effectful_on_desc_mutation(ast, l))) =>
+        {
+            let mask = if first_child_emit == 0 && (flags & TF_MAY_CHANGE) != 0 {
+                node_candidate_mask::<false>(
+                    ast,
+                    ctx.rules,
+                    ctx.normalized,
+                    &ctx.bits,
+                    ctx.token_masks,
+                    n,
+                    token,
+                    false,
+                )
+            } else {
+                0
+            };
+            if mask != 0 {
+                out.push(WorkItem {
+                    node: n,
+                    mask,
+                    descendants: 0,
+                });
+                return EMIT_ANY | EMIT_SELF;
+            }
+            return EMIT_ANY;
+        }
         Token::EXPR_RESULT if (first_child_emit & EMIT_SELF) == 0 => {
             if let Some(expr) = first_child {
-                let expr_stays_side_effectful = match expr.get_token(ast) {
-                    Token::ASSIGN => assign_target_definitely_has_side_effects(ast, expr),
-                    Token::CALL | Token::OPTCHAIN_CALL | Token::TAGGED_TEMPLATELIT => {
-                        let se_flags = expr.get_side_effect_flags(ast);
-                        (se_flags & !SideEffectFlags::MUTATES_ARGUMENTS)
-                            != SideEffectFlags::NO_SIDE_EFFECTS
-                            && call_definitely_has_side_effects(ast, expr)
+                let expr_stays_safe = if expr_stays_side_effectful_on_desc_mutation(ast, expr) {
+                    true
+                } else {
+                    match expr.get_token(ast) {
+                        Token::COMMA if ctx.bits.sub_alt_early == 0 => {
+                            // `COMMA` had `EMIT_SELF == 0`, so its left child stays fixed-point;
+                            // if its right child is a side-effectful leaf, both `RDC` and
+                            // `MinCond` leave `EXPR_RESULT(COMMA)` untouched.
+                            expr.get_first_child(ast).is_some_and(|l| {
+                                crate::peephole_minimize_conditions::has_valid_precedence(
+                                    l.get_token(ast),
+                                )
+                            }) && expr.get_last_child(ast).is_some_and(|r| {
+                                expr_stays_side_effectful_on_desc_mutation(ast, r)
+                                    && !r.is_throw(ast)
+                            })
+                        }
+                        Token::AND | Token::OR => {
+                            expr.get_first_child(ast)
+                                .is_some_and(|l| is_clean_condition_leaf(ast, l))
+                                && expr.get_last_child(ast).is_some_and(|r| {
+                                    expr_stays_side_effectful_on_desc_mutation(ast, r)
+                                        && !r.is_throw(ast)
+                                })
+                                && (ctx.bits.min_cond == 0
+                                    || crate::peephole_minimize_conditions::is_clean_minimized_condition(
+                                        ast, expr, false,
+                                    ))
+                        }
+                        _ => false,
                     }
-                    Token::NEW => {
-                        let se_flags = expr.get_side_effect_flags(ast);
-                        (se_flags & !SideEffectFlags::MUTATES_ARGUMENTS)
-                            != SideEffectFlags::NO_SIDE_EFFECTS
-                            && new_definitely_has_side_effects(ast, expr)
-                    }
-                    _ => false,
                 };
-                if expr_stays_side_effectful {
+                if expr_stays_safe {
                     return EMIT_ANY;
                 }
             }
@@ -6031,7 +6399,8 @@ fn collect_worklist_in_subtree<const STOP_AT_NESTED_SCOPE: bool>(
                         && n.get_parent(ast).is_some_and(|p| {
                             p.is_block(ast)
                                 && p.get_parent(ast).is_some_and(|gp| gp.is_function(ast))
-                        }));
+                        }))
+                    || exit_has_no_same_token_follow(ast, n, Token::RETURN);
                 if sub_alt_safe && min_cond_safe {
                     return EMIT_ANY;
                 }
@@ -6043,7 +6412,8 @@ fn collect_worklist_in_subtree<const STOP_AT_NESTED_SCOPE: bool>(
                 || (n.get_next(ast).is_none()
                     && n.get_parent(ast).is_some_and(|p| {
                         p.is_block(ast) && p.get_parent(ast).is_some_and(|gp| gp.is_function(ast))
-                    }));
+                    }))
+                || exit_has_no_same_token_follow(ast, n, Token::THROW);
             if min_cond_safe {
                 return EMIT_ANY;
             }
@@ -6055,6 +6425,10 @@ fn collect_worklist_in_subtree<const STOP_AT_NESTED_SCOPE: bool>(
                 let stays_non_nan_prim_or_opaque = |node: NodeId, emit: u8| {
                     let t = node.get_token(ast);
                     matches!(t, Token::TRUE | Token::FALSE)
+                        || (t == Token::NAME
+                            && node
+                                .string_payload(ast)
+                                .is_some_and(|s| s.as_units().len() == 9 && *s == "undefined"))
                         || ((emit & EMIT_SELF) == 0
                             && (is_opaque_expr(ast, node)
                                 || (emit == 0 && is_non_nan_primitive(ast, node))))
@@ -6089,26 +6463,295 @@ fn collect_worklist_in_subtree<const STOP_AT_NESTED_SCOPE: bool>(
                 }
             }
         }
-        Token::AND | Token::OR
-            if (first_child_emit & EMIT_SELF) == 0 && (second_child_emit & EMIT_SELF) == 0 =>
-        {
+        Token::AND | Token::OR if (first_child_emit & EMIT_SELF) == 0 => {
             if let Some(left) = first_child
                 && let Some(right) = left.get_next(ast)
-                && is_clean_condition_leaf(ast, left)
-                && is_clean_condition_leaf(ast, right)
-                && (ctx.bits.sub_alt_late == 0 || right.get_token(ast) != token)
             {
+                let left_stays_unknown_bool = is_clean_condition_leaf(ast, left)
+                    || (first_child_emit == 0 && has_unknown_boolean_value(ast, left, 4));
+                if left_stays_unknown_bool {
+                    let right_tok = right.get_token(ast);
+                    let right_is_bool_lit = matches!(right_tok, Token::TRUE | Token::FALSE);
+                    let sub_alt_ok = ctx.bits.sub_alt_late == 0
+                        || right_is_bool_lit
+                        || ((second_child_emit & EMIT_SELF) == 0 && right_tok != token);
+                    let parent_same_left = n.get_parent(ast).is_some_and(|p| {
+                        p.get_token(ast) == token && p.get_first_child(ast) == Some(n)
+                    });
+                    let parent_fold_ok = !parent_same_left
+                        || ((second_child_emit & EMIT_SELF) == 0
+                            && ((second_child_emit == 0
+                                && has_unknown_boolean_value(ast, right, 4))
+                                || is_clean_condition_leaf(ast, right)
+                                || expr_stays_side_effectful_on_desc_mutation(ast, right)));
+                    if sub_alt_ok && parent_fold_ok {
+                        return EMIT_ANY;
+                    }
+                }
+            }
+        }
+        Token::HOOK
+            if (first_child_emit & EMIT_SELF) == 0
+                && let Some(cond) = first_child
+                && (first_child_emit == 0 || is_clean_condition_leaf(ast, cond))
+                && let Some(then_node) = cond.get_next(ast)
+                && let Some(else_node) = then_node.get_next(ast) =>
+        {
+            let tt = then_node.get_token(ast);
+            let et = else_node.get_token(ast);
+            let t_bool_lit = matches!(tt, Token::TRUE | Token::FALSE);
+            let e_bool_lit = matches!(et, Token::TRUE | Token::FALSE);
+            let t_non_bool = (second_child_emit & EMIT_SELF) == 0
+                && !t_bool_lit
+                && (is_opaque_expr(ast, then_node)
+                    || expr_stays_side_effectful_on_desc_mutation(ast, then_node)
+                    || matches!(
+                        tt,
+                        Token::NUMBER
+                            | Token::STRINGLIT
+                            | Token::NULL
+                            | Token::OBJECTLIT
+                            | Token::ARRAYLIT
+                    ));
+            let e_non_bool = (third_child_emit & EMIT_SELF) == 0
+                && !e_bool_lit
+                && (is_opaque_expr(ast, else_node)
+                    || expr_stays_side_effectful_on_desc_mutation(ast, else_node)
+                    || matches!(
+                        et,
+                        Token::NUMBER
+                            | Token::STRINGLIT
+                            | Token::NULL
+                            | Token::OBJECTLIT
+                            | Token::ARRAYLIT
+                    ));
+            let cannot_both_bool = t_non_bool || e_non_bool;
+            let cannot_equal = (second_child_emit == 0
+                && third_child_emit == 0
+                && nodes_definitely_not_equal(ast, then_node, else_node))
+                || (t_bool_lit && e_non_bool)
+                || (e_bool_lit && t_non_bool)
+                || ((second_child_emit & EMIT_SELF) == 0
+                    && (third_child_emit & EMIT_SELF) == 0
+                    && tt != et);
+            if cannot_both_bool && cannot_equal {
+                let mask = if (flags & TF_MAY_CHANGE) != 0 {
+                    node_candidate_mask::<false>(
+                        ast,
+                        ctx.rules,
+                        ctx.normalized,
+                        &ctx.bits,
+                        ctx.token_masks,
+                        n,
+                        token,
+                        false,
+                    )
+                } else {
+                    0
+                };
+                if mask != 0 {
+                    out.push(WorkItem {
+                        node: n,
+                        mask,
+                        descendants: 0,
+                    });
+                    return EMIT_ANY | EMIT_SELF;
+                }
                 return EMIT_ANY;
             }
         }
         Token::IF
             if (first_child_emit & EMIT_SELF) == 0
                 && (second_child_emit & EMIT_SELF) == 0
-                && child_idx == 2
+                && (third_child_emit & EMIT_SELF) == 0
                 && let Some(cond) = first_child
                 && (first_child_emit == 0 || is_clean_condition_leaf(ast, cond))
-                && let Some(then_branch) = cond.get_next(ast)
-                && (!then_branch.is_block(ast) || !then_branch.has_one_child(ast)) =>
+                && let Some(then_branch) = cond.get_next(ast) =>
+        {
+            let can_eval_static = if child_idx == 2 {
+                !then_branch.is_block(ast)
+                    || !then_branch.has_one_child(ast)
+                    || then_branch.get_first_child(ast).is_some_and(|only| {
+                        !only.is_expr_result(ast)
+                            && !only.is_if(ast)
+                            && stmt_stays_side_effectful_on_desc_mutation(ast, only, 2)
+                    })
+            } else if child_idx == 3
+                && let Some(else_branch) = then_branch.get_next(ast)
+            {
+                let repeated_ok = !ctx.normalized
+                    || (second_child_emit == 0 && third_child_emit == 0)
+                    || (then_branch.is_block(ast)
+                        && else_branch.is_block(ast)
+                        && branch_last_stmts_cannot_become_equal(ast, then_branch, else_branch));
+                let dangling_ok = third_child_emit == 0
+                    || is_clean_condition_leaf(ast, cond)
+                    || !else_branch.is_block(ast)
+                    || !else_branch.has_one_child(ast);
+                repeated_ok && dangling_ok
+            } else {
+                false
+            };
+            if can_eval_static {
+                let mask = if (flags & TF_MAY_CHANGE) != 0 {
+                    node_candidate_mask::<false>(
+                        ast,
+                        ctx.rules,
+                        ctx.normalized,
+                        &ctx.bits,
+                        ctx.token_masks,
+                        n,
+                        token,
+                        false,
+                    )
+                } else {
+                    0
+                };
+                if mask != 0 {
+                    out.push(WorkItem {
+                        node: n,
+                        mask,
+                        descendants: 0,
+                    });
+                    return EMIT_ANY | EMIT_SELF;
+                }
+                return EMIT_ANY;
+            }
+        }
+        Token::FOR
+            if (first_child_emit & EMIT_SELF) == 0
+                && (second_child_emit & EMIT_SELF) == 0
+                && (third_child_emit & EMIT_SELF) == 0
+                && (fourth_child_emit & EMIT_SELF) == 0
+                && let Some(init) = first_child
+                && let Some(cond) = init.get_next(ast)
+                && let Some(incr) = cond.get_next(ast) =>
+        {
+            let init_ok = first_child_emit == 0
+                || init.is_empty(ast)
+                || NodeUtil::is_name_declaration(ast, Some(init))
+                || expr_stays_side_effectful_on_desc_mutation(ast, init);
+            let cond_ok =
+                second_child_emit == 0 || cond.is_empty(ast) || is_clean_condition_leaf(ast, cond);
+            let incr_ok = third_child_emit == 0
+                || incr.is_empty(ast)
+                || expr_stays_side_effectful_on_desc_mutation(ast, incr);
+            if init_ok && cond_ok && incr_ok {
+                let mask = if (flags & TF_MAY_CHANGE) != 0 {
+                    node_candidate_mask::<false>(
+                        ast,
+                        ctx.rules,
+                        ctx.normalized,
+                        &ctx.bits,
+                        ctx.token_masks,
+                        n,
+                        token,
+                        false,
+                    )
+                } else {
+                    0
+                };
+                if mask != 0 {
+                    out.push(WorkItem {
+                        node: n,
+                        mask,
+                        descendants: 0,
+                    });
+                    return EMIT_ANY | EMIT_SELF;
+                }
+                return EMIT_ANY;
+            }
+        }
+        Token::WHILE
+            if (first_child_emit & EMIT_SELF) == 0
+                && (second_child_emit & EMIT_SELF) == 0
+                && first_child
+                    .is_some_and(|c| first_child_emit == 0 || is_clean_condition_leaf(ast, c)) =>
+        {
+            let mask = if (flags & TF_MAY_CHANGE) != 0 {
+                node_candidate_mask::<false>(
+                    ast,
+                    ctx.rules,
+                    ctx.normalized,
+                    &ctx.bits,
+                    ctx.token_masks,
+                    n,
+                    token,
+                    false,
+                )
+            } else {
+                0
+            };
+            if mask != 0 {
+                out.push(WorkItem {
+                    node: n,
+                    mask,
+                    descendants: 0,
+                });
+                return EMIT_ANY | EMIT_SELF;
+            }
+            return EMIT_ANY;
+        }
+        Token::DO
+            if (first_child_emit & EMIT_SELF) == 0
+                && (second_child_emit & EMIT_SELF) == 0
+                && first_child
+                    .and_then(|b| b.get_next(ast))
+                    .is_some_and(|c| second_child_emit == 0 || is_clean_condition_leaf(ast, c)) =>
+        {
+            let mask = if (flags & TF_MAY_CHANGE) != 0 {
+                node_candidate_mask::<false>(
+                    ast,
+                    ctx.rules,
+                    ctx.normalized,
+                    &ctx.bits,
+                    ctx.token_masks,
+                    n,
+                    token,
+                    false,
+                )
+            } else {
+                0
+            };
+            if mask != 0 {
+                out.push(WorkItem {
+                    node: n,
+                    mask,
+                    descendants: 0,
+                });
+                return EMIT_ANY | EMIT_SELF;
+            }
+            return EMIT_ANY;
+        }
+        Token::FOR_IN | Token::FOR_OF | Token::FOR_AWAIT_OF => {
+            let mask = if (flags & TF_MAY_CHANGE) != 0 {
+                node_candidate_mask::<false>(
+                    ast,
+                    ctx.rules,
+                    ctx.normalized,
+                    &ctx.bits,
+                    ctx.token_masks,
+                    n,
+                    token,
+                    false,
+                )
+            } else {
+                0
+            };
+            if mask != 0 {
+                out.push(WorkItem {
+                    node: n,
+                    mask,
+                    descendants: 0,
+                });
+                return EMIT_ANY | EMIT_SELF;
+            }
+            return EMIT_ANY;
+        }
+        Token::TRY
+            if (first_child_emit & EMIT_SELF) == 0
+                && (second_child_emit & EMIT_SELF) == 0
+                && (third_child_emit & EMIT_SELF) == 0 =>
         {
             let mask = if (flags & TF_MAY_CHANGE) != 0 {
                 node_candidate_mask::<false>(
@@ -7328,9 +7971,9 @@ fn collect_full_prescreen_units(
     // single thread's average share (`root_chars / (max_threads * 2)`) is handed directly to the
     // work-stealing pool without walking its statements on the main thread, sorted largest-first
     // to eliminate tail-latency imbalance across workers.
-    let whole_script_max = (root_chars / (max_threads.max(1) * 2))
-        .max(PRESCREEN_WHOLE_SCRIPT_MAX_CHARS as usize)
-        .min(i32::MAX as usize) as i32;
+    let whole_script_max = (root_chars / (max_threads.max(1) * 4))
+        .clamp(PRESCREEN_WHOLE_SCRIPT_MAX_CHARS as usize, 512_000)
+        as i32;
     let mut whole_scripts: Vec<(i32, usize, NodeId, u32)> = Vec::new();
     let mut orig_idx = 0usize;
     let mut child = root.get_first_child(ast);

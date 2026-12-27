@@ -43,8 +43,7 @@ use crate::{
     js_chunk::JSChunk,
     js_error::JSError,
     node_traversal::{
-        AbstractPostOrderCallback, AbstractPostOrderCallbackInterface, ExternsSkippingCallback,
-        NodeTraversal,
+        AbstractPostOrderCallbackInterface, Callback, ExternsSkippingCallback, NodeTraversal,
     },
     node_util::NodeUtil,
     process_common_js_modules::ProcessCommonJSModules,
@@ -420,17 +419,21 @@ impl InlineAndCollapseProperties {
         if !module_export_roots.is_empty() {
             // Preserve `append_prop_for_alias` collision checks (`name_map.contains_key("a$b")`)
             // by including any global variable whose name starts with `<module_export_root>$`.
-            let prefixes: Vec<JsString> = module_export_roots
-                .iter()
-                .map(|r| r.concat(&JsString::from("$")))
-                .collect();
+            let root_slices: closure_rhino::fast_hash::LookupSet<&[u16]> =
+                module_export_roots.iter().map(|r| r.as_units()).collect();
             let mut scope_creator = SyntacticScopeCreator::new();
             let global_scope = scope_creator.create_scope(compiler, root, None);
             for var in global_scope.get_all_symbols(compiler) {
                 let name = var.get_name(compiler);
-                if name.index_of_char(u16::from(b'$')) >= 0
-                    && prefixes.iter().any(|p| name.starts_with(p.clone()))
-                {
+                let units = name.as_units();
+                let mut matched = false;
+                for (i, &u) in units.iter().enumerate() {
+                    if u == b'$' as u16 && root_slices.contains(&units[..i]) {
+                        matched = true;
+                        break;
+                    }
+                }
+                if matched {
                     roots.insert(name);
                 }
             }
@@ -451,7 +454,6 @@ impl InlineAndCollapseProperties {
         )
         .process(compiler, externs, root);
         AggressiveInlineAliases::new().process(self, compiler, externs, root);
-
         CollapseProperties::new().process(self, compiler, externs, root);
     }
 
@@ -493,7 +495,14 @@ impl CompilerPass for InlineAndCollapseProperties {
         )));
         // NOTE: decisionsLog will be a do-nothing proxy object unless the compiler
         // was given an option telling it to generate log files and where to put them.
-        self.decisions_log = Some(log_file.clone());
+        // Rust-only (performance divergence): leave `self.decisions_log` as `None` when logging
+        // is disabled so neither `GlobalNamespace` nor `CollapseProperties` locks the `Mutex`
+        // on every symbol/property.
+        let is_logging = log_file
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_logging();
+        self.decisions_log = is_logging.then(|| log_file.clone());
         self.ast_factory = Some(Rc::new(compiler.create_ast_factory()));
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             match check_not_null!(property_collapse_level) {
@@ -740,27 +749,74 @@ impl AggressiveInlineAliases {
     ) {
         self.ast_factory = outer.ast_factory.clone();
         // Rust-only (performance divergence): `RewriteSimpleDestructuringAliases` only rewrites
-        // `CONST` statements with a `DESTRUCTURING_LHS` child; skip the full-AST traversal when
-        // no live `DESTRUCTURING_LHS` under a `CONST` exists under `root`.
-        let has_const_destructuring = compiler.has_seen_token(Token::DESTRUCTURING_LHS)
+        // `CONST` statements passing `is_simple_destructuring_alias`; skip the full-AST traversal
+        // completely when no live candidate exists, and otherwise pre-pass the exact `CONST`
+        // `NodeId`s per script so `Focused::mark_script` marks them directly without rescanning
+        // each script's subtree.
+        type PremarkedByScript = LookupMap<NodeId, Vec<NodeId>>;
+        let matching: Option<(Vec<NodeId>, Option<PremarkedByScript>)> = if compiler
+            .has_seen_token(Token::DESTRUCTURING_LHS)
             && compiler.has_seen_token(Token::CONST)
-            && compiler
+        {
+            compiler
                 .ast
                 .with_token_candidates(&[Token::DESTRUCTURING_LHS], |ast, nodes| {
-                    nodes.iter().any(|&n| {
-                        n.is_destructuring_lhs(ast)
-                            && n.get_parent(ast).is_some_and(|p| p.is_const(ast))
-                            && n.is_descendant_of(ast, root)
-                    })
-                });
-        if has_const_destructuring {
-            NodeTraversal::traverse(
-                compiler,
-                root,
-                &mut Focused::new(&mut RewriteSimpleDestructuringAliases::callback(
-                    self.ast_factory.clone().unwrap(),
-                )),
+                    if root.is_root(ast) {
+                        let mut by_script: LookupMap<NodeId, Vec<NodeId>> = LookupMap::default();
+                        for &n in nodes {
+                            if n.is_destructuring_lhs(ast)
+                                && let Some(p) = n.get_parent(ast)
+                                && p.is_const(ast)
+                                && p.has_parent(ast)
+                                && n.is_descendant_of(ast, root)
+                                && RewriteSimpleDestructuringAliases::is_simple_destructuring_alias(
+                                    ast, p,
+                                )
+                            {
+                                if let Some(sc) = NodeUtil::get_enclosing_script(ast, p) {
+                                    by_script.entry(sc).or_default().push(p);
+                                } else {
+                                    return Some((vec![root], None));
+                                }
+                            }
+                        }
+                        if by_script.is_empty() {
+                            None
+                        } else {
+                            let mut ordered = Vec::with_capacity(by_script.len());
+                            let mut cur = root.get_first_child(ast);
+                            while let Some(c) = cur {
+                                if by_script.contains_key(&c) {
+                                    ordered.push(c);
+                                }
+                                cur = c.get_next(ast);
+                            }
+                            Some((ordered, Some(by_script)))
+                        }
+                    } else {
+                        let any = nodes.iter().any(|&n| {
+                            n.is_destructuring_lhs(ast)
+                                && n.get_parent(ast).is_some_and(|p| {
+                                    p.is_const(ast)
+                                        && p.has_parent(ast)
+                                        && n.is_descendant_of(ast, root)
+                                        && RewriteSimpleDestructuringAliases::is_simple_destructuring_alias(ast, p)
+                                })
+                        });
+                        any.then(|| (vec![root], None))
+                    }
+                })
+        } else {
+            None
+        };
+        if let Some((targets, premarked)) = matching {
+            let mut cb = RewriteSimpleDestructuringAliases::new(
+                self.ast_factory.clone().unwrap(),
+                premarked,
             );
+            for target in targets {
+                NodeTraversal::traverse(compiler, target, &mut Focused::new(&mut cb));
+            }
         }
 
         // Building the `GlobalNamespace` dominates the cost of this pass, so it is built once and
@@ -1866,13 +1922,18 @@ fn describe_references(
 /// qualified.name.x;
 struct RewriteSimpleDestructuringAliases {
     ast_factory: Rc<AstFactory>,
+    /// Rust-only (performance divergence): pre-collected simple destructuring alias `CONST` nodes
+    /// per script so `FocusedCallback::mark_script` marks them directly without rescanning.
+    premarked: Option<LookupMap<NodeId, Vec<NodeId>>>,
 }
 
 impl RewriteSimpleDestructuringAliases {
-    /// Rust-only: the `AbstractPostOrderCallback` instance.
     // port: InlineAndCollapseProperties.RewriteSimpleDestructuringAliases#RewriteSimpleDestructuringAliases
-    fn callback(ast_factory: Rc<AstFactory>) -> AbstractPostOrderCallback<Self> {
-        AbstractPostOrderCallback::new(RewriteSimpleDestructuringAliases { ast_factory })
+    fn new(ast_factory: Rc<AstFactory>, premarked: Option<LookupMap<NodeId, Vec<NodeId>>>) -> Self {
+        Self {
+            ast_factory,
+            premarked,
+        }
     }
 
     // port: InlineAndCollapseProperties.RewriteSimpleDestructuringAliases#isSimpleDestructuringAlias
@@ -1989,10 +2050,18 @@ impl RewriteSimpleDestructuringAliases {
     }
 }
 
-impl FocusedCallback for AbstractPostOrderCallback<RewriteSimpleDestructuringAliases> {
+impl FocusedCallback for RewriteSimpleDestructuringAliases {
     /// Rust-only (performance divergence): `visit` acts on simple aliases only, and what it makes
     /// of one is no simple alias and is not in another one.
     fn mark_script(&mut self, ast: &Ast, script: NodeId, marks: &mut PathMarks) {
+        if let Some(premarked) = &self.premarked {
+            if let Some(nodes) = premarked.get(&script) {
+                for &n in nodes {
+                    marks.mark_path(ast, n);
+                }
+            }
+            return;
+        }
         static CONSTS: TokenSet = TokenSet::of(&[Token::CONST]);
         script.skim_subtree(ast, &CONSTS, |n, _| {
             if n.get_first_child(ast)
@@ -2006,7 +2075,16 @@ impl FocusedCallback for AbstractPostOrderCallback<RewriteSimpleDestructuringAli
     }
 }
 
-impl AbstractPostOrderCallbackInterface for RewriteSimpleDestructuringAliases {
+impl Callback for RewriteSimpleDestructuringAliases {
+    fn should_traverse(
+        &mut self,
+        _node_traversal: &mut NodeTraversal<'_>,
+        _n: NodeId,
+        _parent: Option<NodeId>,
+    ) -> bool {
+        true
+    }
+
     // port: InlineAndCollapseProperties.RewriteSimpleDestructuringAliases#visit
     fn visit(&mut self, t: &mut NodeTraversal<'_>, n: NodeId, _parent: Option<NodeId>) {
         if !Self::is_simple_destructuring_alias(t, n) {
