@@ -120,9 +120,15 @@ impl CompilerExecutor {
                 }
             }
         };
-        // Where the address space is limited (`ulimit -v`), there may be room for a smaller stack
-        // only, or for none: this thread has one.
-        let mut stack_size = COMPILER_STACK_SIZE;
+        // Where the address space is limited (`ulimit -v`), reserving the full 64 MiB stack can
+        // barely succeed while leaving no virtual address space for the heap; start at the minimum
+        // compiler stack size instead so the allocator keeps headroom (still falling back to the
+        // calling thread if even that cannot be started).
+        let mut stack_size = if closure_rhino::helper_threads::has_memory_limit() {
+            MIN_COMPILER_STACK_SIZE
+        } else {
+            COMPILER_STACK_SIZE
+        };
         while Self::get_default_executor_service()
             .stack_size(stack_size)
             .spawn(run(process.clone()))

@@ -719,6 +719,8 @@ struct ActiveStagedReplay {
 struct ResolvedOuter {
     parent_scope: ScopeId,
     chain_id: u32,
+    /// Generation of `RemoveUnusedCodeCache::global_scope_gen` when this resolution was cached.
+    global_scope_gen: u32,
     has_global_var: bool,
     vars: Box<[(VarId, NodeId, u8, i32)]>,
 }
@@ -783,10 +785,13 @@ pub(crate) struct RemoveUnusedCodeCache {
     prev_fn_class_populated: bool,
     /// Interned ancestor `ScopeId` chains for cross-run `ResolvedOuter` validation.
     scope_chain_universe: IndexSet<Box<[ScopeId]>>,
-    /// Global scope `ScopeId` and its declared `VarId`s from the previous run so cross-run
-    /// `ResolvedOuter` entries know whether global vars stayed intact.
+    /// Global scope `ScopeId`, its declared `VarId`s, their live-VarId bitset, and a monotonic
+    /// generation incremented whenever the global scope's declared `VarId`s change so cross-run
+    /// `ResolvedOuter` entries validate against the exact generation they were cached in.
     last_global_scope: Option<ScopeId>,
     last_global_vars: Vec<VarId>,
+    last_global_vars_live: Vec<u64>,
+    global_scope_gen: u32,
     /// The guarded polyfill usages of unchanged functions (`collect_guarded_usages`).
     guarded_polyfill_usages: crate::polyfill_usage_finder::GuardedPolyfillUsageCache,
     /// Rust-only (performance divergence): what the last run left when it changed nothing.
@@ -1569,8 +1574,7 @@ pub struct RemoveUnusedCode {
     /// bitset for O(1) cross-run validation of cached [`ResolvedOuter`] entries.
     global_scope: Option<ScopeId>,
     global_chain_id: Option<u32>,
-    global_scope_unchanged: bool,
-    global_vars_live: Vec<u64>,
+    global_scope_gen: u32,
     /// Rust-only (performance divergence): functions whose cached `LeafFunctionSummary` matches
     /// everything except some `required_pinned_props`, `required_used_polyfills`, or
     /// `OUTER_REQUIRES_NON_REMOVABLE` vars not yet satisfied when first reached; woken in O(1) via
@@ -1682,8 +1686,7 @@ impl RemoveUnusedCode {
             replay_scope_tables: Vec::new(),
             global_scope: None,
             global_chain_id: None,
-            global_scope_unchanged: false,
-            global_vars_live: Vec::new(),
+            global_scope_gen: 0,
             deferred_fns: Vec::new(),
             deferred_active_count: 0,
             deferred_prop_bits: Vec::new(),
@@ -2112,8 +2115,7 @@ impl RemoveUnusedCode {
         self.replay_scope_tables.clear();
         self.global_scope = Some(scope);
         self.global_chain_id = None;
-        self.global_scope_unchanged = false;
-        self.global_vars_live.clear();
+        self.global_scope_gen = 0;
         if self.can_use_leaf_cache {
             self.sync_global_scope_state(compiler, scope);
             self.global_chain_id = self.intern_scope_chain(compiler, scope);
@@ -2325,17 +2327,20 @@ impl RemoveUnusedCode {
     }
 
     /// Rust-only (performance divergence): compares the current run's global scope vars against
-    /// the previous run so cached cross-run [`ResolvedOuter`] entries validate in O(1).
+    /// the previous run and maintains `global_scope_gen` + `last_global_vars_live` so cached
+    /// cross-run [`ResolvedOuter`] entries validate in O(1) against the exact generation they were
+    /// created in (never trusting a stale `VarId` from an earlier generation even after a
+    /// subsequent unchanged run).
     fn sync_global_scope_state(&mut self, compiler: &mut AbstractCompiler, global_scope: ScopeId) {
         let same_scope = compiler.remove_unused_code_cache.last_global_scope == Some(global_scope);
-        let unchanged = same_scope && {
+        let unchanged = same_scope && compiler.remove_unused_code_cache.global_scope_gen != 0 && {
             let arena = crate::scope::ScopeArena::read(compiler);
             let vars = &arena.scopes[global_scope.index()].abstract_scope.vars;
             let prev = &compiler.remove_unused_code_cache.last_global_vars;
             vars.len() == prev.len() && vars.values().copied().eq(prev.iter().copied())
         };
         if unchanged {
-            self.global_scope_unchanged = true;
+            self.global_scope_gen = compiler.remove_unused_code_cache.global_scope_gen;
             return;
         }
         let mut current: Vec<VarId> = Vec::new();
@@ -2352,24 +2357,32 @@ impl RemoveUnusedCode {
                 }
             }
         }
+        let mut live = Vec::new();
         if !current.is_empty() {
-            self.global_vars_live.resize(max_idx / 64 + 1, 0);
+            live.resize(max_idx / 64 + 1, 0);
             for &var in &current {
                 let idx = var.index();
-                self.global_vars_live[idx / 64] |= 1u64 << (idx & 63);
+                live[idx / 64] |= 1u64 << (idx & 63);
             }
         }
+        let next_gen = compiler
+            .remove_unused_code_cache
+            .global_scope_gen
+            .wrapping_add(1)
+            .max(1);
+        compiler.remove_unused_code_cache.global_scope_gen = next_gen;
         compiler.remove_unused_code_cache.last_global_scope = Some(global_scope);
         compiler.remove_unused_code_cache.last_global_vars = current;
+        compiler.remove_unused_code_cache.last_global_vars_live = live;
+        self.global_scope_gen = next_gen;
     }
 
     #[inline]
-    fn is_global_var_live(&self, var: VarId) -> bool {
-        if self.global_scope_unchanged {
-            return true;
-        }
+    fn is_global_var_live(compiler: &AbstractCompiler, var: VarId) -> bool {
         let idx = var.index();
-        self.global_vars_live
+        compiler
+            .remove_unused_code_cache
+            .last_global_vars_live
             .get(idx / 64)
             .is_some_and(|&word| (word & (1u64 << (idx & 63))) != 0)
     }
@@ -2802,6 +2815,7 @@ impl RemoveUnusedCode {
                     let arc = Arc::new(ResolvedOuter {
                         parent_scope,
                         chain_id: cid,
+                        global_scope_gen: self.global_scope_gen,
                         has_global_var,
                         vars: new_resolved.into_boxed_slice(),
                     });
@@ -3835,9 +3849,10 @@ impl RemoveUnusedCode {
         res.parent_scope == parent_scope
             && Some(res.chain_id) == chain_id
             && (!res.has_global_var
-                || self.global_scope_unchanged
+                || (self.global_scope_gen != 0 && res.global_scope_gen == self.global_scope_gen)
                 || res.vars.iter().all(|&(v, _, _, _)| {
-                    Some(v.get_scope(compiler)) != self.global_scope || self.is_global_var_live(v)
+                    Some(v.get_scope(compiler)) != self.global_scope
+                        || Self::is_global_var_live(compiler, v)
                 }))
     }
 
@@ -8858,6 +8873,7 @@ impl RemoveUnusedCode {
                         slot.resolved = Some(Arc::new(ResolvedOuter {
                             parent_scope,
                             chain_id: cid,
+                            global_scope_gen: self.global_scope_gen,
                             has_global_var,
                             vars: new_resolved.into_boxed_slice(),
                         }));

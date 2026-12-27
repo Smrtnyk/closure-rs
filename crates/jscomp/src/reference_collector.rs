@@ -2390,11 +2390,34 @@ impl<B: Behavior> CollectorCallback<'_, B> {
         if NodeUtil::is_name_declaration(ast, Some(parent))
             && let Some(val) = name_node.get_first_child(ast)
         {
-            return !NodeUtil::is_immutable_value(ast, val)
-                && !val.is_this(ast)
-                && !val.is_name(ast);
+            return Self::val_cannot_become_immutable_or_alias(ast, val);
         }
         false
+    }
+
+    /// Rust-only (performance divergence): whether `val`'s top-level token can never become an
+    /// immutable value (`NodeUtil::is_immutable_value`), `this`, or a `NAME` alias even if earlier
+    /// variables in the same scope are inlined into its children during `do_inlines_for_scope`
+    /// (unlike e.g. `TEMPLATELIT`, `NEG`, `NOT`, `VOID`, `CAST`, which can turn immutable after an
+    /// operand is inlined).
+    #[inline]
+    fn val_cannot_become_immutable_or_alias(ast: &Ast, val: NodeId) -> bool {
+        !matches!(
+            val.get_token(ast),
+            Token::STRINGLIT
+                | Token::NUMBER
+                | Token::BIGINT
+                | Token::NULL
+                | Token::TRUE
+                | Token::FALSE
+                | Token::CAST
+                | Token::NOT
+                | Token::VOID
+                | Token::NEG
+                | Token::NAME
+                | Token::TEMPLATELIT
+                | Token::THIS
+        )
     }
 
     /// Rust-only (performance divergence): whether basic block `b` dominates every possible
@@ -2473,7 +2496,7 @@ impl<B: Behavior> CollectorCallback<'_, B> {
             let Some(val) = r0.get_assigned_value(ast) else {
                 return 0;
             };
-            if NodeUtil::is_immutable_value(ast, val) || val.is_this(ast) || val.is_name(ast) {
+            if !Self::val_cannot_become_immutable_or_alias(ast, val) {
                 return 0;
             }
             if list.len() >= 2
@@ -2506,7 +2529,7 @@ impl<B: Behavior> CollectorCallback<'_, B> {
                 let Some(val) = r1.get_assigned_value(ast) else {
                     return 0;
                 };
-                if NodeUtil::is_immutable_value(ast, val) || val.is_this(ast) || val.is_name(ast) {
+                if !Self::val_cannot_become_immutable_or_alias(ast, val) {
                     return 0;
                 }
                 if list.len() >= 3

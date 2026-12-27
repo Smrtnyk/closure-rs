@@ -1665,12 +1665,19 @@ fn merge_parallel_props(
                 if existing != u32::MAX {
                     properties[existing as usize].num_occurrences += count;
                     existing
+                } else if has_fallback && let Some(&existing) = fallback_map.get(&name) {
+                    properties[existing as usize].num_occurrences += count;
+                    pool_to_prop_idx[pool_id as usize] = existing;
+                    existing
                 } else {
                     let idx = properties.len() as u32;
-                    let mut prop = Property::new(name);
+                    let mut prop = Property::new(name.clone());
                     prop.num_occurrences = count;
                     properties.push(prop);
                     pool_to_prop_idx[pool_id as usize] = idx;
+                    if has_fallback {
+                        fallback_map.insert(name, idx);
+                    }
                     idx
                 }
             } else if let Some(&existing) = fallback_map.get(&name) {
@@ -1803,7 +1810,23 @@ impl WorkerProcessProperties<'_> {
             return;
         }
 
-        for name in dot_splitter_split(&first_arg.get_string(self.ast)) {
+        let arg_str = first_arg.get_string_ref(self.ast);
+        if !arg_str.as_units().contains(&u16::from(b'.')) {
+            if !TokenStream::is_js_identifier(arg_str) {
+                self.out.call_diags.push(DeferredPropDiag {
+                    call_node,
+                    is_bad_arg: true,
+                    fn_name: fn_name.to_string(),
+                });
+                return;
+            }
+            if !self.externed_names.contains(arg_str) {
+                self.count_prop(arg_str);
+            }
+            return;
+        }
+
+        for name in dot_splitter_split(arg_str) {
             if !TokenStream::is_js_identifier(&name) {
                 self.out.call_diags.push(DeferredPropDiag {
                     call_node,
@@ -1812,8 +1835,9 @@ impl WorkerProcessProperties<'_> {
                 });
                 continue;
             }
-            if !self.externed_names.contains(&name) {
-                self.count_prop(&name);
+            let interned = RhinoStringPool::add_or_get(name);
+            if !self.externed_names.contains(&interned) {
+                self.count_prop(&interned);
             }
         }
     }

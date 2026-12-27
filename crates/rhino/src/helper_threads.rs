@@ -33,6 +33,16 @@ const POOL_STACK_SIZE: usize = 1 << 26;
 const POOL_FALLBACK_STACK_SIZES: [usize; 3] = [POOL_STACK_SIZE, 1 << 24, 1 << 23];
 const MAX_POOL_WORKERS: usize = 8;
 
+/// Whether the process has a finite virtual-address or data-size limit (`ulimit -v` / `-d`),
+/// asked once per process on Linux.
+pub fn has_memory_limit() -> bool {
+    static LIMITED: OnceLock<bool> = OnceLock::new();
+    *LIMITED.get_or_init(|| {
+        // Linux; elsewhere there is no such file.
+        std::fs::read_to_string("/proc/self/limits").is_ok_and(|limits| limits_memory(&limits))
+    })
+}
+
 /// `std::thread::available_parallelism`, asked once per process (on Linux it reads the process's
 /// affinity and cgroup quota files each time, and the parallel sections ask before each pass).
 /// One if memory is limited by address: the stacks of helpers would then use up, unused, what the
@@ -40,8 +50,7 @@ const MAX_POOL_WORKERS: usize = 8;
 pub fn available_cpus() -> usize {
     static CPUS: OnceLock<usize> = OnceLock::new();
     *CPUS.get_or_init(|| {
-        // Linux; elsewhere there is no such file.
-        if std::fs::read_to_string("/proc/self/limits").is_ok_and(|limits| limits_memory(&limits)) {
+        if has_memory_limit() {
             1
         } else {
             std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get)
