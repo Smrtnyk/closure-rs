@@ -3,7 +3,7 @@
 // The binary must be set: the wrapper resolves it at import time.
 import assert from 'node:assert/strict';
 import {spawnSync} from 'node:child_process';
-import {mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync} from 'node:fs';
+import {mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync} from 'node:fs';
 import {createRequire} from 'node:module';
 import {tmpdir} from 'node:os';
 import path from 'node:path';
@@ -139,6 +139,43 @@ test('argument array is passed verbatim', async () => {
   assert.equal(code, 0, stderr);
   assert.equal(stdout.trim(), SMOKE_ADVANCED);
 });
+
+// #179: fill the worker pool with map writers and cross the 32-chunk output batch boundary.
+// 'verify' also splits these small maps into multiple slices for parallel VLQ encoding.
+for (const mode of ['on', 'verify']) {
+  test(`run() finishes all chunks with embedded input sources (source maps ${mode})`, async () => {
+    const out = path.join(dir, `chunks-${mode}`);
+    const args = ['--compilation_level', 'WHITESPACE_ONLY', '--create_source_map', '%outname%.map',
+      '--source_map_include_content', '--chunk_output_path_prefix', out + '/'];
+    const chunks = [];
+    for (let i = 0; i < 40; i++) {
+      const name = `chunk${i}`;
+      const file = path.join(dir, name + '.js');
+      const sources = [`${name}-a.ts`, 'shared.ts', `${name}-b.ts`, 'common.ts', `${name}-c.ts`];
+      const sourcesContent = sources.map(s => `// ${s}\n`);
+      // Enough nodes for parallel chunk output, one input source per generated line.
+      const lines = sources.map((_, j) => `window.${name}=${j};`.repeat(16));
+      writeFileSync(file, lines.join('\n') + `\n//# sourceMappingURL=${name}.js.map\n`);
+      writeFileSync(file + '.map', JSON.stringify({
+        version: 3, file: name + '.js', sources, sourcesContent, names: [], mappings: 'AAAA;ACAA;ACAA;ACAA;ACAA',
+      }));
+      args.push('--chunk', i === 0 ? 'chunk0:1' : `${name}:1:chunk0`, '--js', file);
+      chunks.push({js: path.join(out, name + '.js'), lines, sourcesContent});
+    }
+
+    const c = new ClosureCompiler(args);
+    c.spawnOptions = {timeout: 30_000, env: {...process.env,
+      CLOSURE_RS_PARALLEL: 'force', CLOSURE_RS_POOL: 'on', CLOSURE_RS_PARALLEL_SOURCEMAP: mode}};
+    const {code, stderr} = await run(c);
+    assert.equal(code, 0, stderr);
+    for (const {js, lines, sourcesContent} of chunks) {
+      assert.equal(readFileSync(js, 'utf8').replaceAll('\n', ''), lines.join(''), js);
+      const map = JSON.parse(readFileSync(js + '.map', 'utf8'));
+      assert.ok(map.mappings.length > 0, js);
+      assert.deepEqual(map.sourcesContent, sourcesContent, js);
+    }
+  });
+}
 
 test('stdin input through the returned child process', async () => {
   const c = new ClosureCompiler({compilation_level: 'ADVANCED'});
