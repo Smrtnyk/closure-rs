@@ -108,6 +108,91 @@ enum SourceContent {
     ReadLater(SourceContentReader),
     ReadLaterRaw(RawSourceContentReader),
 }
+
+/// Rust-only: the sliding window used for both VLQ slices and sourcesContent.
+/// All pool workers can be busy writing chunks (#179). Queued helpers count against
+/// the thread budget, but a writer must never wait for them to start. It can claim
+/// the next piece itself unless a running helper has already claimed it.
+struct PipelineState<T> {
+    next_to_claim: usize,
+    next_to_write: usize,
+    scheduled_helpers: usize,
+    in_progress: usize,
+    stopped: bool,
+    slots: Vec<Option<T>>,
+    // Only sourcesContent limits the number of buffered bytes as well as the window size.
+    in_flight_bytes: usize,
+}
+
+impl<T> PipelineState<T> {
+    fn new(window: usize, helpers: usize) -> Self {
+        Self {
+            next_to_claim: 0,
+            next_to_write: 0,
+            scheduled_helpers: helpers,
+            in_progress: 0,
+            stopped: false,
+            slots: (0..window).map(|_| None).collect(),
+            in_flight_bytes: 0,
+        }
+    }
+
+    fn claim_end(&self, total: usize) -> usize {
+        const MAX_IN_FLIGHT_BYTES: usize = 8 * 1024 * 1024;
+        let mut window = self.slots.len();
+        if self.in_flight_bytes >= MAX_IN_FLIGHT_BYTES {
+            window = window.min(2);
+        }
+        total.min(self.next_to_write + window)
+    }
+
+    fn reserve_helpers(&mut self, total: usize, max_helpers: usize) -> usize {
+        let available = self.claim_end(total).saturating_sub(self.next_to_claim);
+        let count = max_helpers
+            .min(available)
+            .saturating_sub(self.scheduled_helpers);
+        self.scheduled_helpers += count;
+        count
+    }
+
+    fn claim(&mut self, total: usize) -> Option<usize> {
+        if self.stopped || self.next_to_claim >= self.claim_end(total) {
+            self.scheduled_helpers -= 1;
+            return None;
+        }
+        let idx = self.next_to_claim;
+        self.next_to_claim += 1;
+        self.in_progress += 1;
+        Some(idx)
+    }
+
+    fn publish(&mut self, idx: usize, result: T, bytes: usize, ready: &Condvar) {
+        self.in_progress -= 1;
+        if self.stopped {
+            if self.in_progress == 0 {
+                ready.notify_one();
+            }
+            return;
+        }
+        let slot = idx % self.slots.len();
+        self.in_flight_bytes = self.in_flight_bytes.saturating_add(bytes);
+        self.slots[slot] = Some(result);
+        if idx == self.next_to_write {
+            ready.notify_one();
+        }
+    }
+
+    // On success the writer has already consumed every piece. On error, prevent any
+    // further claims and finish reads already in progress before reporting the error.
+    fn abort(state: &Mutex<Self>, ready: &Condvar) {
+        let mut guard = state.lock().unwrap();
+        guard.stopped = true;
+        while guard.in_progress != 0 {
+            guard = ready.wait(guard).unwrap();
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct SourceMapGeneratorV3 {
     mappings: Vec<Mapping>,
@@ -675,18 +760,9 @@ impl SourceMapGeneratorV3 {
             // pool: helpers claim consecutive items in a tight loop with zero per-item pool
             // allocations, and immediately return to the global pool (never blocking on a condvar)
             // if the sliding window or 8 MiB in-flight cap is temporarily full. Whenever the
-            // writer frees space, it respawns only the missing helpers. Calling-thread self-claim
-            // guarantees zero deadlock even under heavy cross-chunk concurrency.
+            // writer frees space, it respawns only the missing helpers. The writer claims any
+            // unclaimed piece it needs, so it can finish even if no helper ever starts.
             type EscapedResult = Result<EscapedPayload, Box<dyn std::any::Any + Send>>;
-            const MAX_IN_FLIGHT_BYTES: usize = 8 * 1024 * 1024;
-            struct PipelineState {
-                next_to_claim: usize,
-                next_to_write: usize,
-                in_flight_bytes: usize,
-                active_helpers: usize,
-                aborted: bool,
-                slots: Vec<Option<EscapedResult>>,
-            }
             struct SharedPlan {
                 names: Arc<[JsString]>,
                 entries: Vec<EscapeEntry>,
@@ -697,7 +773,7 @@ impl SourceMapGeneratorV3 {
                 window: usize,
                 workers: usize,
                 max_helpers: usize,
-                state: Mutex<PipelineState>,
+                state: Mutex<PipelineState<EscapedResult>>,
                 cvar_ready: Condvar,
             }
             fn escape_piece(plan: &SharedPlan, idx: usize) -> EscapedPayload {
@@ -747,80 +823,33 @@ impl SourceMapGeneratorV3 {
                 }
             }
             fn run_helper(plan: Arc<SharedPlan>) {
-                struct ActiveGuard(Arc<SharedPlan>);
-                impl Drop for ActiveGuard {
-                    fn drop(&mut self) {
-                        let mut guard = self.0.state.lock().unwrap();
-                        guard.active_helpers -= 1;
-                        if guard.active_helpers == 0 {
-                            self.0.cvar_ready.notify_all();
-                        }
-                    }
-                }
-                let _guard = ActiveGuard(Arc::clone(&plan));
                 loop {
-                    let idx = {
-                        let mut guard = plan.state.lock().unwrap();
-                        if guard.aborted || guard.next_to_claim >= plan.total {
-                            return;
-                        }
-                        let within_window = guard.next_to_claim < guard.next_to_write + plan.window;
-                        let within_bytes = guard.in_flight_bytes < MAX_IN_FLIGHT_BYTES
-                            || guard.next_to_claim <= guard.next_to_write + 1;
-                        if !within_window || !within_bytes {
-                            return;
-                        }
-                        let claimed = guard.next_to_claim;
-                        guard.next_to_claim += 1;
-                        claimed
+                    let Some(idx) = plan.state.lock().unwrap().claim(plan.total) else {
+                        return;
                     };
                     let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         escape_piece(&plan, idx)
                     }));
-                    let added_bytes = res.as_ref().map_or(0, EscapedPayload::byte_len);
-                    let mut guard = plan.state.lock().unwrap();
-                    if guard.aborted {
-                        return;
-                    }
-                    guard.in_flight_bytes = guard.in_flight_bytes.saturating_add(added_bytes);
-                    guard.slots[idx % plan.window] = Some(res);
-                    if idx == guard.next_to_write {
-                        plan.cvar_ready.notify_one();
-                    }
+                    let bytes = res.as_ref().map_or(0, EscapedPayload::byte_len);
+                    plan.state
+                        .lock()
+                        .unwrap()
+                        .publish(idx, res, bytes, &plan.cvar_ready);
                 }
             }
             fn spawn_missing_helpers(plan: &Arc<SharedPlan>, count: usize) {
                 for i in 0..count {
-                    let plan_ref = Arc::clone(plan);
-                    if !spawn_detached_on_pool(plan.workers, move || run_helper(plan_ref)) {
-                        let mut guard = plan.state.lock().unwrap();
-                        guard.active_helpers -= count - i;
-                        if guard.active_helpers == 0 {
-                            plan.cvar_ready.notify_all();
+                    // A queued job must not keep a finished chunk's sources alive.
+                    let weak = Arc::downgrade(plan);
+                    if !spawn_detached_on_pool(plan.workers, move || {
+                        if let Some(plan) = weak.upgrade() {
+                            run_helper(plan);
                         }
+                    }) {
+                        plan.state.lock().unwrap().scheduled_helpers -= count - i;
                         break;
                     }
                 }
-            }
-            fn claimable_helpers_needed(guard: &PipelineState, plan: &SharedPlan) -> usize {
-                if guard.aborted || guard.next_to_claim >= plan.total {
-                    return 0;
-                }
-                let window_end = (guard.next_to_write + plan.window).min(plan.total);
-                let avail = window_end.saturating_sub(guard.next_to_claim);
-                if avail == 0 {
-                    return 0;
-                }
-                let allowed = if guard.in_flight_bytes < MAX_IN_FLIGHT_BYTES {
-                    avail
-                } else {
-                    (guard.next_to_write + 2)
-                        .min(plan.total)
-                        .saturating_sub(guard.next_to_claim)
-                };
-                plan.max_helpers
-                    .min(allowed)
-                    .saturating_sub(guard.active_helpers)
             }
 
             let total = pieces.len();
@@ -837,20 +866,11 @@ impl SourceMapGeneratorV3 {
                 window,
                 workers,
                 max_helpers,
-                state: Mutex::new(PipelineState {
-                    next_to_claim: 0,
-                    next_to_write: 0,
-                    in_flight_bytes: 0,
-                    active_helpers: max_helpers,
-                    aborted: false,
-                    slots: (0..window).map(|_| None).collect(),
-                }),
+                state: Mutex::new(PipelineState::new(window, max_helpers)),
                 cvar_ready: Condvar::new(),
             });
             spawn_missing_helpers(&plan, max_helpers);
 
-            let mut write_res: Result<(), Result<fmt::Error, Box<dyn std::any::Any + Send>>> =
-                Ok(());
             for write_idx in 0..total {
                 let (res, to_spawn) = {
                     let mut guard = plan.state.lock().unwrap();
@@ -859,8 +879,7 @@ impl SourceMapGeneratorV3 {
                             let freed = res.as_ref().map_or(0, EscapedPayload::byte_len);
                             guard.in_flight_bytes = guard.in_flight_bytes.saturating_sub(freed);
                             guard.next_to_write = write_idx + 1;
-                            let need = claimable_helpers_needed(&guard, &plan);
-                            guard.active_helpers += need;
+                            let need = guard.reserve_helpers(plan.total, plan.max_helpers);
                             break (res, need);
                         }
                         if guard.next_to_claim == write_idx {
@@ -872,8 +891,7 @@ impl SourceMapGeneratorV3 {
                                 }));
                             let mut guard = plan.state.lock().unwrap();
                             guard.next_to_write = write_idx + 1;
-                            let need = claimable_helpers_needed(&guard, &plan);
-                            guard.active_helpers += need;
+                            let need = guard.reserve_helpers(plan.total, plan.max_helpers);
                             break (res, need);
                         }
                         guard = plan.cvar_ready.wait(guard).unwrap();
@@ -893,23 +911,12 @@ impl SourceMapGeneratorV3 {
                     }
                 })();
                 if let Err(err) = step {
-                    let mut guard = plan.state.lock().unwrap();
-                    guard.aborted = true;
-                    write_res = Err(err);
-                    break;
+                    PipelineState::abort(&plan.state, &plan.cvar_ready);
+                    match err {
+                        Ok(fmt_err) => return Err(fmt_err),
+                        Err(panic) => std::panic::resume_unwind(panic),
+                    }
                 }
-            }
-            {
-                let mut guard = plan.state.lock().unwrap();
-                guard.aborted = true;
-                while guard.active_helpers > 0 {
-                    guard = plan.cvar_ready.wait(guard).unwrap();
-                }
-            }
-            match write_res {
-                Ok(()) => {}
-                Err(Ok(fmt_err)) => return Err(fmt_err),
-                Err(Err(panic)) => std::panic::resume_unwind(panic),
             }
         } else {
             for (i, content) in entries.iter().enumerate() {
@@ -2537,13 +2544,6 @@ impl ParallelV3Tail {
         // to the pool without blocking whenever the window is full, and respawn automatically as
         // slices flush to disk.
         type VlqResult = Result<Vec<String>, Box<dyn std::any::Any + Send>>;
-        struct PipelineState {
-            next_to_claim: usize,
-            next_to_write: usize,
-            active_helpers: usize,
-            aborted: bool,
-            slots: Vec<Option<VlqResult>>,
-        }
         struct SharedVlq {
             max_line: i32,
             num_slices: usize,
@@ -2554,7 +2554,7 @@ impl ParallelV3Tail {
             window: usize,
             workers: usize,
             max_helpers: usize,
-            state: Mutex<PipelineState>,
+            state: Mutex<PipelineState<VlqResult>>,
             cvar_ready: Condvar,
         }
         fn encode_one(shared: &SharedVlq, idx: usize) -> Vec<String> {
@@ -2570,66 +2570,33 @@ impl ParallelV3Tail {
             blocks
         }
         fn run_vlq_helper(shared: Arc<SharedVlq>) {
-            struct ActiveGuard(Arc<SharedVlq>);
-            impl Drop for ActiveGuard {
-                fn drop(&mut self) {
-                    let mut guard = self.0.state.lock().unwrap();
-                    guard.active_helpers -= 1;
-                    if guard.active_helpers == 0 {
-                        self.0.cvar_ready.notify_all();
-                    }
-                }
-            }
-            let _guard = ActiveGuard(Arc::clone(&shared));
             loop {
-                let idx = {
-                    let mut guard = shared.state.lock().unwrap();
-                    if guard.aborted
-                        || guard.next_to_claim >= shared.num_slices
-                        || guard.next_to_claim >= guard.next_to_write + shared.window
-                    {
-                        return;
-                    }
-                    let claimed = guard.next_to_claim;
-                    guard.next_to_claim += 1;
-                    claimed
+                let Some(idx) = shared.state.lock().unwrap().claim(shared.num_slices) else {
+                    return;
                 };
                 let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     encode_one(&shared, idx)
                 }));
-                let mut guard = shared.state.lock().unwrap();
-                if guard.aborted {
-                    return;
-                }
-                guard.slots[idx % shared.window] = Some(res);
-                if idx == guard.next_to_write {
-                    shared.cvar_ready.notify_one();
-                }
+                shared
+                    .state
+                    .lock()
+                    .unwrap()
+                    .publish(idx, res, 0, &shared.cvar_ready);
             }
         }
         fn spawn_missing_vlq_helpers(shared: &Arc<SharedVlq>, count: usize) {
             for i in 0..count {
-                let shared_ref = Arc::clone(shared);
-                if !spawn_detached_on_pool(shared.workers, move || run_vlq_helper(shared_ref)) {
-                    let mut guard = shared.state.lock().unwrap();
-                    guard.active_helpers -= count - i;
-                    if guard.active_helpers == 0 {
-                        shared.cvar_ready.notify_all();
+                // A queued job must not keep a finished chunk's mapping tables alive.
+                let weak = Arc::downgrade(shared);
+                if !spawn_detached_on_pool(shared.workers, move || {
+                    if let Some(shared) = weak.upgrade() {
+                        run_vlq_helper(shared);
                     }
+                }) {
+                    shared.state.lock().unwrap().scheduled_helpers -= count - i;
                     break;
                 }
             }
-        }
-        fn vlq_helpers_needed(guard: &PipelineState, shared: &SharedVlq) -> usize {
-            if guard.aborted || guard.next_to_claim >= shared.num_slices {
-                return 0;
-            }
-            let window_end = (guard.next_to_write + shared.window).min(shared.num_slices);
-            let avail = window_end.saturating_sub(guard.next_to_claim);
-            shared
-                .max_helpers
-                .min(avail)
-                .saturating_sub(guard.active_helpers)
         }
 
         let workers = threads.min(num_slices);
@@ -2645,26 +2612,18 @@ impl ParallelV3Tail {
             window,
             workers,
             max_helpers,
-            state: Mutex::new(PipelineState {
-                next_to_claim: 0,
-                next_to_write: 0,
-                active_helpers: max_helpers,
-                aborted: false,
-                slots: (0..window).map(|_| None).collect(),
-            }),
+            state: Mutex::new(PipelineState::new(window, max_helpers)),
             cvar_ready: Condvar::new(),
         });
         spawn_missing_vlq_helpers(&shared, max_helpers);
 
-        let mut write_res: Result<(), Result<fmt::Error, Box<dyn std::any::Any + Send>>> = Ok(());
         for write_idx in 0..num_slices {
             let (res, to_spawn) = {
                 let mut guard = shared.state.lock().unwrap();
                 loop {
                     if let Some(res) = guard.slots[write_idx % shared.window].take() {
                         guard.next_to_write = write_idx + 1;
-                        let need = vlq_helpers_needed(&guard, &shared);
-                        guard.active_helpers += need;
+                        let need = guard.reserve_helpers(shared.num_slices, shared.max_helpers);
                         break (res, need);
                     }
                     if guard.next_to_claim == write_idx {
@@ -2675,8 +2634,7 @@ impl ParallelV3Tail {
                         }));
                         let mut guard = shared.state.lock().unwrap();
                         guard.next_to_write = write_idx + 1;
-                        let need = vlq_helpers_needed(&guard, &shared);
-                        guard.active_helpers += need;
+                        let need = guard.reserve_helpers(shared.num_slices, shared.max_helpers);
                         break (res, need);
                     }
                     guard = shared.cvar_ready.wait(guard).unwrap();
@@ -2699,24 +2657,14 @@ impl ParallelV3Tail {
                 Err(panic) => Err(Err(panic)),
             };
             if let Err(err) = step {
-                let mut guard = shared.state.lock().unwrap();
-                guard.aborted = true;
-                write_res = Err(err);
-                break;
+                PipelineState::abort(&shared.state, &shared.cvar_ready);
+                match err {
+                    Ok(fmt_err) => return Err(fmt_err),
+                    Err(panic) => std::panic::resume_unwind(panic),
+                }
             }
         }
-        {
-            let mut guard = shared.state.lock().unwrap();
-            guard.aborted = true;
-            while guard.active_helpers > 0 {
-                guard = shared.cvar_ready.wait(guard).unwrap();
-            }
-        }
-        match write_res {
-            Ok(()) => Ok(()),
-            Err(Ok(fmt_err)) => Err(fmt_err),
-            Err(Err(panic)) => std::panic::resume_unwind(panic),
-        }
+        Ok(())
     }
 
     fn write_tail_fields(&self, out: &mut JavaAppendable<'_>) -> fmt::Result {
@@ -3457,6 +3405,36 @@ impl SourceMapGeneratorV3 {
 mod fast_path_tests {
     use super::*;
     use closure_rhino::rhino_string_pool::RhinoStringPool;
+
+    #[test]
+    fn abort_waits_for_claimed_work_but_not_queued_helpers() {
+        use std::time::{Duration, Instant};
+
+        // One helper is reading a source. The other cannot start until the writer returns.
+        let pipeline = Arc::new((Mutex::new(PipelineState::new(4, 2)), Condvar::new()));
+        let (state, ready) = &*pipeline;
+        let idx = state.lock().unwrap().claim(4).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let writer = Arc::clone(&pipeline);
+        let handle = std::thread::spawn(move || {
+            PipelineState::abort(&writer.0, &writer.1);
+            tx.send(writer.0.lock().unwrap().in_progress).unwrap();
+        });
+
+        let timeout = Duration::from_secs(10);
+        let start = Instant::now();
+        while !state.lock().unwrap().stopped {
+            assert!(
+                start.elapsed() < timeout,
+                "writer did not stop the pipeline"
+            );
+            std::thread::yield_now();
+        }
+        state.lock().unwrap().publish(idx, (), 0, ready);
+        assert_eq!(rx.recv_timeout(timeout).unwrap(), 0);
+        handle.join().unwrap();
+        assert_eq!(state.lock().unwrap().claim(4), None);
+    }
 
     #[test]
     fn staged_vlq_matches_serial_across_lines_slices_and_blocks() {
